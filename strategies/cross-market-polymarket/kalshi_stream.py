@@ -70,7 +70,7 @@ class KalshiStreamBook:
         if kind == "orderbook_snapshot":
             book = {}
             for side in ("yes", "no"):
-                rows = msg[side + "_dollars_fp"]
+                rows = msg.get(side + "_dollars_fp") or []  # Kalshi omits a side with no orders
                 book[side] = {Decimal(p): Decimal(q) for p, q in rows}
                 if any(not p.is_finite() or not q.is_finite() or not 0 <= p <= 1 or q < 0
                        for p, q in book[side].items()):

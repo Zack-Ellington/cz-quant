@@ -181,3 +181,22 @@ def test_live_halts_on_an_order_with_an_unknown_outcome(runs):
     store.db.execute("INSERT INTO orders(id,portfolio_id,request,context,status,reserved) VALUES('o','pm:polymarket_us',?,?,'unknown','1')",
                      ('{"ticker": "%s"}' % TICKER, '{"experiment_id": "bos-sac"}'))
     assert engine.live_block() == "halted"
+
+
+def test_a_streaming_paper_run_signs_its_polymarket_us_connection(runs, monkeypatch):
+    # Paper still needs credentials to stream: REST books cannot meet the freshness rule.
+    store = Store(runs)
+    store.create_pool("pm:kalshi", "kalshi", "600")
+    store.create_pool("pm:polymarket_us", "polymarket_us", "400")
+    calls = []
+
+    def from_env(authenticated=True, dry_run=False):
+        calls.append(authenticated)
+        raise RuntimeError("stop before connecting")
+
+    monkeypatch.setattr(PolymarketUS, "from_env", staticmethod(from_env))
+    cfg = Config(experiment=experiment("polymarket_us", "paper", "pm:kalshi", "pm:polymarket_us"),
+                 execution_websocket=True)
+    with pytest.raises(RuntimeError, match="stop before connecting"):
+        Engine(cfg, FakeKalshi(), None, "test")
+    assert calls == [True]

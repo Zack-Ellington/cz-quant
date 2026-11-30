@@ -122,7 +122,8 @@ class Engine:
         self.diagnostics = os.path.join(str(self.store.root), "diagnostics", STRATEGY, kalshi_pool, poly_pool)
         self.kalshi = kalshi or Kalshi(authenticated=False)
         if self.us:
-            self.poly: Any = us or PolymarketUS.from_env(authenticated=self.live, dry_run=cfg.dry_run)
+            self.poly: Any = us or PolymarketUS.from_env(
+                authenticated=self.live or cfg.execution_websocket, dry_run=cfg.dry_run)
             poly_adapter: Any = (PolymarketUSLive(self.poly) if self.live else
                                  PolymarketUSPaper(self.poly, latency=cfg.polymarket_latency,
                                                    theta=self.theta_override))

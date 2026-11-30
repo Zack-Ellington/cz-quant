@@ -151,3 +151,13 @@ def test_connection_loss_after_fill_blocks_hedge_and_preserves_repair(setup, mon
     engine.execute(basket)
     assert len([e for e in store.events(kinds=('order',)) if e['data']['status']=='intent']) == 1
     assert engine.halted and broker.state().lots
+
+
+def test_a_snapshot_without_one_side_is_an_empty_side():
+    # A decided market: Kalshi omits the side that has no resting orders.
+    f = KalshiStreamBook(SimpleNamespace(), ['A', 'B'], 2)
+    one_sided = snapshot()
+    del one_sided['msg']['no_dollars_fp']
+    f.accept(one_sided); f.accept(snapshot('B', 2)); f.confirmed_pong()
+    book = f.snapshot('A')['orderbook_fp']
+    assert book['yes_dollars'] == [['0.4', '10']] and book['no_dollars'] == []
