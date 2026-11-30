@@ -158,3 +158,44 @@ def test_retired_allocations_are_not_selected_for_live_monitoring():
     assert selections(events, pools) == [new]
     pools[-1]["metadata"] = {"retired_at": "2026-11-27"}
     assert selections(events, pools) == []
+
+
+def test_parallel_first_snapshots_do_not_duplicate_events(tmp_path, monkeypatch):
+    import threading
+    import cross_market_dashboard as dashboard
+    from czquant import Store
+    store = Store(tmp_path)
+    store.create_pool("paper-a", "kalshi", "10")
+    store.close()
+    monkeypatch.setattr(dashboard, "_CACHE", {})
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(dashboard.snapshot(tmp_path))) for _ in range(4)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    key = str(tmp_path)
+    sequences = [e["sequence"] for e in dashboard._CACHE[key]["events"]]
+    assert len(results) == 4 and len(sequences) == len(set(sequences))
+
+
+def test_cache_drops_order_books_and_observations_older_than_the_window(tmp_path, monkeypatch):
+    from datetime import timedelta
+    import cross_market_dashboard as dashboard
+    store = Store(tmp_path)
+    cfg = config()
+    for venue, pid in cfg['experiment']['portfolio'].items():
+        store.create_pool(pid, venue, '10')
+    store.append('run', {'strategy': 'cross-market-polymarket', 'config': cfg})
+    quote = {'experiment_id': 'GAME1', 'status': 'error', 'legs': [], 'routes': [], 'books': {'kalshi': 'x' * 1000}}
+    store.append('observation', {'kind': 'scan_complete', 'quote': quote}, 'GAME1-k')
+    store.close()
+    monkeypatch.setattr(dashboard, "_CACHE", {})
+    monkeypatch.setattr(dashboard, "WINDOW_SLIDE", 0)
+    assert snapshot(tmp_path)['games'][0]['quote']['status'] == 'error'
+    events = dashboard._CACHE[str(tmp_path)]["events"]
+    scans = [e for e in events if e["type"] == "observation"]
+    assert scans and all("books" not in e["data"]["quote"] for e in scans)
+    monkeypatch.setattr(dashboard, "OBSERVATION_WINDOW", timedelta(0))
+    snapshot(tmp_path)
+    events = dashboard._CACHE[str(tmp_path)]["events"]
+    assert not [e for e in events if e["type"] == "observation"]
+    assert [e for e in events if e["type"] == "run"]
