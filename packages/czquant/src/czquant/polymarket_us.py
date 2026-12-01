@@ -41,6 +41,7 @@ import httpx
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from .http_errors import raise_for_status
+from .kalshi import KEEPALIVE_SECONDS
 from .broker import Broker, execution_summary
 from .paper import Paper
 from .store import decimal
@@ -146,7 +147,8 @@ class PolymarketUS:
                  min_interval: float = 0.06, dry_run: bool = False):
         self.key_id, self.key = key_id, key
         self.gateway, self.api = gateway_url.rstrip("/"), api_url.rstrip("/")
-        self.http = http or httpx.Client(timeout=30, headers={"User-Agent": "czquant"})
+        self.http = http or httpx.Client(timeout=30, headers={"User-Agent": "czquant"},
+                                         limits=httpx.Limits(keepalive_expiry=KEEPALIVE_SECONDS))
         self.min_interval, self.dry_run = min_interval, dry_run
         self._last = 0.0
 
@@ -195,6 +197,11 @@ class PolymarketUS:
             raise_for_status(response, "Polymarket US")
             return response.json() if response.content else {}
         raise RuntimeError("read retry exhausted")
+
+    def warm(self) -> None:
+        """Keep the pooled connection to the order host open: one unsigned read, outside
+        the request pacer so it never delays an order. Its answer is ignored."""
+        self.http.get(self.api + "/", timeout=5)
 
     def public(self, path: str, params: Any = None) -> Any:
         return self._request("GET", self.gateway, path, False, params)
