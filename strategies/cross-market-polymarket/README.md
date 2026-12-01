@@ -83,7 +83,7 @@ the alternative portfolio mapping from venue names to existing pool IDs.
 Use runner.py --config for both YAML and JSON; once in the config requests a single scan.
 For YAML inline pairs, quote resolves_at so it remains a string.
 
-Scan diagnostics retain the books used for decisions. The independent
+Scan diagnostics retain the books used for a selected basket. The independent
 [experiment companion](../../scripts/cross-market-monitor/) reads them without
 making exchange requests. See [Streaming execution quotes](#streaming-execution-quotes)
 for capture timing, freshness evidence and diagnostic limitations.
@@ -116,6 +116,9 @@ Parameters omitted from the file use [Config defaults](trader.py):
   this parameter does not change live venue fees.
 - dry_run requires live mode and builds orders without submitting them.
   monitor_max_age limits the age of live monitor evidence.
+- warm_seconds (live only, default 30) sends a light read to each venue's order
+  host on that interval, so an order reuses an open connection instead of paying a
+  new TCP and TLS handshake (about 40-80 ms from a home connection). Null disables it.
 
 Both brokers record the full resolved configuration and code revision at run
 start. Each order includes the experiment ID, selected pair and shared trade ID.
@@ -189,7 +192,14 @@ not reserve cash or guarantee a fill. Insufficient funding, opposite inventory
 or a reconciliation pause records a rejection and leaves the process running.
 Invalid pool, scope or pair configuration raises an error before submission.
 
-The thinnest leg goes first as an IOC. Later legs use the smallest known fill.
+When streamed books show one venue quiet for more than 50 ms longer than the
+other, that lagging venue's leg goes first: its quote is the one most likely to be
+repriced away. Otherwise the thinnest leg goes first. Each leg is an IOC; later legs
+use the smallest known fill. Order context records the rule as first_leg.
+With streaming books, the pre-order recheck reuses the scan's price when no book or
+metadata update arrived since the scan (context recheck: unchanged_books); otherwise
+it reprices the selected legs (repriced). Route diagnostics are measured and the scan
+is recorded after any orders, so neither delays submission.
 Known partial fills or failures trigger reduce-only repair of excess holdings.
 Unknown results stop further submissions and retain reservations for reconciliation.
 Execution failures leave a recoverable entry halt and keep the recovery loop alive.
@@ -344,9 +354,11 @@ pause rather than destroying the run; current data permits another evaluation.
 Order context records each venue's source and freshness evidence before submission.
 Kalshi records subscription ID, sequence, connection age, and last book receipt age.
 
-Every evaluated scan records its input books, source timestamps, fee parameters, four raw
+Every evaluated scan records its source timestamps, fee parameters, four raw
 buy prices, and both fee-adjusted cross-venue gaps in the scan_complete quote
-payload. Gaps use the execution pricer and broker funding checks across integer
+payload; full input books are kept only for scans that select a basket. A scan
+with the same reason, status and buy prices as the last recorded one is skipped,
+except for a keepalive every 10 seconds. Gaps use the execution pricer and broker funding checks across integer
 sizes up to max_sets; max_gap selects profit per pair, best selects total profit.
 Positive gaps do not bypass the configured execution thresholds. Missing, stale,
 or closed quotes record an empty gap sample and a reason. These observations

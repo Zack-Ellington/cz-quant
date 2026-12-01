@@ -1,0 +1,8 @@
+detected_at,trade_id,outcome,recheck,first_leg,leg1_venue,leg1_status,leg2_venue,leg2_status,expected_net,kalshi_quiet_ms,polymarket_quiet_ms,polymarket_feed_ms,scan_to_leg1_ms,leg1_ms,leg1_to_leg2_ms,leg2_ms,unwind_ms,total_ms,edge_visible_ms
+2026-12-01T10:50:15.848-06:00,d5220512c6e8,leg1_missed,repriced,lagging_venue,polymarket_us,canceled,,,0.1800,0.0,125.0,82.0,36.5,510.1,,,,546.6,675.3
+2026-12-01T10:51:40.861-06:00,00231d5d990e,leg2_missed,repriced,thinnest_book,polymarket_us,filled,kalshi,canceled,0.2900,16.0,16.0,44.9,233.5,520.3,0.0,309.0,507.9,1062.8,1687.1
+2026-12-01T12:11:21.852-06:00,bd3c4020edb5,leg1_missed,repriced,lagging_venue,polymarket_us,canceled,,,0.0900,0.0,62.0,-13.4,63.3,511.5,,,,574.7,615.6
+2026-12-01T12:52:52.099-06:00,f0c3f736f52b,leg1_missed,repriced,lagging_venue,polymarket_us,canceled,,,0.1100,0.0,47.0,-39.1,73.6,507.4,,,,581.1,671.4
+2026-12-01T12:53:59.094-06:00,5b8be121cc56,leg1_missed,repriced,thinnest_book,polymarket_us,canceled,,,0.1500,0.0,62.0,-34.8,45.7,515.8,,,,561.5,625.2
+2026-12-01T12:57:09.730-06:00,,rejected:unrecorded,,,,,,,0.4000,657.0,78.0,-0.8,,,,,,,624.0
+2026-12-01T13:24:22.051-06:00,,rejected:recheck_failed:no_edge,,,,,,,0.1000,15.0,109.0,-30.3,,,,,,37.9,109.3

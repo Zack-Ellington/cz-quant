@@ -9,6 +9,7 @@ configuration, collectors, recovery, and the supported venue modes.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -48,6 +49,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 FEE_TYPES = ("quadratic", "quadratic_with_maker_fees", "quadratic_with_combo_maker_fees")
 TERMINAL = {"filled", "canceled", "rejected", "failed", "dry_run"}
+# An unchanged scan is still recorded this often, inside the dashboard's 15 s sampling-gap rule.
+SCAN_RECORD_KEEPALIVE = 10.0
+# Send the leg on the venue whose book went quiet first when the books' last updates
+# differ by more than this; otherwise the thinnest book goes first.
+LAGGING_LEG_SECONDS = 0.05
 log = logging.getLogger("cross_market_polymarket")
 
 
@@ -66,6 +72,32 @@ class QuoteUpdates(threading.Event):
             changed = self.is_set()
             super().clear()
             return changed
+
+
+class ConnectionWarmer:
+    """Keeps the order clients' pooled connections open between orders, so an order
+    never waits on a new TCP and TLS handshake (40-80 ms from a home connection)."""
+
+    def __init__(self, clients: list[Any], every: float):
+        self.clients, self.every = clients, every
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="order-connection-warmer", daemon=True)
+
+    def _run(self) -> None:
+        while not self.stop.wait(self.every):
+            for client in self.clients:
+                try:
+                    client.warm()
+                except Exception as exc:  # never affects trading; the next order reconnects
+                    log.debug("Connection warm-up failed (%s: %s)", type(exc).__name__, exc)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def close(self) -> None:
+        self.stop.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=2)
 
 
 @dataclass
@@ -90,6 +122,11 @@ class Config:
     max_basket_dollars: float | None = 25.0  # hard cap on one basket's capital
     max_total_dollars: float | None = 100.0  # hard cap on capital at risk across open trades
     monitor_max_age: float = 300.0  # live: seconds a monitor's last health check stays valid
+    # Live: seconds between warm-up reads on the order connections (venues close idle
+    # connections after 60-120 s); null disables.
+    warm_seconds: float | None = 30.0
+    # Rolling series: earlier, already closed windows whose lots may still await payout.
+    settling_markets: tuple[str, ...] = ()
 
     once: bool = False
     portfolio_id: str | None = None  # operator selection retained in run provenance
@@ -148,6 +185,8 @@ class Engine:
         self.changed = QuoteUpdates()
         self.metadata: Metadata | None = None
         self._pending_scan: dict[str, Any] | None = None
+        self._pending_offers: dict[str, list] = {}
+        self._last_recorded: tuple[Any, float] | None = None
         self._pause_reason: str | None = None
         self._entry_waiting = True
         self.halted: str | None = None
@@ -211,6 +250,8 @@ class Engine:
         """The selected portfolio may contain only this run's pair."""
         for venue, broker in self.brokers.items():
             for lot in broker.state().lots.values():
+                if lot["market"] in self.cfg.settling_markets:
+                    continue
                 if (lot["market"], lot["side"].upper()) not in self.pair.contracts(venue):
                     raise ValueError(f"incompatible existing holdings in {broker.pool_id}; reconcile before starting this pair")
 
@@ -405,8 +446,10 @@ class Engine:
         self._last_logged[key] = now
         return False
 
-    def reject(self, event: str, reason: str, **extra: Any) -> None:
-        if not self._throttled(("reject", event, reason)):
+    def reject(self, event: str, reason: str, *, every: bool = False, **extra: Any) -> None:
+        """Record a refused basket, at most once per reason every 5 minutes unless
+        `every` (a refusal after a selected scan, which is itself always recorded)."""
+        if every or not self._throttled(("reject", event, reason)):
             self.counters["rejects"] += 1
             self.kalshi_broker.observe("reject", {"event": event, "reason": reason, **extra})
 
@@ -483,33 +526,61 @@ class Engine:
                     Decimal(str(self.cfg.min_net)), Decimal(str(self.cfg.min_edge)), self.cfg.max_apr,
                     self.cfg.require_cross, fundable=lambda basket: self.budget_block(basket) is None)
 
-    def scan(self, *, defer: bool = False) -> Basket | None:
+    def scan(self, *, defer: bool = False, measure_now: bool = True) -> Basket | None:
+        """Price the pair. The route diagnostic is measured here, or by finish_scan after
+        any order when the caller defers it off the quote-to-order path."""
         self.counters["scans"] += 1
         basket, reason = None, "scan_error"
         try:
             basket, reason = self.price_pair()
-            # Diagnostic failures must not change the selected trading decision.
-            if self.scan_offers and len(self.pair.outcomes) == 2:
-                try:
-                    names = {alias: name for name, alias in self.pair.evidence.get("kalshi", [])}
-                    self.scan_quote.update(measure(self.scan_offers,
-                        [names.get(o.kalshi.rsplit("-", 1)[-1], o.kalshi.rsplit("-", 1)[-1]) for o in self.pair.outcomes],
-                        self.cfg.max_sets, self.limits(), lambda b: self.budget_block(b) is None))
-                except Exception:
-                    log.exception("Could not measure scan quotes")
-                    self.scan_quote.update(status="error", legs=[], routes=[])
         finally:
             self._pending_scan = {"reason": reason, "candidates": int(basket is not None),
                 "pair": self.pair.kalshi_event, "basket": basket.summary() if basket else None,
                 "quote": {**self.scan_quote, "reason": reason}}
+            self._pending_offers = self.scan_offers
+            if measure_now:
+                self.measure_scan()
             if not defer:
                 self.flush_scan()
         return basket
 
+    def measure_scan(self) -> None:
+        """Route diagnostics for the pending scan. Failures never change a trading decision."""
+        offers, self._pending_offers = self._pending_offers, {}
+        if self._pending_scan is None or not offers or len(self.pair.outcomes) != 2:
+            return
+        quote = self._pending_scan["quote"]
+        try:
+            names = {alias: name for name, alias in self.pair.evidence.get("kalshi", [])}
+            quote.update(measure(offers,
+                [names.get(o.kalshi.rsplit("-", 1)[-1], o.kalshi.rsplit("-", 1)[-1]) for o in self.pair.outcomes],
+                self.cfg.max_sets, self.limits(), lambda b: self.budget_block(b) is None))
+        except Exception:
+            log.exception("Could not measure scan quotes")
+            quote.update(status="error", legs=[], routes=[])
+
+    def finish_scan(self) -> None:
+        self.measure_scan()
+        self.flush_scan()
+
     def flush_scan(self) -> None:
-        if self._pending_scan is not None:
-            self.kalshi_broker.observe("scan_complete", self._pending_scan)
-            self._pending_scan = None
+        """Record the scan. Full books are kept only as evidence for a selected basket;
+        a scan repeating the last recorded outcome and prices is recorded only as a
+        periodic keepalive."""
+        scan, self._pending_scan = self._pending_scan, None
+        if scan is None:
+            return
+        if not scan["candidates"]:
+            scan["quote"] = {k: v for k, v in scan["quote"].items() if k != "books"}
+        quote = scan["quote"]
+        key = (scan["reason"], scan["candidates"], quote.get("status"),
+               json.dumps(quote.get("legs"), sort_keys=True, default=str))
+        now = time.monotonic()
+        if (not scan["candidates"] and self._last_recorded is not None and self._last_recorded[0] == key
+                and now - self._last_recorded[1] < SCAN_RECORD_KEEPALIVE):
+            return
+        self._last_recorded = (key, now)
+        self.kalshi_broker.observe("scan_complete", scan)
 
     # -- execution -------------------------------------------------------------
 
@@ -521,9 +592,16 @@ class Engine:
     def execute(self, basket: Basket) -> None:
         event = self.pair.kalshi_event
         intended = {(leg["ticker"], leg["contract"]) for leg in basket.legs}
-        current, why = self.price_pair(recheck=intended)
+        if self.streaming and not self.changed.is_set():
+            # No book or metadata update since this basket was priced: a reprice would
+            # read the same books, so the recheck holds without repeating the work.
+            current, why, recheck = basket, "ok", "unchanged_books"
+        else:
+            current, why = self.price_pair(recheck=intended)
+            recheck = "repriced"
         if current is None or {(leg["ticker"], leg["contract"]) for leg in current.legs} != intended:
-            self.reject(event, "recheck_failed", why=why if current is None else "legs_changed")
+            self.reject(event, "recheck_failed", every=True, recheck=recheck,
+                        why=why if current is None else "legs_changed")
             return
         capital_limit = self.limits()
         edge = max(Decimal(str(self.cfg.min_edge)), 1 - capital_limit / current.sets)
@@ -534,11 +612,11 @@ class Engine:
                                                        "count": str(quantity)})["status"] == "ready"
             widened = split_limits(current.legs, current.sets, edge, fundable)
             if widened is None:
-                self.reject(event, "slippage_profit_floor")
+                self.reject(event, "slippage_profit_floor", every=True)
                 return
             current.legs = widened
             if sum(current.sets * decimal(l["limit"]) + decimal(l["fee"]) for l in widened) > self.limits():
-                self.reject(event, "slippage_capital_limit")
+                self.reject(event, "slippage_capital_limit", every=True)
                 return
         blocked = self.check_basket(current)
         if blocked:
@@ -548,9 +626,9 @@ class Engine:
         context = {"trade_id": trade_id, "experiment_id": self.experiment.id, "strategy": STRATEGY,
                    "kalshi_event": event, "polymarket_event": self.pair.polymarket_event,
                    "pair": asdict(self.pair), "sets": current.sets, "intended_legs": current.legs,
-                   "expected_net": str(current.net), "edge": str(current.edge), "apr": current.apr, "days": current.days}
-        # The thinnest book first: it is the leg most likely to come up short.
-        legs = sorted(current.legs, key=lambda leg: decimal(leg["depth"]))
+                   "expected_net": str(current.net), "edge": str(current.edge), "apr": current.apr, "days": current.days,
+                   "recheck": recheck}
+        legs, context["first_leg"] = self.leg_order(current.legs)
         target, outcomes, sent = Decimal(current.sets), [], []
         failure: BaseException | None = None
         attempted: tuple[dict[str, Any], str] | None = None
@@ -649,6 +727,35 @@ class Engine:
             self.counters["baskets"] += 1
         log.info("BASKET %s %s sets, expected net %s; actual %s", event, current.sets, current.net, outcomes)
 
+    @property
+    def streaming(self) -> bool:
+        return self.kalshi_stream is not None and self.stream_book is not None
+
+    def quiet_seconds(self) -> dict[str, float]:
+        """Per venue, seconds since its priced book last received an update (streams only)."""
+        books = self.scan_quote.get("books") or {}
+        ages: dict[str, float] = {}
+        for book in (books.get("kalshi") or {}).values():
+            age = (book.get("execution_quote") or {}).get("receive_age_seconds")
+            if age is not None:
+                ages["kalshi"] = max(ages.get("kalshi", 0.0), float(age))
+        age = ((books.get("polymarket") or {}).get("execution_quote") or {}).get("receive_age_seconds")
+        if age is not None:
+            ages[self.pair.venue] = float(age)
+        return ages
+
+    def leg_order(self, legs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+        """The lagging venue's leg first: when one book has gone quiet while the other
+        moved, the quiet book holds the quote most likely to be repriced away. Without
+        a clear lag, the thinnest book first: it is the leg most likely to come up short."""
+        ages = self.quiet_seconds()
+        venues = [leg["venue"] for leg in legs]
+        if len(set(venues)) == 2 and all(v in ages for v in venues) \
+                and abs(ages[venues[0]] - ages[venues[1]]) > LAGGING_LEG_SECONDS:
+            older = max(venues, key=lambda v: ages[v])
+            return sorted(legs, key=lambda leg: leg["venue"] != older), "lagging_venue"
+        return sorted(legs, key=lambda leg: decimal(leg["depth"])), "thinnest_book"
+
     def unwind(self, leg: dict[str, Any], count: Decimal, context: dict[str, Any]) -> dict[str, Any]:
         """Sell excess at visible bids, without an entry-price loss floor."""
         ticker, venue = leg["ticker"], venue_of(leg["ticker"])
@@ -733,7 +840,7 @@ class Engine:
             return
         self._entry_waiting = False
         try:
-            basket = self.scan(defer=True)
+            basket = self.scan(defer=True, measure_now=False)
             reason = str(self._pending_scan["reason"]) if self._pending_scan else "unknown"
             if reason != self._pause_reason:
                 log.info("Execution scan: %s", reason)
@@ -752,10 +859,23 @@ class Engine:
                 self.kalshi_broker.observe("execution_paused", {"reason": reason})
                 self._pause_reason = reason
         finally:
-            self.flush_scan()
+            # Route diagnostics and the scan record come after any order.
+            self.finish_scan()
+
+    def order_clients(self) -> list[Any]:
+        """Clients that send real orders: none in paper or dry-run mode."""
+        if not self.live or self.cfg.dry_run:
+            return []
+        clients = [getattr(b.adapter, attr) for b in self.brokers.values()
+                   for attr in ("api", "client") if hasattr(getattr(b.adapter, attr, None), "warm")]
+        return list({id(c): c for c in clients}.values())
 
     def run(self, once: bool = False) -> None:
         deadline = time.monotonic() + self.cfg.duration_minutes * 60 if self.cfg.duration_minutes else None
+        warmer = None
+        if self.cfg.warm_seconds and self.order_clients():
+            warmer = ConnectionWarmer(self.order_clients(), self.cfg.warm_seconds)
+            warmer.start()
         scan_quotes = True
         try:
             while True:
@@ -777,6 +897,8 @@ class Engine:
                     time.sleep(wait)
                     scan_quotes = True
         finally:
+            if warmer is not None:
+                warmer.close()
             if self.metadata is not None:
                 self.metadata.close()
             if self.kalshi_stream is not None:
