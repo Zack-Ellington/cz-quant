@@ -96,3 +96,35 @@ def test_the_cutoff_is_measured_from_now_not_from_when_the_run_was_prepared(monk
     closes = datetime.fromisoformat("2026-11-30T18:30:00+00:00")
     monkeypatch.setattr(rolling.time, "time", lambda: closes.timestamp() - 100)
     assert rolling.remaining_minutes(closes, SPEC) < 0  # inside the last two minutes: do not run
+
+
+def test_a_run_length_ends_the_window_run_on_time_and_starts_no_new_window(tmp_path, monkeypatch):
+    import json
+    import rolling
+    from datetime import datetime
+    pair, _ = window_pair(kalshi_market(), us_market(), SPEC)
+    closes = datetime.fromisoformat(pair["resolves_at"])
+    clock = [closes.timestamp() - 600]  # ten minutes before close, eight before the cutoff
+    monkeypatch.setattr(rolling.time, "time", lambda: clock[0])
+    monkeypatch.setattr(rolling.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setenv("STRATEGY_RUNS_DIR", str(tmp_path))
+    monkeypatch.setattr(rolling, "current_window", lambda *a: (pair, "ok"))
+    monkeypatch.setattr(rolling, "settling", lambda *a: ())
+    runs = []
+
+    class FakeEngine:
+        def __init__(self, cfg):
+            self.cfg, self.store = cfg, Store(tmp_path)
+
+        def run(self):
+            runs.append(self.cfg.duration_minutes)
+            clock[0] += self.cfg.duration_minutes * 60
+
+    monkeypatch.setattr(rolling, "Engine", FakeEngine)
+    config = tmp_path / "c.json"
+    config.write_text(json.dumps({"id": "btc", "portfolio": {"kalshi": "k", "polymarket_us": "p"},
+                                  "mode": "paper", "rolling": SPEC, "parameters": {}}))
+    start = clock[0]
+    rolling.main(["--config", str(config), "--minutes", "3"])
+    assert runs == [pytest.approx(3)]
+    assert clock[0] == pytest.approx(start + 180)  # stops at the limit, not at the window's close

@@ -117,6 +117,8 @@ def build(data: dict[str, Any], pair: dict[str, Any], closes: datetime, prior: t
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", required=True)
+    p.add_argument("--minutes", type=float, help="stop after this many minutes: the current window's run "
+                   "ends on time and no new window starts")
     a = p.parse_args(argv)
     if not os.environ.get("STRATEGY_RUNS_DIR"):
         p.error("export STRATEGY_RUNS_DIR before starting")
@@ -125,7 +127,11 @@ def main(argv: list[str] | None = None) -> None:
     spec = data["rolling"]
     kalshi, us = Kalshi(authenticated=False), PolymarketUS.from_env(authenticated=False)
     last_reason = None
+    deadline = time.time() + a.minutes * 60 if a.minutes else None
     while True:
+        if deadline is not None and time.time() >= deadline:
+            log.info("Run length reached; stopping")
+            return
         try:
             pair, reason = current_window(kalshi, us, spec, datetime.now(timezone.utc))
         except Exception as exc:
@@ -152,6 +158,8 @@ def main(argv: list[str] | None = None) -> None:
             try:
                 # The engine's deadline counts from run(); start-up can wait on the ledger lock.
                 engine.cfg.duration_minutes = remaining_minutes(closes, spec)
+                if deadline is not None:
+                    engine.cfg.duration_minutes = min(engine.cfg.duration_minutes, (deadline - time.time()) / 60)
                 if engine.cfg.duration_minutes > 0:
                     engine.run()
             finally:
@@ -163,8 +171,11 @@ def main(argv: list[str] | None = None) -> None:
             if data["mode"] == "live":
                 raise  # A live failure needs an operator, not another window.
             time.sleep(30)
+        if deadline is not None and time.time() >= deadline:
+            log.info("Run length reached; stopping")
+            return
         # Never start a second run on the same window.
-        time.sleep(max(0.0, closes.timestamp() - time.time()) + 1)
+        time.sleep(max(0.0, min(closes.timestamp() + 1, deadline or float("inf")) - time.time()))
 
 
 if __name__ == "__main__":
