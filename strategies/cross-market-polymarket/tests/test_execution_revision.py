@@ -140,7 +140,7 @@ def test_metadata_failure_invalidates_then_recovers_without_stopping():
     metadata.fetch = lambda: {'fee': '.08'}
     metadata.refresh()
     assert metadata.snapshot() == {'fee': '.08'}
-    metadata.started_at -= 16
+    metadata.started_at -= Metadata.max_age + 1
     with pytest.raises(QuoteUnavailable):
         metadata.snapshot()
 

@@ -15,9 +15,10 @@ log = logging.getLogger(__name__)
 
 
 class Metadata:
-    # Market state and fee schedules are references, not execution quotes.
-    refresh_seconds = 5.0
-    max_age = 15.0
+    # Market state and fee schedules are references, not execution quotes. They rarely
+    # change within a window; refreshing more often only took CPU from the order path.
+    refresh_seconds = 15.0
+    max_age = 45.0
 
     def __init__(self, fetch: Callable[[], Any], changed: threading.Event):
         self.fetch, self.changed = fetch, changed

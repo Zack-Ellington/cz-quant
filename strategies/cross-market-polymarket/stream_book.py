@@ -19,6 +19,8 @@ class QuoteUnavailable(ValueError):
 
 
 class StreamBook:
+    resubscribe_after = 10.0  # seconds without any message before the subscription is replaced
+
     def __init__(self, client: PolymarketUS, slug: str, max_age: float,
                  changed: threading.Event | None = None):
         self.client, self.slug, self.max_age = client, slug, max_age
@@ -90,10 +92,16 @@ class StreamBook:
                     socket.send(json.dumps({"subscribe": {"requestId": "execution-book",
                         "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
                         "marketSlugs": [self.slug], "responsesDebounced": False}}))
+                    heard = time.monotonic()
                     while not self.stop.is_set():
                         try:
                             self.accept(json.loads(socket.recv(timeout=1)))
+                            heard = time.monotonic()
                         except TimeoutError:
+                            # A subscription made as a market opens can get an old CLOSED snapshot and
+                            # then nothing, while new subscriptions get the live book: subscribe again.
+                            if time.monotonic() - heard > self.resubscribe_after:
+                                raise QuoteUnavailable("polymarket_websocket_silent")
                             continue
             except Exception as exc:
                 if not self.stop.is_set():

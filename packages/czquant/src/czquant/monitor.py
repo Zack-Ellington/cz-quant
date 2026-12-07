@@ -184,7 +184,10 @@ def account_pass(store: Store, api: Any) -> dict[str, Any]:
     for (sub, exchange), group in groups.items():
         lead = group[0]["metadata"]
         ids = [p["id"] for p in group]
-        for settlement in api.pages("/portfolio/settlements","settlements",**scope(lead),min_ts=since,limit=1000):
+        # Without exchange_index Kalshi answers for exchange 0 or the whole account
+        # (the balance is the total of every exchange), not the exchange this group trades.
+        account = {**scope(lead), "exchange_index": exchange}
+        for settlement in api.pages("/portfolio/settlements","settlements",**account,min_ts=since,limit=1000):
             source = f"settlement:{settlement.get('exchange_index',0)}:{sub}:{settlement['ticker']}:{settlement['settled_time']}"
             if store.db.execute("SELECT 1 FROM events WHERE source_key=?",(source,)).fetchone():
                 continue
@@ -217,9 +220,9 @@ def account_pass(store: Store, api: Any) -> dict[str, Any]:
                         source=source+':'+lot['record_id'],at=settlement['settled_time'])
                 store.append('account_evidence',{'kind':'settlement','raw':settlement},
                              holders[0] if len(holders)==1 else None,source=source)
-        actual = api.get("/portfolio/balance", scope(lead))
+        actual = api.get("/portfolio/balance", account)
         cash = decimal(actual["balance_dollars"]) if "balance_dollars" in actual else decimal(actual["balance"]) / 100
-        observed_positions = list(api.pages("/portfolio/positions", "market_positions", **scope(lead), limit=1000))
+        observed_positions = list(api.pages("/portfolio/positions", "market_positions", **account, limit=1000))
         # Another venue's lots are reconciled by that venue's monitor.
         expected_positions = kalshi_positions(store, group)
         actual_positions = {row["ticker"]:decimal(row["position_fp"]) for row in observed_positions if decimal(row["position_fp"])}

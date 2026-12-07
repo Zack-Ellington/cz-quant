@@ -155,3 +155,86 @@ def test_an_unfinished_opportunity_waits_for_the_edge_to_close(setup):
     build(spec).step()
     rows, used = latency.opportunities(latency.read(latency.connect(store.path), spec.portfolio.values()))
     assert rows == [] and used == 0
+
+
+def test_a_scan_reads_each_pools_ledger_once_for_all_basket_sizes(setup, monkeypatch):
+    store, create, build = setup
+    engine = build(create(), max_sets=20)
+    calls = []
+    original = type(store).reserved
+    monkeypatch.setattr(type(store), "reserved", lambda self, pool: calls.append(pool) or original(self, pool))
+    assert engine.scan() is not None
+    # One read per pool for pricing and one for the route diagnostics, not one per size.
+    assert len(calls) <= 2 * len(engine.brokers)
+
+
+def test_orders_are_never_submitted_inside_a_scans_ledger_read(setup):
+    _, create, build = setup
+    engine = build(create())
+    with engine.one_ledger_read(), pytest.raises(RuntimeError):
+        engine.kalshi_broker.submit({"ticker": engine.pair.outcomes[0].kalshi, "side": "bid",
+                                     "price": "0.5", "count": "1"})
+
+
+@pytest.mark.parametrize("mode", ["live", "paper"])
+def test_live_kalshi_refuses_a_market_on_another_exchange(setup, mode):
+    store, create, build = setup
+    engine = build(create(mode=mode))
+    market = engine.kalshi.market
+    engine.kalshi.market = lambda ticker: {**market(ticker), "exchange_index": 2}
+    engine.step()
+    intents = [e for e in store.events(kinds=("order",)) if e["data"]["status"] == "intent"]
+    reason = scans(store)[-1]["data"]["reason"]
+    if mode == "live":  # the pool trades on exchange 0: the venue would answer market_not_found
+        assert reason == "kalshi_exchange_mismatch" and not intents
+    else:
+        assert reason == "ok" and intents
+
+
+def test_book_updates_between_scans_are_priced_together(setup, monkeypatch):
+    import threading
+    import time
+    _, create, build = setup
+    engine = build(create(), interval_seconds=5, min_scan_seconds=0.2)
+    engine.cfg.execution_websocket = True
+    times = []
+    stop = threading.Event()
+
+    def step(**kwargs):
+        times.append(time.monotonic())
+        if len(times) == 3:
+            stop.set()
+            raise KeyboardInterrupt()
+
+    def publish():  # an update every 5 ms, as the Kalshi BTC book sends
+        while not stop.is_set():
+            engine.changed.set()
+            time.sleep(.005)
+
+    monkeypatch.setattr(engine, "step", step)
+    publisher = threading.Thread(target=publish)
+    publisher.start()
+    with pytest.raises(KeyboardInterrupt):
+        engine.run()
+    publisher.join()
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert all(.15 <= g < 1 for g in gaps), gaps  # not one per 5 ms update, nor the 5 s watchdog (Windows clocks tick ~15 ms)
+
+
+def test_min_scan_seconds_must_not_be_negative(setup):
+    _, create, build = setup
+    with pytest.raises(ValueError, match="min_scan_seconds"):
+        build(create(), min_scan_seconds=-1)
+
+
+def test_recovery_reruns_only_when_the_ledger_changed(setup, monkeypatch):
+    store, create, build = setup
+    engine = build(create(), min_edge=.9)  # scans only: nothing traded
+    calls = []
+    original = engine._recover
+    monkeypatch.setattr(engine, "_recover", lambda: calls.append(1) or original())
+    engine.step(); engine.step(); engine.step()
+    assert not calls  # recovered when built; scan records alone change nothing to recover
+    engine.kalshi_broker.observe("halt", {"reason": "operator halt"})
+    engine.step()
+    assert len(calls) == 1 and engine.halted == "operator halt"

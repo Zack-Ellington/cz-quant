@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -104,6 +105,10 @@ class ConnectionWarmer:
 class Config:
     experiment: Experiment
     interval_seconds: float = 0.1  # REST polling / streaming recovery watchdog
+    # Streaming: least time from one scan's start to the next. Book updates arriving in
+    # between are priced together instead of one scan each (the Kalshi BTC book changes
+    # every few ms), leaving CPU for the feeds and the order path.
+    min_scan_seconds: float = 0.02
     profit_slippage: bool = False
     execution_websocket: bool = False
     quote_max_age: float = 2.0
@@ -138,6 +143,8 @@ class Config:
         if (not 0 < self.max_capital_frac <= 1 or self.max_sets < 1
                 or not math.isfinite(self.interval_seconds) or self.interval_seconds <= 0):
             raise ValueError("capital fraction, basket size and scan interval must be positive")
+        if not math.isfinite(self.min_scan_seconds) or self.min_scan_seconds < 0:
+            raise ValueError("min_scan_seconds must be finite and not negative")
         if not math.isfinite(self.quote_max_age) or self.quote_max_age <= 0:
             raise ValueError("quote_max_age must be finite and positive")
         if self.dry_run and self.experiment.mode != "live":
@@ -255,6 +262,29 @@ class Engine:
                 if (lot["market"], lot["side"].upper()) not in self.pair.contracts(venue):
                     raise ValueError(f"incompatible existing holdings in {broker.pool_id}; reconcile before starting this pair")
 
+    @contextmanager
+    def one_ledger_read(self):
+        """Price every basket size of a scan against one read of each pool's ledger.
+        Selection only: execution checks and submits against the current ledger."""
+        with ExitStack() as stack:
+            for broker in self.brokers.values():
+                stack.enter_context(broker.frozen())
+            yield
+
+    def kalshi_exchange_block(self, markets: dict[str, Any]) -> str | None:
+        """A live Kalshi order goes to the cash pool's exchange. A market listed on
+        another exchange is not found there (404 market_not_found), so it cannot trade."""
+        if not self.live:
+            return None
+        pool = self.kalshi_broker.metadata.get("exchange_index", 0)
+        if all(m.get("exchange_index", 0) == pool for m in markets.values()):
+            return None
+        if not self._throttled(("exchange", pool), 300):
+            log.warning("Kalshi markets %s are on exchange %s but cash pool %s trades on exchange %s",
+                        sorted(markets), sorted({m.get("exchange_index", 0) for m in markets.values()}),
+                        self.kalshi_broker.pool_id, pool)
+        return "kalshi_exchange_mismatch"
+
     def budget_block(self, basket: Basket) -> str | None:
         """Check limit costs and broker reservations against each selected pool."""
         need: dict[str, Decimal] = {}
@@ -293,8 +323,25 @@ class Engine:
 
     # -- state ---------------------------------------------------------------
 
+    RESUME_KINDS = ("transaction", "observation", "correction", "order")
+    RESUME_OBSERVATIONS = ("halt", "halt_cleared", "basket_settled", "basket_execution")
+
     def resume(self) -> None:
-        """Recover actual holdings and the halt state from the shared store."""
+        """Recover actual holdings and the halt state from the shared store. Skipped while
+        no pool has a new transaction, correction, order event or halt-related record
+        since the last full recovery (scans alone change nothing here)."""
+        seen = getattr(self, "_resumed_through", None)
+        # Amends change an order's reservation, and so the cash available.
+        changes = self.RESUME_OBSERVATIONS + ("amend_intent", "amend_acknowledged")
+        if seen is not None and not any(self.store.events(pool, kinds=self.RESUME_KINDS,
+                observations=changes, after_sequence=sequence) for pool, sequence in seen.items()):
+            return
+        through = {b.pool_id: self.store.db.execute("SELECT COALESCE(MAX(sequence), 0) FROM events WHERE portfolio_id=?",
+                                                    (b.pool_id,)).fetchone()[0] for b in self.brokers.values()}
+        self._recover()
+        self._resumed_through = through
+
+    def _recover(self) -> None:
         # Read orders before lots so reconciliation cannot make older lots look incomplete.
         awaiting = {o["context"].get("trade_id") for b in self.brokers.values()
                     for o in b.orders(("pending", "unknown", "acknowledged"))}
@@ -303,7 +350,7 @@ class Engine:
         self.bankroll = state.contributed
         events = active_events(sorted(
             [e for b in self.brokers.values() for e in self.store.events(b.pool_id,
-             kinds=("transaction", "observation", "correction", "order"), observations=("halt", "halt_cleared", "basket_settled", "basket_execution"))],
+             kinds=self.RESUME_KINDS, observations=self.RESUME_OBSERVATIONS)],
             key=lambda e: (e["effective_at"], e["sequence"])))
         observations = [e for e in events if e["type"] == "observation"]
         cleared = {e["data"]["halt_id"] for e in observations if e["data"].get("kind") == "halt_cleared"}
@@ -472,6 +519,9 @@ class Engine:
                 raise ValueError("Kalshi metadata differs from the prepared pair")
             if market["status"] not in ("active", "open"):
                 return None, "kalshi_not_trading"
+        blocked = self.kalshi_exchange_block(markets)
+        if blocked:
+            return None, blocked
         if schedule["fee_type"] not in FEE_TYPES:
             return None, "unsupported_kalshi_fees"
         multiplier = decimal(schedule.get("fee_multiplier", "1"))
@@ -522,9 +572,10 @@ class Engine:
         self.scan_offers = offers
         self.scan_quote["status"] = "ok"
         days = max((datetime.fromisoformat(pair.resolves_at).timestamp() - time.time()) / 86400, 1 / 24)
-        return best(offers, days, self.cfg.risk_free, self.cfg.max_sets, self.limits(),
-                    Decimal(str(self.cfg.min_net)), Decimal(str(self.cfg.min_edge)), self.cfg.max_apr,
-                    self.cfg.require_cross, fundable=lambda basket: self.budget_block(basket) is None)
+        with self.one_ledger_read():
+            return best(offers, days, self.cfg.risk_free, self.cfg.max_sets, self.limits(),
+                        Decimal(str(self.cfg.min_net)), Decimal(str(self.cfg.min_edge)), self.cfg.max_apr,
+                        self.cfg.require_cross, fundable=lambda basket: self.budget_block(basket) is None)
 
     def scan(self, *, defer: bool = False, measure_now: bool = True) -> Basket | None:
         """Price the pair. The route diagnostic is measured here, or by finish_scan after
@@ -532,7 +583,8 @@ class Engine:
         self.counters["scans"] += 1
         basket, reason = None, "scan_error"
         try:
-            basket, reason = self.price_pair()
+            with self.one_ledger_read():
+                basket, reason = self.price_pair()
         finally:
             self._pending_scan = {"reason": reason, "candidates": int(basket is not None),
                 "pair": self.pair.kalshi_event, "basket": basket.summary() if basket else None,
@@ -552,9 +604,10 @@ class Engine:
         quote = self._pending_scan["quote"]
         try:
             names = {alias: name for name, alias in self.pair.evidence.get("kalshi", [])}
-            quote.update(measure(offers,
-                [names.get(o.kalshi.rsplit("-", 1)[-1], o.kalshi.rsplit("-", 1)[-1]) for o in self.pair.outcomes],
-                self.cfg.max_sets, self.limits(), lambda b: self.budget_block(b) is None))
+            with self.one_ledger_read():
+                quote.update(measure(offers,
+                    [names.get(o.kalshi.rsplit("-", 1)[-1], o.kalshi.rsplit("-", 1)[-1]) for o in self.pair.outcomes],
+                    self.cfg.max_sets, self.limits(), lambda b: self.budget_block(b) is None))
         except Exception:
             log.exception("Could not measure scan quotes")
             quote.update(status="error", legs=[], routes=[])
@@ -892,7 +945,10 @@ class Engine:
                 if deadline:
                     wait = max(0.0, min(wait, deadline - time.monotonic()))
                 if self.cfg.execution_websocket:
-                    scan_quotes = self.changed.wait(wait)
+                    gap = min(wait, max(0.0, self.cfg.min_scan_seconds - (time.monotonic() - started)))
+                    if gap:
+                        time.sleep(gap)  # updates meanwhile are kept in `changed`
+                    scan_quotes = self.changed.wait(max(0.0, wait - gap))
                 else:
                     time.sleep(wait)
                     scan_quotes = True

@@ -120,19 +120,23 @@ class KalshiStreamBook:
         while not self.stop.is_set():
             self.clear()
             try:
+                # No per-message compression: the BTC book sends ~1,000 small updates a
+                # second, and inflating each cost about a quarter of the feed's CPU.
                 with connect(url, additional_headers=self.client.headers("GET", path),
-                             open_timeout=10, close_timeout=1, ping_interval=None) as socket:
+                             open_timeout=10, close_timeout=1, ping_interval=None, compression=None) as socket:
                     self.socket = socket
                     socket.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {
                         "channels": ["orderbook_delta"], "market_tickers": sorted(self.tickers)}}))
                     pong, sent = socket.ping(), time.monotonic()
                     while not self.stop.is_set():
                         now = time.monotonic()
-                        if pong is not None and now - sent > self.max_age / 2:
-                            raise QuoteUnavailable("kalshi_websocket_pong_timeout")
+                        # A pong already received counts even when this loop noticed it late
+                        # (busy applying a burst of updates); only a missing pong times out.
                         if pong is not None and pong.is_set():
                             self.confirmed_pong()
                             pong = None
+                        if pong is not None and now - sent > self.max_age / 2:
+                            raise QuoteUnavailable("kalshi_websocket_pong_timeout")
                         if pong is None and now - sent >= self.max_age / 2:
                             pong, sent = socket.ping(), now
                         try:
