@@ -1,0 +1,18 @@
+[Unit]
+Description=Live Kalshi sum check with unwind (pool live-sum-check-kalshi), dry run
+After=network-online.target sum-live-monitor.service
+
+[Service]
+Environment=STRATEGY_RUNS_DIR=%h/runs
+Environment=CZQUANT_PORTFOLIO=live-sum-check-kalshi
+# Private live values stay off the public repo: live.env (mode 600, copied with
+# deploy.sh --secret) sets SUM_LIVE_BANKROLL, the live capital in dollars.
+EnvironmentFile=%h/sum-unwind/live.env
+# DRY RUN: orders are built and recorded, nothing is sent. Going live means removing
+# --dry-run here; that step is the operator's.
+ExecStart=%h/sum-unwind/cz-quant/deploy/sum-unwind/run.sh --live --dry-run --bankroll ${SUM_LIVE_BANKROLL} --survival-table %h/sum-unwind/runs/survival.json
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
