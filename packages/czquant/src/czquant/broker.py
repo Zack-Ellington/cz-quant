@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from decimal import Decimal, ROUND_CEILING
 from typing import Any
 
@@ -47,15 +49,37 @@ class Broker:
             raise ValueError("execution adapter belongs to a different cash-pool venue")
         self.run_id = run_id or uuid.uuid4().hex
         self.mode, self.metadata = pool["mode"], pool["metadata"]
+        self._frozen: dict[Any, Any] | None = None
 
     @property
     def portfolio(self) -> str:
         """Deprecated ownership spelling for older single-venue callers."""
         return self.pool_id
 
+    @contextmanager
+    def frozen(self) -> Iterator[None]:
+        """Read this pool's ledger once for many read-only checks (pricing every basket
+        size of a scan). Checks inside use the first read; submit refuses to run inside,
+        so every order is still checked against the current ledger."""
+        if self._frozen is not None:
+            yield
+            return
+        self._frozen = {}
+        try:
+            yield
+        finally:
+            self._frozen = None
+
+    def _memo(self, key: Any, compute: Callable[[], Any]) -> Any:
+        if self._frozen is None:
+            return compute()
+        if key not in self._frozen:
+            self._frozen[key] = compute()
+        return self._frozen[key]
+
     def state(self) -> State:
         """Only this cash pool's cash and holdings, in paper and live mode."""
-        return portfolio_state(self.store, self.pool_id)
+        return self._memo("state", lambda: portfolio_state(self.store, self.pool_id))
 
     def _check_venue(self, ticker: str) -> None:
         if venue_of(ticker) != self.venue:
@@ -67,13 +91,15 @@ class Broker:
         Booked fills replace confirmations rather than adding to them. Pending
         quantities are kept separately: they can reserve closes or open exposure.
         """
-        acknowledgements = {e['data']['client_order_id']: e['data']
-                            for e in self.store.events(self.pool_id, kinds=('order',))
-                            if e['data'].get('status') == 'acknowledged'}
+        acknowledgements = self._memo('acknowledgements', lambda: {
+            e['data']['client_order_id']: e['data'] for e in self.store.events(self.pool_id, kinds=('order',))
+            if e['data'].get('status') == 'acknowledged'})
         net = sum((lot['quantity'] * (1 if lot['side'] == 'yes' else -1)
                    for lot in self.state().lots.values() if lot['market'] == ticker), Decimal(0))
         pending = {'bid': Decimal(0), 'ask': Decimal(0)}
-        for row in self.store.db.execute('SELECT * FROM orders WHERE portfolio_id=?', (self.pool_id,)):
+        rows = self._memo('orders', lambda: self.store.db.execute(
+            'SELECT * FROM orders WHERE portfolio_id=?', (self.pool_id,)).fetchall())
+        for row in rows:
             other = json.loads(row['request'])
             if other['ticker'] != ticker:
                 continue
@@ -95,12 +121,15 @@ class Broker:
         if decimal(order['count']) <= self._closing_quantity(order):
             return None
         pool = {'id': self.pool_id, 'venue': self.venue, 'mode': self.mode, 'metadata': self.metadata}
-        return netting_conflict(self.store, pool, order['ticker'], 'yes' if order['side'] == 'bid' else 'no')
+        side = 'yes' if order['side'] == 'bid' else 'no'
+        return self._memo(('netting', order['ticker'], side),
+                          lambda: netting_conflict(self.store, pool, order['ticker'], side))
 
     def _check_active(self, ticker: str) -> None:
         # Called under the write transaction: a long-running broker must observe
         # retirement performed by another process before it records another intent.
-        self.metadata = next(p['metadata'] for p in self.store.pools() if p['id'] == self.pool_id)
+        self.metadata = self._memo('metadata', lambda: next(
+            p['metadata'] for p in self.store.pools() if p['id'] == self.pool_id))
         if self.metadata.get('retired_at'):
             raise ValueError(f'cash pool {self.pool_id} is retired')
         if self.metadata.get('reserve'):
@@ -127,7 +156,7 @@ class Broker:
     @property
     def available(self) -> Decimal:
         """Unreserved cash owned by this venue allocation, in either mode."""
-        return self.state().cash - self.store.reserved(self.pool_id)
+        return self.state().cash - self._memo('reserved', lambda: self.store.reserved(self.pool_id))
 
     @property
     def unresolved_orders(self) -> int:
@@ -188,11 +217,16 @@ class Broker:
         Returns ready/rejected and required cash. A ready result is not a reservation;
         submit repeats these checks atomically when recording the intent.
         """
+        if self._frozen is not None:  # one consistent read already taken for this scan
+            self._validate_order(order)
+            return self._check_budget(order)
         with self.store.transaction():
             self._validate_order(order)
             return self._check_budget(order)
 
     def submit(self, order: dict[str, Any], context: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self._frozen is not None:
+            raise RuntimeError("orders are never submitted against a frozen ledger read")
         order, context = dict(order), json.loads(encode(context or {}))
         identifier = order.setdefault("client_order_id", str(uuid.uuid4()))
         with self.store.transaction():

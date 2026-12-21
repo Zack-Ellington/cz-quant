@@ -58,12 +58,17 @@ def decimal(value: Any) -> Decimal:
     return result
 
 
+LOCK_TIMEOUT_SECONDS = 300
+
+
 class Store:
     def __init__(self, root: str | Path | None = None):
         self.root = Path(root or os.environ.get("STRATEGY_RUNS_DIR", "runs")).expanduser()
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "accounting.sqlite3"
-        self.db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        # Writers wait for the lock rather than fail: an uncached portfolio replay on a large
+        # ledger can hold it for tens of seconds, and a failed write crashes traders and monitors.
+        self.db = sqlite3.connect(self.path, timeout=LOCK_TIMEOUT_SECONDS, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         # portfolio -> cached accounting replay (see accounting.portfolio_state).
         self.state_cache: dict[str, Any] = {}

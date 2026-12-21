@@ -83,6 +83,74 @@ def test_reconnect_clears_cache_and_signs_again(monkeypatch):
     assert f.data is None
 
 
+def test_a_silent_subscription_is_replaced(monkeypatch):
+    """Polymarket US can answer a subscription made as a market opens with an old CLOSED snapshot
+    and then never publish to it, while new subscriptions get the live book."""
+    from contextlib import contextmanager
+    client = SimpleNamespace(api="https://api.polymarket.us", headers=lambda *a: {})
+    f = StreamBook(client, "game", 2)
+    clock = [0.0]
+    monkeypatch.setattr("stream_book.time.monotonic", lambda: clock[0])
+    calls = []
+
+    class Silent:
+        def __init__(self):
+            self.sent = False
+
+        def send(self, s):
+            pass
+
+        def recv(self, timeout):
+            if not self.sent:
+                self.sent = True
+                return '{"marketData": {"marketSlug": "game", "state": "MARKET_STATE_CLOSED", ' \
+                       '"transactTime": "2026-12-07T01:03:01Z", "bids": [], "offers": []}}'
+            clock[0] += 1  # one quiet second per poll
+            raise TimeoutError
+
+    @contextmanager
+    def connection(*a, **k):
+        calls.append(clock[0])
+        if len(calls) == 2:
+            f.stop.set()
+        yield Silent()
+
+    monkeypatch.setattr("stream_book.connect", connection)
+    monkeypatch.setattr(f.stop, "wait", lambda *a: None)
+    f._run()
+    assert len(calls) == 2
+    assert calls[1] - calls[0] == pytest.approx(StreamBook.resubscribe_after, abs=1.5)
+
+
+def test_a_live_subscription_is_kept(monkeypatch):
+    from contextlib import contextmanager
+    import json
+    client = SimpleNamespace(api="https://api.polymarket.us", headers=lambda *a: {})
+    f = StreamBook(client, "game", 2)
+    clock = [0.0]
+    monkeypatch.setattr("stream_book.time.monotonic", lambda: clock[0])
+    calls = []
+
+    class Live:
+        def send(self, s):
+            pass
+
+        def recv(self, timeout):
+            clock[0] += 1
+            if clock[0] > 3 * StreamBook.resubscribe_after:
+                f.stop.set()
+            return json.dumps(message())
+
+    @contextmanager
+    def connection(*a, **k):
+        calls.append(1)
+        yield Live()
+
+    monkeypatch.setattr("stream_book.connect", connection)
+    f._run()
+    assert len(calls) == 1
+
+
 def test_execution_pricing_never_falls_back_to_rest(setup, monkeypatch):
     store, create, build = setup
     engine = build(create())
@@ -131,3 +199,21 @@ def test_disconnect_after_first_fill_blocks_second_and_retains_repair(setup, mon
     assert len([e for e in store.events(kinds=("order",)) if e['data']['status']=='intent']) == 1
     assert engine.halted
     assert broker.state().lots
+
+
+def test_book_age_is_split_into_transport_and_parse(tmp_path, monkeypatch):
+    trace = tmp_path / "trace.csv"
+    monkeypatch.setenv("POLYMARKET_TRACE", str(trace))
+    f = feed()
+    sent = message(age=0.5)
+    f.accept(sent, arrived=time.time() - 0.2)
+    quote = f.snapshot()["execution_quote"]
+    assert 0.25 < quote["transport_seconds"] < 0.35  # their clock -> recv() returned
+    assert 0.15 < quote["parse_seconds"] < 0.5       # recv() -> stored
+    f.accept(sent, arrived=time.time())              # repeat of the same snapshot: traced, not applied
+    f.accept(message())                              # no arrival time (REST): no split
+    assert f.snapshot()["execution_quote"]["transport_seconds"] is None
+    f.close()
+    lines = [line.split(",") for line in trace.read_text().splitlines()]
+    assert [row[3] for row in lines] == ["1", "0"]
+    assert all(row[4] == "MARKET_STATE_OPEN" and float(row[0]) < float(row[1]) <= float(row[2]) for row in lines)

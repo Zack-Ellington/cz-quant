@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from datetime import datetime, timezone
+import threading
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -120,17 +121,77 @@ def trade_rows(orders: list[dict], events: list[dict], pools: set[str]) -> list[
     return sorted(trades.values(), key=lambda r: r["at"] or "", reverse=True)
 
 
+OBSERVATION_WINDOW = timedelta(hours=12)
+WINDOW_SLIDE = 10_000  # sequences the window start must advance before the cache is trimmed
+
+
+def observation_start(db: sqlite3.Connection, since: datetime) -> int:
+    """First sequence recorded at or after `since`: sequences grow with recording time,
+    so a binary search on the primary key avoids reading every observation's data."""
+    cutoff = since.isoformat()
+    lo, hi = 1, (db.execute("SELECT max(sequence) FROM events").fetchone()[0] or 0) + 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        row = db.execute("SELECT recorded_at FROM events WHERE sequence >= ? ORDER BY sequence LIMIT 1", (mid,)).fetchone()
+        if row is not None and row[0] < cutoff:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+_CACHE: dict[str, Any] = {}
+_CACHE_LOCK = threading.Lock()  # the server handles requests on parallel threads
+
+
+def cached_events(db: sqlite3.Connection, root: Path, now: datetime) -> list[dict]:
+    """Selected events, parsed once: the ledger is append-only, so each refresh reads
+    only sequences after the last one seen. The first read starts the window."""
+    with _CACHE_LOCK:
+        return list(_extend(db, root, now))
+
+
+def _extend(db: sqlite3.Connection, root: Path, now: datetime) -> list[dict]:
+    key = str(root)
+    cache = _CACHE.get(key)
+    if cache is None:
+        start = observation_start(db, now - OBSERVATION_WINDOW)
+        cache = _CACHE[key] = {"after": 0, "start": start, "events": []}
+    rows = db.execute("""SELECT sequence, record_id, source_key, schema_version, portfolio_id, run_id, type,
+        effective_at, recorded_at, CASE WHEN type='observation' THEN json_remove(data,'$.quote.books') ELSE data END AS data
+        FROM events WHERE sequence > ? AND (type IN ('run','transaction','correction','order')
+        OR (type IN ('health','account_evidence') AND sequence >= ?)
+        OR (type='observation' AND sequence >= ? AND json_extract(data,'$.kind') IN
+        ('heartbeat','scan_complete','halt','halt_cleared','reject','error',
+         'basket_execution','order_rejected'))) ORDER BY sequence""",
+        (cache["after"], cache["start"], cache["start"])).fetchall()
+    cache["events"].extend(_slim({**dict(r), "data": json.loads(r["data"])}) for r in rows)
+    latest = db.execute("SELECT max(sequence) FROM events").fetchone()[0] or 0
+    cache["after"] = max(cache["after"], latest)
+    # Slide the window: drop observations and health older than it, so the cache stays bounded.
+    start = observation_start(db, now - OBSERVATION_WINDOW)
+    if start > cache["start"] + WINDOW_SLIDE:
+        cache["start"] = start
+        cache["events"] = [e for e in cache["events"]
+                           if e["sequence"] >= start or e["type"] in ("run", "transaction", "correction", "order")]
+    return cache["events"]
+
+
+def _slim(event: dict) -> dict:
+    """Scan captures carry full order books, most of each record; the page never shows them."""
+    quote = event["data"].get("quote") if event["type"] == "observation" else None
+    if isinstance(quote, dict) and "books" in quote:
+        event["data"]["quote"] = {k: v for k, v in quote.items() if k != "books"}
+    return event
+
+
 def snapshot(root: Path) -> dict:
     now = datetime.now(timezone.utc)
     db = sqlite3.connect(f"file:{root / 'accounting.sqlite3'}?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
     try:
         db.execute("BEGIN")
-        rows = db.execute("""SELECT * FROM events WHERE type IN ('run','transaction','correction','order','health','account_evidence')
-            OR (type='observation' AND json_extract(data,'$.kind') IN
-            ('heartbeat','scan_complete','halt','halt_cleared','reject','error',
-             'basket_execution','order_rejected')) ORDER BY sequence""").fetchall()
-        events = [{**dict(r), "data": json.loads(r["data"])} for r in rows]
+        events = cached_events(db, root, now)
         pools = [{**dict(r), "metadata": json.loads(r["metadata"])} for r in db.execute(
             "SELECT p.*,c.venue FROM portfolios p JOIN cash_pools c ON c.id=p.id")]
         orders = [{**dict(r), "request": json.loads(r["request"]), "context": json.loads(r["context"] or "{}")}

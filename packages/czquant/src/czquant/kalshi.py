@@ -17,6 +17,10 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
 from . import ratelimit
 
+# Venues keep an idle connection open for at least 60 s; httpx's default drops it after 5 s,
+# so a rare request (an order) would otherwise pay a new TCP and TLS handshake.
+KEEPALIVE_SECONDS = 300.0
+
 
 class Kalshi:
     def __init__(self, authenticated: bool = True, base_url: str | None = None):
@@ -26,7 +30,12 @@ class Kalshi:
         if self.key_id:
             self.key = serialization.load_pem_private_key(
                 Path(os.environ["KALSHI_PRIVATE_KEY_PATH"]).expanduser().read_bytes(), password=None)
-        self.http = httpx.Client(timeout=30)
+        self.http = httpx.Client(timeout=30, limits=httpx.Limits(keepalive_expiry=KEEPALIVE_SECONDS))
+
+    def warm(self) -> None:
+        """Keep the pooled connection to the order host open: one unsigned public read,
+        outside the shared rate limiter. Its answer is ignored."""
+        self.http.get(self.base + "/exchange/status", timeout=5)
 
     def headers(self, method: str, path: str) -> dict[str, str]:
         """Sign an HTTP or WebSocket handshake path, without query parameters."""

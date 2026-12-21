@@ -44,7 +44,10 @@ def test_scan_capture_preserves_decision_and_venue_reads(setup, monkeypatch, pro
     assert q["legs"][0]["polymarket_ask"] == "0.66"
     assert q["legs"][1]["polymarket_ask"] == "0.38"
     assert len(q["routes"]) == 2
-    assert q["books"]["kalshi"] and q["books"]["polymarket"]
+    if profitable:  # Books are evidence for a selected basket only.
+        assert q["books"]["kalshi"] and q["books"]["polymarket"]
+    else:
+        assert "books" not in q
 
 
 def test_blocked_and_failed_scans_do_not_reuse_prices(setup, monkeypatch):
@@ -65,7 +68,7 @@ def test_blocked_and_failed_scans_do_not_reuse_prices(setup, monkeypatch):
         engine.scan()
     failed = store.events(kinds=("observation",))[-1]["data"]
     assert failed["reason"] == "scan_error"
-    assert failed["quote"]["books"] == {}
+    assert "books" not in failed["quote"]
 
 
 def test_diagnostic_failure_does_not_change_trade_decision(setup, monkeypatch):
@@ -94,7 +97,7 @@ def test_scan_records_stream_input_and_blocked_gap_without_rest(setup, monkeypat
     assert q["source"]["source"] == "polymarket_us_websocket"
     assert q["legs"][0]["polymarket_ask"] in ("0.62", "0.40")
     assert len(q["routes"]) == 2
-    assert q["books"]["polymarket"]["execution_quote"] == q["source"]
+    assert "books" not in q  # no basket: the quote source is kept, the full books are not
     f.received -= 3
     assert engine.scan() is None
     stale = store.events(kinds=("observation",))[-1]["data"]

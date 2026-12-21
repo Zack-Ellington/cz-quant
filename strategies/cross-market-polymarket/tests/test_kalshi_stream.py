@@ -80,12 +80,14 @@ def test_gap_reconnects_and_resigns(monkeypatch):
             assert not f.books
             f.stop.set(); raise TimeoutError
     messages = [snapshot(), snapshot('B', 2), delta(4)]
+    options = []
     @contextmanager
-    def connect(*a, **k): yield Socket()
+    def connect(*a, **k): options.append(k); yield Socket()
     monkeypatch.setattr('kalshi_stream.connect', connect)
     monkeypatch.setattr(f.stop, 'wait', lambda *a: None)
     f._run()
     assert signatures == [('GET', '/trade-api/ws/v2')] * 2
+    assert all(k['compression'] is None for k in options)  # inflating ~1,000 updates/s cost CPU
     assert len(subscriptions) == 2 and not f.books
 
 
@@ -151,3 +153,36 @@ def test_connection_loss_after_fill_blocks_hedge_and_preserves_repair(setup, mon
     engine.execute(basket)
     assert len([e for e in store.events(kinds=('order',)) if e['data']['status']=='intent']) == 1
     assert engine.halted and broker.state().lots
+
+
+def test_a_snapshot_without_one_side_is_an_empty_side():
+    # A decided market: Kalshi omits the side that has no resting orders.
+    f = KalshiStreamBook(SimpleNamespace(), ['A', 'B'], 2)
+    one_sided = snapshot()
+    del one_sided['msg']['no_dollars_fp']
+    f.accept(one_sided); f.accept(snapshot('B', 2)); f.confirmed_pong()
+    book = f.snapshot('A')['orderbook_fp']
+    assert book['yes_dollars'] == [['0.4', '10']] and book['no_dollars'] == []
+
+
+def test_a_pong_noticed_late_still_counts(monkeypatch, caplog):
+    from contextlib import contextmanager
+    clock = [100.0]
+    monkeypatch.setattr('kalshi_stream.time.monotonic', lambda: clock[0])
+    client = SimpleNamespace(base='https://external-api.kalshi.com/trade-api/v2', headers=lambda *a: {})
+    f = KalshiStreamBook(client, ['A', 'B'], 2)
+    calls = []
+    class Socket:
+        def send(self, data): pass
+        def ping(self):
+            pong = threading.Event(); pong.set(); return pong  # answered at once
+        def recv(self, **kwargs):
+            calls.append(1)
+            clock[0] += 1.1  # the loop is slow to look at it
+            if len(calls) == 3: f.stop.set()
+            raise TimeoutError
+    @contextmanager
+    def connect(*a, **k): yield Socket()
+    monkeypatch.setattr('kalshi_stream.connect', connect)
+    f._run()
+    assert 'pong_timeout' not in caplog.text

@@ -130,6 +130,9 @@ def replay(events: list[dict[str, Any]]) -> State:
 
 
 ECONOMIC = ("transaction", "correction", "order", "observation")
+# The only observations State.apply reads. Replays select just these, so scan captures
+# and heartbeats are never decoded and a late diagnostic write cannot force a full replay.
+ECONOMIC_OBSERVATIONS = ("amend_intent", "amend_acknowledged")
 
 
 def portfolio_state(store: Any, portfolio: str) -> State:
@@ -145,7 +148,7 @@ def portfolio_state(store: Any, portfolio: str) -> State:
     cached = store.state_cache.get(portfolio)
     if cached is not None:
         sequence, latest, state = cached
-        new = store.events(portfolio, kinds=ECONOMIC, after_sequence=sequence)
+        new = store.events(portfolio, kinds=ECONOMIC, after_sequence=sequence, observations=ECONOMIC_OBSERVATIONS)
         if not new:
             return state
         if all(e["type"] != "correction" and e["effective_at"] >= latest for e in new):
@@ -158,7 +161,7 @@ def portfolio_state(store: Any, portfolio: str) -> State:
             store.state_cache[portfolio] = (max(e["sequence"] for e in new),
                                             max(latest, max(e["effective_at"] for e in new)), state)
             return state
-    events = store.events(portfolio, kinds=ECONOMIC)
+    events = store.events(portfolio, kinds=ECONOMIC, observations=ECONOMIC_OBSERVATIONS)
     state = replay(events)
     if events:
         store.state_cache[portfolio] = (max(e["sequence"] for e in events), max(e["effective_at"] for e in events), state)
