@@ -118,7 +118,4 @@ def maker_sell_price(book: Book, price_ranges) -> float:
     return ask
 
 
-def price_str(price) -> str:
-    """Kalshi dollar price: at least two decimals ("0.2" is rejected as precision -1), at most four."""
-    text = f"{round(float(price), 4):.4f}".rstrip("0")
-    return text + "0" * max(0, 2 - len(text.split(".")[1]))
+from czquant.basket import price_str  # noqa: E402,F401  (Kalshi's 2-4 decimals; shared)
