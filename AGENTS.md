@@ -6,7 +6,8 @@ branch happened to be checked out, mixing unrelated strategies and shared-librar
 changes, and had to be untangled by hand. Follow them without being asked.
 
 [docs/design-principles.md](docs/design-principles.md) governs *what* the code
-should look like. This file governs *how* changes reach `main`.
+should look like. This file governs *how* changes reach `main`, and how code
+reaches the cloud VMs that run it ([Cloud VMs](#cloud-vms)).
 
 ## The one rule
 
@@ -160,6 +161,93 @@ touches, before every push. A project is any directory with its own
 - Local-only tool config (`.claude/settings.local.json`, `.claude/launch.json`)
   stays uncommitted.
 
+## Cloud VMs
+
+Strategies run unattended on cloud VMs (GCP, Debian, reached by `ssh`). A VM used to
+get its code as a git bundle with uncommitted working files unpacked on top, so
+nobody could say which code a run had used, and fixes made on the VM existed nowhere
+else. These rules make every VM run traceable to a commit on GitHub.
+
+### Code reaches a VM through git only
+
+- **Everything that is code or configuration comes from a clone of this repo:**
+  strategy and trader code, czquant, scripts, ledger and export tools, portfolio and
+  trader configs, systemd units, run and setup scripts. On the VM:
+  `git clone https://github.com/Zack-Ellington/cz-quant.git`, then check out the
+  commit to run. The repo is public, so the VM needs no GitHub credentials.
+- **Never** copy code or config to a VM with `scp`, `rsync`, `tar`, a git bundle, a
+  patch or a paste, and never edit tracked files on the VM. Doing any of these means
+  the running code exists nowhere else.
+- **Deploy only pushed commits.** Prefer `main`. A paper trial may run a PR branch
+  if its PR is open. Run a fixed commit (`git switch --detach <sha>`), not a branch
+  tip that can move under a running service.
+- **Deploy kits live in the repo**, under `deploy/<run>/` (units, `run.sh`, setup and
+  export scripts), and reach the VM by the same clone. Shell scripts, units and timers
+  must have LF line endings. The kit in `~/czquant-runs/vm-sum-unwind/` predates this
+  rule: it bundles uncommitted files, so move it into the repo before its next deploy.
+- **Install from the lockfile:** `uv sync --locked` in each project the run uses,
+  then `uv run pytest -q` there before starting anything.
+
+### What is not in git, and how it gets there
+
+- **Secrets** (`.env`, API keys, private keys) are the only files copied by hand,
+  with `scp`. Keep them outside the checkout (for example `~/keys/`) with mode `600`.
+  Never commit them, print them, put them in logs, or paste them into chat or PRs.
+- **Private values** that must not be public (account sizes, live portfolio limits)
+  go in that env file or a config outside the checkout. The committed config reads
+  them from there. Never put them in the repo, which is public.
+- **Host addresses and usernames** stay in local, uncommitted files (`vm-host.txt`
+  in the run's kit folder under `~/czquant-runs/`), not in committed files.
+- **Ledgers and run output** are made on the VM by committed code and never go into
+  git. Bring them back with the run's export or pull script into
+  `~/czquant-runs/`.
+
+### Before starting or changing a run
+
+1. `git -C <checkout> status --porcelain` must print nothing, and
+   `git rev-parse HEAD` must be a commit that exists on GitHub. Run scripts should
+   refuse to start otherwise.
+2. Record the commit: the run writes `git rev-parse HEAD` into its run directory or
+   first log line. Say in the PR or report which commit ran, on which VM, from when.
+3. **If the VM checkout has uncommitted changes, stop.** Do not reset, stash,
+   overwrite or build on them. Tell the user. To keep them, copy the diff back
+   (`git diff > vm.patch`, then `scp` it to the PC), apply it to a topic branch, and
+   push and deploy that branch like any other change.
+
+### Fixing something found on the VM
+
+Make the fix on the PC on a topic branch, with a test, and push it. Then on the VM:
+`git fetch` and `git switch --detach <sha>`, `uv sync --locked`, run the tests, and
+restart only that run's services. No GitHub write credentials go on a VM, so
+nothing is committed from there.
+
+### Ledgers, portfolios and isolation
+
+- **One directory per run**, holding its own checkout and runs folder
+  (`~/<run>/cz-quant`, `~/<run>/runs`), with its own venvs. Never share a checkout
+  between runs, because updating it for one run changes the code under the other.
+- **Each run has its own ledger path and portfolio name**, set in its committed
+  config. Never point two runs at one ledger, and never copy the PC ledger to a VM or
+  back over it.
+- **Never delete, reset, overwrite or migrate a ledger or portfolio without asking.**
+  Copy the ledger (`sqlite3 <ledger> ".backup <copy>"`) before any schema change or
+  any deploy that touches ledger code.
+- **Leave other runs alone.** List what is running first
+  (`systemctl --user list-units 'czq-*' 'sum-*' --state=running`, plus `ps`).
+  Stop and restart only the units your task covers, by unit name. Never use
+  `pkill -f`/`killall` with a broad pattern: a pattern that also matches the ssh
+  command kills your own session.
+
+### Live trading and the VM itself
+
+- Agents never start, restart, fund or change the config of a **live** trading
+  service unless the user asks for that action in the current session. Paper
+  services may be restarted when the task is about them.
+- Creating, resizing, stopping and deleting VMs, firewall rules and billing belong
+  to the user. Agents do not change them.
+- Report VM work in the PR or to the user: which VM, which commit, which services
+  were stopped or started, and where the run's output is.
+
 ## Finishing a session: checklist
 
 1. `git status` is clean, or what is left is explained to the user.
@@ -168,3 +256,5 @@ touches, before every push. A project is any directory with its own
    run and the risk.
 4. Tests and basedpyright pass in every touched project.
 5. Stacked PRs say what they are stacked on.
+6. If you touched a VM: its checkout is clean and at a pushed commit, and you have
+   told the user which commit is running there and which services you changed.
