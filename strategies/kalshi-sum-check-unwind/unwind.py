@@ -17,8 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 
@@ -45,6 +46,9 @@ class UnwindConfig(Config):
     unwind_slippage: float = 0.10
     unwind_attempts: int = 3
     unwind_delay: float = 1.0
+    reconcile_every: float = 60.0  # seconds between checks of held baskets for one-sided legs
+    reconcile_after: float = 120.0  # a basket this recent is left to its own repair
+    hold_trades: list = field(default_factory=list)  # trade IDs whose legs are never sold back
 
 
 def unwind_orders(orders: list, results: list, slippage: float) -> list[dict]:
@@ -68,6 +72,52 @@ def unwind_orders(orders: list, results: list, slippage: float) -> list[dict]:
     return out
 
 
+def stranded(lots: dict, hold=()) -> list[dict]:
+    """Legs held beyond complete baskets, per trade, from the pool's open lots.
+
+    Lots carry their basket's context (trade_id, side, intended_legs). A basket holds as
+    many complete sets as its least-filled leg; anything above that on a leg is one-sided.
+    Each item: {trade_id, event, ticker, side ("yes"/"no"), excess, entry (per contract)}.
+    """
+    trades: dict = {}
+    for lot in lots.values():
+        c = lot.get("context") or {}
+        if not c.get("trade_id") or not c.get("intended_legs") or c.get("repair"):
+            continue
+        t = trades.setdefault(c["trade_id"], {"context": c, "legs": {}})
+        side = "yes" if c.get("side") == "long" else "no"
+        if lot["side"] != side:
+            continue
+        q, cost = t["legs"].get(lot["market"], (Decimal(0), Decimal(0)))
+        t["legs"][lot["market"]] = (q + Decimal(str(lot["quantity"])), cost + Decimal(str(lot["cost"])))
+    out = []
+    for trade_id, t in trades.items():
+        if trade_id in hold:
+            continue
+        c = t["context"]
+        tickers = [leg["ticker"] for leg in c["intended_legs"]]
+        sets = min(t["legs"].get(k, (Decimal(0), 0))[0] for k in tickers)
+        for k in tickers:
+            q, cost = t["legs"].get(k, (Decimal(0), Decimal(0)))
+            if q > sets:
+                out.append({"trade_id": trade_id, "event": c.get("event"), "ticker": k,
+                            "side": "yes" if c.get("side") == "long" else "no",
+                            "excess": q - sets, "entry": float(cost / q)})
+    return out
+
+
+def stranded_orders(items: list, slippage: float) -> list[dict]:
+    """Reduce-only IOC sell-backs for stranded legs, no worse than entry minus slippage."""
+    out = []
+    for it in items:
+        limit = _limit(it["entry"] - slippage)
+        side, price = ("ask", limit) if it["side"] == "yes" else ("bid", 1 - limit)
+        out.append({"ticker": it["ticker"], "side": side, "count": _count(it["excess"]),
+                    "price": price_str(price), "time_in_force": "immediate_or_cancel",
+                    "self_trade_prevention_type": "taker_at_cross", "reduce_only": True})
+    return out
+
+
 class UnwindEngine(Engine):
     strategy = "kalshi_sum_check_unwind"
     config_cls = UnwindConfig
@@ -76,6 +126,40 @@ class UnwindEngine(Engine):
     def _held(self, order: dict) -> Decimal:
         """Contracts this pool can still close on the order's side (reduce-only limit)."""
         return self.broker._closing_quantity(order)
+
+    def _extra_tasks(self) -> list:
+        return [self.reconcile_loop()] if self.cfg.reconcile_every > 0 else []
+
+    async def reconcile_loop(self):
+        """Sell back one-sided legs the per-basket repair never saw: baskets held when the
+        trader (re)started, or left open by an error that stopped it mid-basket."""
+        while True:
+            try:
+                await self.reconcile()
+            except Exception:
+                log.exception("RECONCILE failed; next try in %ss", self.cfg.reconcile_every)
+            await asyncio.sleep(self.cfg.reconcile_every)
+
+    async def reconcile(self):
+        now = time.time()
+        recent = {t for t, at in self._sent_trades.items() if now - at < self.cfg.reconcile_after}
+        items = list(stranded(self.broker.state().lots, set(self.cfg.hold_trades) | recent))
+        for it, order in zip(items, stranded_orders(items, self.cfg.unwind_slippage)):
+            n = min(Decimal(order["count"]), Decimal(self._held(order)))
+            if n <= 0:
+                continue
+            context = {"trade_id": it["trade_id"], "event": it["event"], "repair": "reconcile"}
+            log.warning("RECONCILE %s %s: %s one-sided (entry %.4f); selling back at %s",
+                        it["trade_id"], it["ticker"], n, it["entry"], order["price"])
+            try:
+                result = (await self.submit_legs([{**order, "count": _count(n), "client_order_id": str(uuid.uuid4())}],
+                                                 context))[0]
+                sold = result.get("filled", "0")
+            except Exception as exc:
+                log.warning("RECONCILE %s refused: %s", it["ticker"], exc)
+                sold = "0"
+            self.broker.observe("basket_reconcile", {**context, "ticker": it["ticker"],
+                                                     "excess": str(n), "sold": str(sold), "price": order["price"]})
 
     async def repair(self, q: Quote, context: dict, orders: list, results: list):
         legs = {o["ticker"]: o for o in unwind_orders(orders, results, self.cfg.unwind_slippage)}
@@ -119,6 +203,10 @@ def add_arguments(p, d):
                    help="tries to sell back the unhedged legs (3)")
     p.add_argument("--unwind-delay", dest="unwind_delay", type=float, default=d.unwind_delay,
                    help="seconds between tries (1)")
+    p.add_argument("--hold-trade", dest="hold_trades", action="append", default=list(d.hold_trades),
+                   help="trade ID whose one-sided legs are kept, never sold back (repeatable)")
+    p.add_argument("--reconcile-every", dest="reconcile_every", type=float, default=d.reconcile_every,
+                   help="seconds between checks for one-sided legs (60; 0 turns it off)")
 
 
 if __name__ == "__main__":

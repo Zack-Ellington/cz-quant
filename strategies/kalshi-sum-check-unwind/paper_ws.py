@@ -541,6 +541,7 @@ class Engine:
         self.episodes: dict[str, dict] = {}  # event -> open gap being timed
         self.survival = gapgate.SurvivalTable.load(cfg.survival_table, cfg.survival_prior)
         self._age_wakes: set[str] = set()
+        self._sent_trades: dict[str, float] = {}
         self.last_trade: dict[str, float] = {}  # event -> monotonic time of its last filled basket
         self.positions: dict[str, dict] = {}  # trade_id -> trade record
         self.cooldown_until: dict[str, float] = {}
@@ -1030,6 +1031,7 @@ class Engine:
         else:
             recorded = self._recorder.submit(self._record_legs, orders, context)
         recorded.add_done_callback(lambda _: timing.__setitem__("recorded", round((time.time() - detected) * 1000, 1)))
+        self._sent_trades[trade_id] = time.time()  # left to its own repair for a while
         results = await asyncio.gather(*(loop.run_in_executor(self._leg_pool, self._send_leg, order, legs_at, recorded, context)
                                          for order in orders), return_exceptions=True)
         if status is not None:
@@ -1075,6 +1077,10 @@ class Engine:
 
     async def repair(self, q: Quote, context: dict, orders: list, results: list):
         """Called when the legs filled unequal quantities. The base strategy holds them as they are."""
+
+    def _extra_tasks(self) -> list:
+        """Further loops a strategy runs beside the feed, discovery and allocation."""
+        return []
 
     async def submit_legs(self, orders: list, context: dict) -> list:
         """Submit orders concurrently on the leg pool; results come back in order."""
@@ -1182,7 +1188,7 @@ class Engine:
         self._resume()
         await asyncio.to_thread(self._warm_legs)
         tasks = [asyncio.create_task(t) for t in (self.feed.run(), self.discover_loop(), self.allocate_loop(),
-                                                    self.settle_loop(), self.heartbeat_loop())]
+                                                    self.settle_loop(), self.heartbeat_loop(), *self._extra_tasks())]
         try:
             if c.duration_minutes:
                 done, _ = await asyncio.wait(tasks, timeout=c.duration_minutes * 60, return_when=asyncio.FIRST_COMPLETED)

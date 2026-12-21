@@ -769,3 +769,63 @@ def test_a_refused_live_leg_sells_back_the_filled_one(tmp_path, monkeypatch):
     back = [o for o in api.sent if o.get("reduce_only")]
     assert len(back) == 1 and back[0]["ticker"] == "A" and back[0]["side"] == "ask"
     assert len(back[0]["price"].split(".")[1]) >= 2
+
+
+def _lot(market, qty, cost, trade="T1", side="yes", trade_side="long", legs=("A", "B")):
+    from decimal import Decimal
+    return {"market": market, "side": side, "quantity": Decimal(str(qty)), "cost": Decimal(str(cost)),
+            "context": {"trade_id": trade, "event": "E", "side": trade_side,
+                        "intended_legs": [{"ticker": t} for t in legs]}}
+
+
+def test_stranded_finds_one_sided_legs_per_trade():
+    from decimal import Decimal
+    from unwind import stranded, stranded_orders
+    # Tonight's case: leg A filled 20 at 0.77 (+fee), leg B never filled.
+    lots = {"1": _lot("A", 20, 15.648)}
+    [it] = stranded(lots)
+    assert it["ticker"] == "A" and it["excess"] == Decimal(20) and abs(it["entry"] - 0.7824) < 1e-9
+    [o] = stranded_orders([it], 0.10)
+    assert o["side"] == "ask" and o["reduce_only"] and o["count"] == "20" and o["price"].startswith("0.68")
+    assert stranded(lots, hold={"T1"}) == []  # held trades are left alone
+    # Complete baskets hold nothing extra; uneven ones only the excess.
+    assert stranded({"1": _lot("A", 5, 2), "2": _lot("B", 5, 2.8)}) == []
+    [it] = stranded({"1": _lot("A", 8, 3.2), "2": _lot("B", 5, 2.8)})
+    assert (it["ticker"], it["excess"]) == ("A", Decimal(3))
+    # Short baskets hold NO; selling NO back is a YES bid at 1 - (entry - slippage).
+    [it] = stranded({"1": _lot("A", 4, 2.4, side="no", trade_side="short")})
+    [o] = stranded_orders([it], 0.10)
+    assert it["side"] == "no" and o["side"] == "bid" and o["price"] == "0.50"
+
+
+def test_reconcile_sells_back_stranded_legs_but_not_held_or_recent_trades(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+    api = _LiveApi()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    lots = {"1": _lot("A", 20, 15.648, trade="old"), "2": _lot("C", 5, 3, trade="held", legs=("C", "D")),
+            "3": _lot("E1", 2, 1, trade="new", legs=("E1", "E2"))}
+    engine.cfg.hold_trades = ["held"]
+    engine._sent_trades["new"] = time.time()
+    monkeypatch.setattr(engine.broker, "state", lambda: SimpleNamespace(lots=lots))
+    monkeypatch.setattr(engine, "_held", lambda order: 1000)
+    sent = []
+
+    async def submit_legs(orders, context):  # the ledger itself refuses closes with no real lot
+        sent.extend(orders)
+        return [{"filled": o["count"], "status": "filled"} for o in orders]
+    monkeypatch.setattr(engine, "submit_legs", submit_legs)
+    asyncio.run(engine.reconcile())
+    assert [(o["ticker"], o["side"], o["count"], o["reduce_only"]) for o in sent] == [("A", "ask", "20", True)]
+    done = [e["data"] for e in store.events("live") if e["data"].get("kind") == "basket_reconcile"]
+    assert done and done[-1]["ticker"] == "A" and done[-1]["sold"] == "20"
+
+
+def test_reconcile_never_sells_more_than_the_pool_holds(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    api = _LiveApi()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    monkeypatch.setattr(engine.broker, "state", lambda: SimpleNamespace(lots={"1": _lot("A", 20, 15.648)}))
+    monkeypatch.setattr(engine, "_held", lambda order: 0)  # e.g. a sell is already pending
+    asyncio.run(engine.reconcile())
+    assert api.sent == []
