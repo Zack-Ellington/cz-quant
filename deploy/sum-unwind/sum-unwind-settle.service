@@ -5,8 +5,8 @@ Description=Settle finished paper baskets in the sum-unwind ledger
 Type=oneshot
 Nice=10
 TimeoutStartSec=300
-WorkingDirectory=%h/sum-unwind/cz-quant/strategies/kalshi-sum-check-unwind
-Environment=STRATEGY_RUNS_DIR=%h/sum-unwind/runs
-ExecStart=%h/sum-unwind/cz-quant/strategies/kalshi-sum-check-unwind/.venv/bin/python settle_due.py
-StandardOutput=append:%h/sum-unwind/runs/logs/settle.log
-StandardError=append:%h/sum-unwind/runs/logs/settle.log
+WorkingDirectory=%h/sum-unwind-paper/cz-quant/strategies/kalshi-sum-check-unwind
+Environment=STRATEGY_RUNS_DIR=%h/sum-unwind-paper/runs
+ExecStart=%h/sum-unwind-paper/cz-quant/strategies/kalshi-sum-check-unwind/.venv/bin/python settle_due.py
+StandardOutput=append:%h/sum-unwind-paper/runs/logs/settle.log
+StandardError=append:%h/sum-unwind-paper/runs/logs/settle.log

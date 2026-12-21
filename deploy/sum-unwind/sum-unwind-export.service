@@ -3,6 +3,6 @@ Description=Export old heartbeats and book snapshots from the sum-unwind ledger
 
 [Service]
 Type=oneshot
-Environment=STRATEGY_RUNS_DIR=%h/sum-unwind/runs
-Environment=LEDGER_EXPORTS=%h/sum-unwind/exports
-ExecStart=/usr/bin/python3 %h/sum-unwind/cz-quant/deploy/sum-unwind/ledger_export.py export
+Environment=STRATEGY_RUNS_DIR=%h/sum-unwind-paper/runs
+Environment=LEDGER_EXPORTS=%h/sum-unwind-paper/exports
+ExecStart=/usr/bin/python3 %h/sum-unwind-paper/cz-quant/deploy/sum-unwind/ledger_export.py export

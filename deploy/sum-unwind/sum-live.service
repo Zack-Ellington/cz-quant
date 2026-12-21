@@ -1,18 +1,22 @@
 [Unit]
-Description=Live Kalshi sum check with unwind (pool live-sum-check-kalshi), dry run
+Description=Live Kalshi sum check with unwind on subaccount 1 (pool live-sum-check-kalshi)
 After=network-online.target sum-live-monitor.service
 
 [Service]
 Environment=STRATEGY_RUNS_DIR=%h/runs
 Environment=CZQUANT_PORTFOLIO=live-sum-check-kalshi
-# Private live values stay off the public repo: live.env (mode 600, copied with
-# deploy.sh --secret) sets SUM_LIVE_BANKROLL, the live capital in dollars.
+# Private live values stay off the public repo. live.env (mode 600, not in git) sets
+#   SUM_LIVE_BANKROLL  live capital in dollars
+#   SUM_LIVE_ARGS      further flags, e.g. "--hold-trade <id>" (repeatable), or
+#                      "--dry-run" to build and record orders without sending them
+# This sends REAL orders unless SUM_LIVE_ARGS holds --dry-run. Starting, stopping and
+# editing live.env are the operator's steps; remote-setup.sh never starts this unit.
 EnvironmentFile=%h/sum-unwind/live.env
-# DRY RUN: orders are built and recorded, nothing is sent. Going live means removing
-# --dry-run here; that step is the operator's.
-ExecStart=%h/sum-unwind/cz-quant/deploy/sum-unwind/run.sh --live --dry-run --bankroll ${SUM_LIVE_BANKROLL} --survival-table %h/sum-unwind/runs/survival.json
+# The survival table is built nightly from the paper ledger (sum-unwind-survival.timer).
+ExecStart=%h/sum-unwind/cz-quant/deploy/sum-unwind/run.sh --live --bankroll ${SUM_LIVE_BANKROLL} --survival-table %h/sum-unwind-paper/runs/survival.json $SUM_LIVE_ARGS
 Restart=on-failure
 RestartSec=30
+RestartPreventExitStatus=2
 
 [Install]
 WantedBy=default.target
