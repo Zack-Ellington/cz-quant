@@ -55,7 +55,7 @@ from decimal import Decimal
 from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
 from feeds import KalshiWSFeed, OrderBookStore, RestPollFeed
 from kalshi_client import KalshiClient, load_credentials
-from pricing import parse_book, taker_fee
+from pricing import parse_book, price_str, taker_fee
 from stream_venue import StreamVenue
 from czquant import Broker, Store
 from czquant.kalshi import Kalshi
@@ -83,6 +83,15 @@ EXCLUDE_SERIES = (r"^KX(ATP|WTA|ITF|DAVIS|UNITEDCUP|CS2|DOTA|LOL|VALORANT|R6|OW|
                   r"|^KX(EPL|SERIEA|LALIGA|BUNDES|LIGUE|UCL|UEL|UECL|MLS|SOCCER|FACUP|EFL|EREDIV|LIGAMX|BRASIL"
                   r"|SAUDI|COPA|ARGPREM|SCOTPREM|PORT|TURK|NBA|WNBA|NCAAMB|NCAAWB|EUROLEAGUE|NBL|CBA|NFL|NCAAF"
                   r"|NHL|KHL|AHL|SHL|MLB|NPB|KBO).*(GAME|MATCH)$")
+
+
+def _definitely_rejected(result) -> bool:
+    """A leg error the venue answered with a definite refusal: 4xx other than 408/409/429."""
+    import httpx
+    if not isinstance(result, httpx.HTTPStatusError):
+        return False
+    code = result.response.status_code
+    return 400 <= code < 500 and code not in (408, 409, 429)
 
 
 @dataclass
@@ -532,6 +541,7 @@ class Engine:
         self.episodes: dict[str, dict] = {}  # event -> open gap being timed
         self.survival = gapgate.SurvivalTable.load(cfg.survival_table, cfg.survival_prior)
         self._age_wakes: set[str] = set()
+        self._sent_trades: dict[str, float] = {}
         self.last_trade: dict[str, float] = {}  # event -> monotonic time of its last filled basket
         self.positions: dict[str, dict] = {}  # trade_id -> trade record
         self.cooldown_until: dict[str, float] = {}
@@ -576,7 +586,10 @@ class Engine:
             context = d.get("context", {})
             tid = context.get("trade_id")
             if event["type"] == "transaction" and tid:
-                contexts[tid] = context
+                # The basket's own context (legs, side), not a later sell-back's: manual and
+                # reconcile sell-backs carry only the trade ID.
+                if "intended_legs" in context or tid not in contexts:
+                    contexts[tid] = context
                 for leg in d.get("legs", []):
                     if d["reason"] == "fill" and Decimal(leg["quantity_delta"]) > 0:
                         key = (leg["market"], leg["side"])
@@ -594,7 +607,9 @@ class Engine:
                                     for (ticker, side), qty in quantities.get(tid, {}).items()]})
             # A partial basket has directional exposure. Its loss is a measured
             # execution outcome, not evidence against the full basket's payoff.
-            if pnl < Decimal("-0.005") and status != "partial":
+            # Judged once, when first reported: a reviewed and cleared halt must not return
+            # on every restart.
+            if tid not in reported and pnl < Decimal("-0.005") and status != "partial":
                 self.halt(f"settled trade {tid} lost ${-pnl:.2f}")
         self._sync_consumed()
 
@@ -1000,7 +1015,7 @@ class Engine:
             prices = [price for price, qty in leg["levels"] if qty > 0]
             limit = max(prices) if r.side == "long" else min(prices)
             orders.append({"client_order_id": str(uuid.uuid4()), "ticker": leg["ticker"], "side": "bid" if r.side == "long" else "ask",
-                "count": str(r.sets), "price": str(round(limit, 6)),
+                "count": str(r.sets), "price": price_str(limit),
                 "time_in_force": "immediate_or_cancel", "self_trade_prevention_type": "taker_at_cross"})
         # All legs at once, off the event loop: each leg's book is read at nearly the same
         # moment (sequential legs drifted ~0.4 s apart each) and the feed keeps running.
@@ -1013,9 +1028,16 @@ class Engine:
         # its own start, so the write costs time only if it takes longer than that.
         status = (loop.run_in_executor(self._status_pool, self.venue.prefetch, [o["ticker"] for o in orders])
                   if not self.cfg.live else None)  # paper fills check market status; live orders hit the venue
-        recorded: Future = self._recorder.submit(self._record_legs, orders, context)
+        if self.cfg.live:
+            # Live pools record each order's intent as it is submitted (Broker.submit);
+            # recording a whole basket at once is a paper-ledger feature.
+            recorded: Future = Future()
+            recorded.set_result((orders, None))
+        else:
+            recorded = self._recorder.submit(self._record_legs, orders, context)
         recorded.add_done_callback(lambda _: timing.__setitem__("recorded", round((time.time() - detected) * 1000, 1)))
-        results = await asyncio.gather(*(loop.run_in_executor(self._leg_pool, self._send_leg, order, legs_at, recorded)
+        self._sent_trades[trade_id] = time.time()  # left to its own repair for a while
+        results = await asyncio.gather(*(loop.run_in_executor(self._leg_pool, self._send_leg, order, legs_at, recorded, context)
                                          for order in orders), return_exceptions=True)
         if status is not None:
             await status
@@ -1026,7 +1048,13 @@ class Engine:
             return
         timing["legs"] = {t: [round((at - detected) * 1000, 1) for at in ats] for t, ats in legs_at.items()}
         outcomes, failure = [], None
-        for order, result in zip(orders, results):
+        results = list(results)
+        for i, (order, result) in enumerate(zip(orders, results)):
+            if _definitely_rejected(result):
+                # The venue refused this leg outright (a 4xx the broker marked rejected), so it
+                # filled nothing: sell back the legs that did fill rather than stop with them open.
+                results[i] = result = {"client_order_id": order["client_order_id"], "status": "rejected", "filled": "0",
+                                       "error": f"{type(result).__name__}: {result}"[:200]}
             if isinstance(result, BaseException):
                 failure = failure or result
                 outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "error",
@@ -1034,7 +1062,8 @@ class Engine:
             elif result is None:  # not sent: the basket was refused
                 outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "not_sent"})
             else:
-                outcomes.append({"ticker": order["ticker"], "filled": result.get("filled", "0"), "status": result["status"]})
+                outcomes.append({"ticker": order["ticker"], "filled": result.get("filled", "0"), "status": result["status"],
+                                 **({"error": result["error"]} if "error" in result else {})})
         self.broker.observe("basket_execution", {"context": context, "outcomes": outcomes, "timing_ms": timing})
         if failure is not None:
             self._resume()
@@ -1053,6 +1082,10 @@ class Engine:
 
     async def repair(self, q: Quote, context: dict, orders: list, results: list):
         """Called when the legs filled unequal quantities. The base strategy holds them as they are."""
+
+    def _extra_tasks(self) -> list:
+        """Further loops a strategy runs beside the feed, discovery and allocation."""
+        return []
 
     async def submit_legs(self, orders: list, context: dict) -> list:
         """Submit orders concurrently on the leg pool; results come back in order."""
@@ -1080,7 +1113,7 @@ class Engine:
     def _record_legs(self, orders, context):
         return self._leg_broker().record_basket(orders, context)
 
-    def _send_leg(self, order, legs_at: dict, recorded: Future | None = None):
+    def _send_leg(self, order, legs_at: dict, recorded: Future | None = None, context: dict | None = None):
         """Send one leg once its basket is recorded. Its order arrives `latency` after this
         thread started. `legs_at` gets when the thread started and its result was in."""
         started = time.time()
@@ -1093,6 +1126,8 @@ class Engine:
             if isinstance(self.broker.adapter, TimedPaper):
                 TimedPaper._local.arrive_at = started + self.broker.adapter._latency
             try:
+                if self.cfg.live:
+                    return self._leg_broker().submit(order, context)
                 return self._leg_broker().send_recorded(order)
             finally:
                 TimedPaper._local.arrive_at = None
@@ -1158,7 +1193,7 @@ class Engine:
         self._resume()
         await asyncio.to_thread(self._warm_legs)
         tasks = [asyncio.create_task(t) for t in (self.feed.run(), self.discover_loop(), self.allocate_loop(),
-                                                    self.settle_loop(), self.heartbeat_loop())]
+                                                    self.settle_loop(), self.heartbeat_loop(), *self._extra_tasks())]
         try:
             if c.duration_minutes:
                 done, _ = await asyncio.wait(tasks, timeout=c.duration_minutes * 60, return_when=asyncio.FIRST_COMPLETED)
