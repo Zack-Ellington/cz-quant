@@ -59,7 +59,8 @@ def simple_size(opp, limits, cfg):
 
 def make_engine(store, pool, adapter, books, universe, **config):
     from czquant.replay import always_detector
-    return BasketEngine(EngineConfig(**config), store, pool, adapter, books, universe, always_detector, simple_size)
+    engine = BasketEngine(EngineConfig(**config), store, pool, adapter, books, universe, always_detector, simple_size)
+    return engine
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c.name for c in CASES])
@@ -69,9 +70,10 @@ def test_incident(case, tmp_path):
 
 def test_dry_run_needs_live_and_pool_mode_must_match(tmp_path):
     h = Harness(tmp_path, make_engine)
+    from czquant.replay import always_detector
     with pytest.raises(ValueError, match="dry_run requires live"):
         h.setup("paper", dry_run=True)
     engine, fake, store = h.setup("live")
     with pytest.raises(ValueError, match="paper runs need a paper pool"):
-        BasketEngine(EngineConfig(), store, "replay-live", fake, engine.books, engine.universe,
-                     engine.detector, engine.sizer)
+        BasketEngine(EngineConfig(), store, "replay-live", fake, h.books, h.universe,
+                     always_detector, simple_size)
