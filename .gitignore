@@ -28,3 +28,8 @@ strategies/*/runs/
 /experiments/*
 !/experiments/example/
 /experiments/example/candidates.json
+
+# Agent tools: local worktrees and per-machine settings.
+.claude/worktrees/
+.claude/settings.local.json
+.claude/launch.json
