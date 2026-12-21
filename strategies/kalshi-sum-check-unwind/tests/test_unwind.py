@@ -729,3 +729,43 @@ def test_a_live_basket_sends_every_leg_to_kalshi(tmp_path, monkeypatch):
     done = [e["data"] for e in store.events("live") if e["data"].get("kind") == "basket_execution"][-1]
     assert [o["status"] for o in done["outcomes"]] == ["filled", "filled"]
     assert sum(float(o["price"]) * int(o["count"]) for o in api.sent) <= 20  # the $20 per-event cap
+
+
+def test_order_prices_use_kalshi_dollar_precision():
+    """Kalshi rejected "0.2" (precision -1) on the first live basket, stranding the other leg."""
+    from pricing import price_str
+    assert [price_str(x) for x in (0.2, 0.77, 0.5, 0.0123, 0.99999, 1 - 0.8)] == ["0.20", "0.77", "0.50", "0.0123", "1.00", "0.20"]
+
+
+def test_a_refused_live_leg_sells_back_the_filled_one(tmp_path, monkeypatch):
+    """2026-12-21 04:18: Kalshi refused one leg (400) after the other filled; the trader
+    crashed holding the filled leg. A definite refusal now counts as zero filled and unwinds."""
+    import time, httpx
+
+    class Refuses(_LiveApi):
+        def create_order(self, order):
+            if order["ticker"] == "B" and not order.get("reduce_only"):
+                self.sent.append(order)
+                req = httpx.Request("POST", "https://x/portfolio/events/orders")
+                raise httpx.HTTPStatusError("400", request=req, response=httpx.Response(400, request=req))
+            return super().create_order(order)
+
+    api = Refuses()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    for k, v in {"latency": 0.0, "min_net": 0.1, "max_apr": None, "min_gap_age": 0.0, "max_feed_lag": 1e12,
+                 "confirm_seconds": 0, "bankroll": 100.0}.items():
+        setattr(engine.cfg, k, v)
+    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "tickers": ["A", "B"],
+                             "settle_ts": time.time() + 86400, "fee_type": "quadratic", "fee_mult": 1.0}}
+    engine.ticker_event = {"A": "E", "B": "E"}
+    feed = _feed(["A", "B"])
+    feed.store = engine.store
+    engine.feed, engine.store.stream_since = feed, 0.0
+    engine.store.snapshot("A", [(0.39, 100)], [(0.59, 100)])
+    engine.store.snapshot("B", [(0.59, 100)], [(0.39, 100)])
+    engine.store.delta("A", "no", 0.65, 100)
+    engine.dirty.add("E")
+    asyncio.run(engine._allocate())  # must not raise
+    back = [o for o in api.sent if o.get("reduce_only")]
+    assert len(back) == 1 and back[0]["ticker"] == "A" and back[0]["side"] == "ask"
+    assert len(back[0]["price"].split(".")[1]) >= 2

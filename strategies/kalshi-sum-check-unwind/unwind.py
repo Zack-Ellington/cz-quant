@@ -28,6 +28,9 @@ CENT = 0.01
 SUB_CENT = 0.001  # Kalshi's tick in the tails: many basket legs trade below a cent
 
 
+from pricing import price_str  # noqa: E402
+
+
 def _limit(price: float) -> float:
     """A sell floor on the venue's grid: whole cents, or the smallest tick below one cent."""
     return round(price, 2) if price >= CENT else SUB_CENT
@@ -60,7 +63,7 @@ def unwind_orders(orders: list, results: list, slippage: float) -> list[dict]:
         else:  # held NO: buy YES back; NO cost c means YES price 1 - c
             side, limit = "bid", 1 - _limit(entry - slippage)
         out.append({"ticker": order["ticker"], "side": side, "count": _count(excess),
-                    "price": str(round(limit, 3)), "time_in_force": "immediate_or_cancel",
+                    "price": price_str(limit), "time_in_force": "immediate_or_cancel",
                     "self_trade_prevention_type": "taker_at_cross", "reduce_only": True})
     return out
 

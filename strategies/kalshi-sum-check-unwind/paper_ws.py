@@ -55,7 +55,7 @@ from decimal import Decimal
 from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
 from feeds import KalshiWSFeed, OrderBookStore, RestPollFeed
 from kalshi_client import KalshiClient, load_credentials
-from pricing import parse_book, taker_fee
+from pricing import parse_book, price_str, taker_fee
 from stream_venue import StreamVenue
 from czquant import Broker, Store
 from czquant.kalshi import Kalshi
@@ -83,6 +83,15 @@ EXCLUDE_SERIES = (r"^KX(ATP|WTA|ITF|DAVIS|UNITEDCUP|CS2|DOTA|LOL|VALORANT|R6|OW|
                   r"|^KX(EPL|SERIEA|LALIGA|BUNDES|LIGUE|UCL|UEL|UECL|MLS|SOCCER|FACUP|EFL|EREDIV|LIGAMX|BRASIL"
                   r"|SAUDI|COPA|ARGPREM|SCOTPREM|PORT|TURK|NBA|WNBA|NCAAMB|NCAAWB|EUROLEAGUE|NBL|CBA|NFL|NCAAF"
                   r"|NHL|KHL|AHL|SHL|MLB|NPB|KBO).*(GAME|MATCH)$")
+
+
+def _definitely_rejected(result) -> bool:
+    """A leg error the venue answered with a definite refusal: 4xx other than 408/409/429."""
+    import httpx
+    if not isinstance(result, httpx.HTTPStatusError):
+        return False
+    code = result.response.status_code
+    return 400 <= code < 500 and code not in (408, 409, 429)
 
 
 @dataclass
@@ -1000,7 +1009,7 @@ class Engine:
             prices = [price for price, qty in leg["levels"] if qty > 0]
             limit = max(prices) if r.side == "long" else min(prices)
             orders.append({"client_order_id": str(uuid.uuid4()), "ticker": leg["ticker"], "side": "bid" if r.side == "long" else "ask",
-                "count": str(r.sets), "price": str(round(limit, 6)),
+                "count": str(r.sets), "price": price_str(limit),
                 "time_in_force": "immediate_or_cancel", "self_trade_prevention_type": "taker_at_cross"})
         # All legs at once, off the event loop: each leg's book is read at nearly the same
         # moment (sequential legs drifted ~0.4 s apart each) and the feed keeps running.
@@ -1032,7 +1041,13 @@ class Engine:
             return
         timing["legs"] = {t: [round((at - detected) * 1000, 1) for at in ats] for t, ats in legs_at.items()}
         outcomes, failure = [], None
-        for order, result in zip(orders, results):
+        results = list(results)
+        for i, (order, result) in enumerate(zip(orders, results)):
+            if _definitely_rejected(result):
+                # The venue refused this leg outright (a 4xx the broker marked rejected), so it
+                # filled nothing: sell back the legs that did fill rather than stop with them open.
+                results[i] = result = {"client_order_id": order["client_order_id"], "status": "rejected", "filled": "0",
+                                       "error": f"{type(result).__name__}: {result}"[:200]}
             if isinstance(result, BaseException):
                 failure = failure or result
                 outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "error",
@@ -1040,7 +1055,8 @@ class Engine:
             elif result is None:  # not sent: the basket was refused
                 outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "not_sent"})
             else:
-                outcomes.append({"ticker": order["ticker"], "filled": result.get("filled", "0"), "status": result["status"]})
+                outcomes.append({"ticker": order["ticker"], "filled": result.get("filled", "0"), "status": result["status"],
+                                 **({"error": result["error"]} if "error" in result else {})})
         self.broker.observe("basket_execution", {"context": context, "outcomes": outcomes, "timing_ms": timing})
         if failure is not None:
             self._resume()
