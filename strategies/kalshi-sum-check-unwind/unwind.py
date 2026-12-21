@@ -19,11 +19,22 @@ import asyncio
 import os
 import uuid
 from dataclasses import dataclass
+from decimal import Decimal
 
 
 from paper_ws import Config, Engine, Quote, leg_cost, log, main as run_main
 
-TICK = 0.01
+CENT = 0.01
+SUB_CENT = 0.001  # Kalshi's tick in the tails: many basket legs trade below a cent
+
+
+def _limit(price: float) -> float:
+    """A sell floor on the venue's grid: whole cents, or the smallest tick below one cent."""
+    return round(price, 2) if price >= CENT else SUB_CENT
+
+
+def _count(quantity: Decimal) -> str:
+    return format(quantity.normalize(), "f")
 
 
 @dataclass
@@ -35,20 +46,21 @@ class UnwindConfig(Config):
 
 def unwind_orders(orders: list, results: list, slippage: float) -> list[dict]:
     """Reduce-only IOC orders that leave every leg at the smallest fill."""
-    filled = [leg_cost(order, result) for order, result in zip(orders, results)]
+    filled = [(Decimal(str(result.get("filled") or 0)), leg_cost(order, result)[1])
+              for order, result in zip(orders, results)]
     keep = min(qty for qty, _ in filled)
     out = []
     for order, (qty, paid) in zip(orders, filled):
-        excess = int(round(qty - keep))
+        excess = qty - keep  # exact: fills can be fractions of a contract
         if excess <= 0:
             continue
-        entry = paid / qty  # per contract, fee included: the price that would break even
+        entry = paid / float(qty)  # per contract, fee included: the price that would break even
         if order["side"] == "bid":  # held YES: sell it
-            side, limit = "ask", max(TICK, entry - slippage)
+            side, limit = "ask", _limit(entry - slippage)
         else:  # held NO: buy YES back; NO cost c means YES price 1 - c
-            side, limit = "bid", min(1 - TICK, 1 - entry + slippage)
-        out.append({"ticker": order["ticker"], "side": side, "count": str(excess),
-                    "price": str(round(limit, 2)), "time_in_force": "immediate_or_cancel",
+            side, limit = "bid", 1 - _limit(entry - slippage)
+        out.append({"ticker": order["ticker"], "side": side, "count": _count(excess),
+                    "price": str(round(limit, 3)), "time_in_force": "immediate_or_cancel",
                     "self_trade_prevention_type": "taker_at_cross", "reduce_only": True})
     return out
 
@@ -58,28 +70,43 @@ class UnwindEngine(Engine):
     config_cls = UnwindConfig
     cfg: UnwindConfig
 
+    def _held(self, order: dict) -> Decimal:
+        """Contracts this pool can still close on the order's side (reduce-only limit)."""
+        return self.broker._closing_quantity(order)
+
     async def repair(self, q: Quote, context: dict, orders: list, results: list):
-        pending = unwind_orders(orders, results, self.cfg.unwind_slippage)
-        planned = {o["ticker"]: int(o["count"]) for o in pending}
-        sold = dict.fromkeys(planned, 0)
+        legs = {o["ticker"]: o for o in unwind_orders(orders, results, self.cfg.unwind_slippage)}
+        planned = {t: Decimal(o["count"]) for t, o in legs.items()}
+        sold = dict.fromkeys(planned, Decimal(0))
         for attempt in range(self.cfg.unwind_attempts):
+            pending = []
+            for t, order in legs.items():
+                left = planned[t] - sold[t]
+                n = min(left, Decimal(self._held(order)))
+                if n < left:
+                    log.warning("UNWIND %s %s: %s left to sell, %s held", t, order["side"], left, n)
+                if n > 0:
+                    pending.append({**order, "count": _count(n), "client_order_id": str(uuid.uuid4())})
             if not pending:
                 break
             if attempt:
                 await asyncio.sleep(self.cfg.unwind_delay)
-            for order in pending:
-                order["client_order_id"] = str(uuid.uuid4())
-            outcomes = await self.submit_legs(pending, {**context, "repair": "unwind", "attempt": attempt + 1})
-            left = []
-            for order, result in zip(pending, outcomes):
-                got = int(float(result.get("filled") or 0))
-                sold[order["ticker"]] += got
-                if got < int(order["count"]):
-                    left.append({**order, "count": str(int(order["count"]) - got)})
-            pending = left
-        self.broker.observe("basket_unwind", {"context": context, "complete": not pending,
-            "legs": [{"ticker": t, "excess": n, "sold": sold[t]} for t, n in planned.items()]})
-        log.info("UNWIND %s sold %s of %s", q.event, sold, planned)
+            # One refused leg must neither stop the trader nor hide what the others sold.
+            outcomes = await asyncio.gather(
+                *(self.submit_legs([o], {**context, "repair": "unwind", "attempt": attempt + 1}) for o in pending),
+                return_exceptions=True)
+            for order, outcome in zip(pending, outcomes):
+                if isinstance(outcome, Exception):
+                    log.warning("UNWIND %s attempt %d refused: %s", order["ticker"], attempt + 1, outcome)
+                elif isinstance(outcome, BaseException):
+                    raise outcome
+                else:
+                    sold[order["ticker"]] += Decimal(str(outcome[0].get("filled") or 0))
+        self.broker.observe("basket_unwind", {"context": context,
+            "complete": all(sold[t] >= n for t, n in planned.items()),
+            "legs": [{"ticker": t, "excess": float(n), "sold": float(sold[t])} for t, n in planned.items()]})
+        log.info("UNWIND %s sold %s of %s", q.event,
+                 {t: _count(n) for t, n in sold.items()}, {t: _count(n) for t, n in planned.items()})
 
 
 def add_arguments(p, d):

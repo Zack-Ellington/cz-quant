@@ -5,11 +5,15 @@ Pipeline
               no-winner class is EXHAUSTIVE or UNKNOWN, top of book within --band of $1,
               plus every event already held. Their legs are subscribed on the feed.
   feed        Kalshi `orderbook_delta` WebSocket (needs an API key), or REST polling.
-  evaluate    on every book change: both trades (buy YES on every leg / buy NO on every
+  first check on every book change, inside the feed: can the best prices alone beat $1?
+              Fees and depth only make a basket worse, so this never hides a real gap.
+  evaluate    events that pass wake the evaluator at once: both trades (buy YES on every leg / buy NO on every
               leg), walked through the books, Kalshi taker fees per leg, sized to
               maximize profit above the risk-free hurdle.
   allocate    candidates ranked by APR, highest first, each checked against the limits.
-  execute     wait --latency, re-check on the newest books, then submit each leg through the common broker.
+  execute     streamed: wait until the feed has applied everything Kalshi published up to
+              --confirm seconds after detection (polled: wait --latency and refetch),
+              re-check on those books, then submit each leg through the common broker.
   settle      every --settle minutes, held events are checked for results over REST.
 
 Constraints on every trade
@@ -40,6 +44,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import os
 import time
 import uuid
@@ -51,9 +56,13 @@ from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
 from feeds import KalshiWSFeed, OrderBookStore, RestPollFeed
 from kalshi_client import KalshiClient, load_credentials
 from pricing import parse_book, taker_fee
+from stream_venue import StreamVenue
 from czquant import Broker, Store
 from czquant.kalshi import Kalshi
+from czquant.live import KalshiLive
 from czquant.paper import Paper
+from czquant import gapgate
+from concurrent.futures import Future
 from czquant.accounting import active_events
 import subprocess
 import threading
@@ -64,10 +73,17 @@ WS_RUNS = os.path.join(os.environ.get("STRATEGY_RUNS_DIR", os.path.join(REPO_ROO
 APPROVALS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "approvals.json")
 MIN_DAYS = 1 / 24
 APR_CAP = 1e6  # keeps the ledger valid JSON for very short holds
+LEG_WORKERS = 64  # one per leg (the largest seen is 54): a queued leg would fill on a later book
 log = logging.getLogger("paper_ws")
 
 
 # --------------------------------------------------------------------------- config
+
+EXCLUDE_SERIES = (r"^KX(ATP|WTA|ITF|DAVIS|UNITEDCUP|CS2|DOTA|LOL|VALORANT|R6|OW|COD|RL)"
+                  r"|^KX(EPL|SERIEA|LALIGA|BUNDES|LIGUE|UCL|UEL|UECL|MLS|SOCCER|FACUP|EFL|EREDIV|LIGAMX|BRASIL"
+                  r"|SAUDI|COPA|ARGPREM|SCOTPREM|PORT|TURK|NBA|WNBA|NCAAMB|NCAAWB|EUROLEAGUE|NBL|CBA|NFL|NCAAF"
+                  r"|NHL|KHL|AHL|SHL|MLB|NPB|KBO).*(GAME|MATCH)$")
+
 
 @dataclass
 class Config:
@@ -84,6 +100,9 @@ class Config:
     max_apr: float | None = 20.0
     latency: float = 0.30
     cooldown: float = 30.0
+    # After a basket misses a leg, leave that event alone this long. On 2026-12-18 the
+    # Sweden rate event was retried 3 more times in 35 minutes, missing a leg every time.
+    miss_cooldown: float = 1800.0
     band: float = 0.03
     max_days: float | None = None
     stale_seconds: float = 60.0
@@ -91,6 +110,24 @@ class Config:
     settle_minutes: float = 5.0
     heartbeat_seconds: float = 30.0
     classes: tuple = (EXHAUSTIVE, UNKNOWN)
+    # Series never traded: live tennis, esports and team-sport game markets. Their gaps
+    # mostly close in under 150 ms (live, Dec 16-18: 3-17% lasted that long; a year of
+    # one-minute candles: almost none outlived the minute), so baskets miss legs.
+    # Season futures in the same sports (e.g. KXNBA) are kept. Empty string = trade all.
+    exclude_series: str = EXCLUDE_SERIES
+    # Entry gates (czquant.gapgate). A gap must have existed min_gap_age seconds: a new gap
+    # lasted another 150 ms 32% of the time, one 50 ms old 83% (Dec 16-18). The feed must be
+    # current, and with a survival table the trade must pay after expected miss losses.
+    min_gap_age: float = 0.05
+    # Live: real Kalshi orders through czquant.live.KalshiLive on a live cash pool (the
+    # account monitor books fills). dry_run builds and records each order without sending.
+    live: bool = False
+    dry_run: bool = False
+    max_feed_lag: float = 0.5
+    survival_table: str | None = None  # JSON from survival_table.py; reloaded when it changes
+    survival_prior: float = 10.0
+    min_survival: float = 0.0
+    miss_loss_frac: float = 0.01
     # Every event without numeric strikes (UNKNOWN, and catch-all EXHAUSTIVE) must also
     # pass the market-implied check: if the mids sum below 1 - gap, the market itself
     # prices a real chance that no listed outcome wins. Rules text can't catch everything.
@@ -109,6 +146,13 @@ class Config:
     # On the REST feed the legs are re-fetched in one call just before filling.
     max_leg_skew: float = 2.0
     duration_minutes: float | None = None
+    # Streamed books: a trade that sweeps several legs reaches us one message at a time, so a
+    # gap can be half of someone else's sweep. Before ordering, wait for every message Kalshi
+    # stamped up to this long after detection; give up if the feed is further behind than that.
+    confirm_seconds: float = 0.01
+    confirm_timeout: float = 0.15
+    min_scan_seconds: float = 0.005  # spacing between evaluation passes while prices move
+    watchdog_seconds: float = 0.2  # re-try blocked opportunities when no price changes
 
 
 def load_approvals(path: str = APPROVALS) -> dict:
@@ -286,6 +330,10 @@ def leg_cost(order: dict, result: dict) -> tuple[float, float]:
 
     A bid buys YES at the YES price; an ask buys NO, which costs 1 - the YES price.
     """
+    live = result.get("execution")  # KalshiLive: exact notional and fee for the filled quantity
+    if live:
+        qty, yes = float(live["quantity"]), float(live["yes_notional"])
+        return qty, (yes if order["side"] == "bid" else qty - yes) + float(live["fee"])
     levels = (result.get("evidence") or {}).get("levels") or []
     paid = sum(float(q) * (float(p) if order["side"] == "bid" else 1 - float(p)) for p, q in levels)
     return float(result.get("filled") or 0), paid + float(result.get("fee") or 0)
@@ -348,22 +396,85 @@ def settle_trade(position: dict, by_ticker: dict) -> dict | None:
             "settled_ts": max((by_ticker[t].get("settlement_ts") or "" for t in traded), default=None)}
 
 
+def trade_pnls(events: list) -> dict[str, Decimal]:
+    """Final P&L per trade, from its own fills. Trades still waiting on a market are left out.
+
+    Lots close first-in first-out across the whole pool. When two baskets hold the same
+    contract, one basket's sell-back can close the other's lot, so the trade named on a
+    settlement row may not be the one that held the contracts (2026-12-17: a +$0.34 basket
+    read as -$3.66 and halted the trader). The pool total is right either way.
+    """
+    cash, net, value = {}, {}, {}
+    for event in events:
+        d = event["data"]
+        if event["type"] != "transaction":
+            continue
+        tid = d.get("context", {}).get("trade_id")
+        for leg in d.get("legs", []):
+            # Signed YES contracts: a NO contract is $1 minus a YES one.
+            sign = 1 if leg["side"] == "yes" else -1
+            price, delta = Decimal(leg["price"]), Decimal(leg["quantity_delta"])
+            if d["reason"] == "settlement":
+                value[leg["market"]] = price if sign == 1 else 1 - price
+            elif d["reason"] == "fill" and tid:
+                held = net.setdefault(tid, {})
+                held[leg["market"]] = held.get(leg["market"], Decimal(0)) + sign * delta
+                if sign == -1:  # each NO contract carries a fixed $1
+                    cash[tid] = cash.get(tid, Decimal(0)) + delta
+        if d["reason"] == "fill" and tid:
+            cash[tid] = cash.get(tid, Decimal(0)) + Decimal(d["cash_delta"])
+    return {tid: total + sum(q * value[m] for m, q in net[tid].items() if q)
+            for tid, total in cash.items()
+            if all(m in value for m, q in net[tid].items() if q)}
+
+
+class TimedPaper(Paper):
+    """The paper venue, where a basket leg can say when its order arrives.
+
+    A leg is sent while its basket is still being written to the ledger, so the venue's
+    fixed delay would start too late. The leg sets `arrive_at` (its send time plus the
+    latency) and the venue waits only for what is left of it. Other orders keep the
+    fixed delay.
+    """
+
+    _local = threading.local()
+
+    @property
+    def latency(self) -> float:
+        arrive_at = getattr(self._local, "arrive_at", None)
+        if arrive_at is None:
+            return self._latency
+        self._local.arrive_at = None
+        return max(0.0, arrive_at - time.time())
+
+    @latency.setter
+    def latency(self, value: float) -> None:
+        self._latency = value
+
+
 # --------------------------------------------------------------------------- engine
 
 class Diagnostics:
     """Thread-local connections for diagnostics; one economic store for all strategies."""
     def __init__(self, broker):
         self.root, self.portfolio, self.run = broker.store.root, broker.portfolio, broker.run_id
+        self._local = threading.local()
 
     def write(self, event_type, **fields):
-        store = Store(self.root)
+        # One connection per thread, kept open: opening one per record re-ran the schema
+        # script and WAL setup on every heartbeat, opportunity and reject.
+        store = getattr(self._local, "store", None)
+        if store is None:
+            store = self._local.store = Store(self.root)
         record = {"kind": event_type, **fields}
         store.append("observation", record, self.portfolio, self.run)
-        store.close()
         return record
 
     def close(self):
-        pass
+        store = getattr(self._local, "store", None)
+        if store is not None:
+            store.close()
+            self._local.store = None
 
 
 class Engine:
@@ -378,19 +489,33 @@ class Engine:
         self.account = Store()
         portfolio = os.environ.get("CZQUANT_PORTFOLIO")
         if not portfolio:
-            raise ValueError("Set CZQUANT_PORTFOLIO to an explicitly created paper cash pool")
-        self.broker = Broker(self.account, portfolio, Paper(Kalshi(authenticated=False), latency=cfg.latency), self.run_id)
-        if self.broker.mode != "paper":
-            raise ValueError("This strategy entry point is paper only")
+            raise ValueError("Set CZQUANT_PORTFOLIO to an explicitly created cash pool")
+        if cfg.dry_run and not cfg.live:
+            raise ValueError("dry_run requires live mode")
+        self.venue = StreamVenue(Kalshi(authenticated=False))
+        if cfg.live:
+            # Real taker IOC orders; fills are booked by `czquant monitor account`.
+            adapter = KalshiLive(Kalshi(authenticated=True), dry_run=cfg.dry_run)
+        else:
+            # Orders fill against the streamed books (REST when there is no stream).
+            adapter = TimedPaper(self.venue, latency=cfg.latency)
+        self.broker = Broker(self.account, portfolio, adapter, self.run_id)
+        if self.broker.mode != ("live" if cfg.live else "paper"):
+            raise ValueError(f"pool {portfolio} is a {self.broker.mode} pool; "
+                             f"{'--live needs a live pool' if cfg.live else 'paper runs need a paper pool'}")
         self.ledger = Diagnostics(self.broker)
         # Basket legs are submitted concurrently, each thread with its own store
         # connection (SQLite connections can't cross threads); writes still serialize
         # through the store's BEGIN IMMEDIATE transactions.
-        self._leg_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="leg")
+        self._leg_pool = ThreadPoolExecutor(max_workers=LEG_WORKERS, thread_name_prefix="leg")
         self._leg_local = threading.local()
+        # Records each basket from one thread, whose view of the holdings is kept current
+        # between baskets, so a trade never waits to replay earlier ones.
+        self._recorder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recorder")
+        self._status_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="status")
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
         self.broker.start(self.strategy, revision, asdict(cfg))
-        self.store = OrderBookStore(on_update=self._on_book, refill_seconds=cfg.refill_seconds)
+        self.store = self.venue.store = OrderBookStore(on_update=self._on_book, refill_seconds=cfg.refill_seconds)
         self.approvals = load_approvals()
         self.discover_client = KalshiClient(max_rps=5)
         self.settle_client = KalshiClient(max_rps=2)
@@ -398,13 +523,23 @@ class Engine:
         self.universe: dict[str, dict] = {}
         self.ticker_event: dict[str, str] = {}
         self.dirty: set[str] = set()
+        self.wake = asyncio.Event()  # set by the feed when a possible gap changes
+        self.near: set[str] = set()  # events whose best prices alone beat $1
+        self.woke: dict[str, tuple] = {}  # event -> (received, Kalshi's stamp) of the first unevaluated change
+        self.detected: dict[str, tuple] = {}  # event -> (received, Kalshi's stamp, evaluated) for open opportunities
+        self._unlogged: list[Quote] = []
         self.opps: dict[str, Quote] = {}
+        self.episodes: dict[str, dict] = {}  # event -> open gap being timed
+        self.survival = gapgate.SurvivalTable.load(cfg.survival_table, cfg.survival_prior)
+        self._age_wakes: set[str] = set()
+        self.last_trade: dict[str, float] = {}  # event -> monotonic time of its last filled basket
         self.positions: dict[str, dict] = {}  # trade_id -> trade record
         self.cooldown_until: dict[str, float] = {}
         self.cash = cfg.bankroll
         self.realized = 0.0
         self.halted: str | None = None
-        self.counters = {"evaluations": 0, "opportunities": 0, "trades": 0, "rejects": 0}
+        self.counters = {"evaluations": 0, "opportunities": 0, "trades": 0, "rejects": 0, "recheck_failed": 0,
+                         "feed_behind": 0}
         self._last_logged: dict[tuple, float] = {}
         self._warned_new_leg: set[str] = set()
         self._warned_reclass: set[str] = set()
@@ -433,7 +568,7 @@ class Engine:
                    if e["type"] == "observation" and e["data"].get("kind") == "halt_cleared"}
         reported = {e["data"]["trade_id"] for e in events
                     if e["type"] == "observation" and e["data"].get("kind") == "basket_settled"}
-        totals, contexts, quantities = {}, {}, {}
+        contexts, quantities = {}, {}
         for event in events:
             d = event["data"]
             if event["type"] == "observation" and d.get("kind") == "halt" and event["record_id"] not in cleared:
@@ -441,16 +576,13 @@ class Engine:
             context = d.get("context", {})
             tid = context.get("trade_id")
             if event["type"] == "transaction" and tid:
-                totals[tid] = totals.get(tid, Decimal(0)) + Decimal(d["cash_delta"])
                 contexts[tid] = context
                 for leg in d.get("legs", []):
                     if d["reason"] == "fill" and Decimal(leg["quantity_delta"]) > 0:
                         key = (leg["market"], leg["side"])
                         filled = quantities.setdefault(tid, {})
                         filled[key] = filled.get(key, Decimal(0)) + Decimal(leg["quantity_delta"])
-        for tid, pnl in totals.items():
-            if tid in self.positions:
-                continue
+        for tid, pnl in trade_pnls(events).items():
             context = contexts[tid]
             intended = {(leg["ticker"], leg["contract"].lower()): Decimal(str(leg["qty"]))
                         for leg in context.get("intended_legs", [])}
@@ -464,6 +596,20 @@ class Engine:
             # execution outcome, not evidence against the full basket's payoff.
             if pnl < Decimal("-0.005") and status != "partial":
                 self.halt(f"settled trade {tid} lost ${-pnl:.2f}")
+        self._sync_consumed()
+
+    def _sync_consumed(self):
+        """Price against the same netted depth the paper venue will fill against."""
+        store = getattr(self, "store", None)
+        if store is None:
+            return
+        db = self.account.db
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='consumed'").fetchone():
+            store.load_consumed([])
+            return
+        store.load_consumed(db.execute(
+            "SELECT market, side, price, quantity, absent_since FROM consumed WHERE portfolio=?",
+            (self.broker.pool_id,)).fetchall())
 
     def exposure(self, event=None):
         return sum(p["capital"] for p in self.positions.values() if event is None or p["event"] == event)
@@ -493,9 +639,46 @@ class Engine:
         return False
 
     def _on_book(self, ticker):
+        """Runs inside the feed on every message, so it must stay cheap."""
         ev = self.ticker_event.get(ticker)
-        if ev:
+        if not ev:
+            return
+        book = self.store.books[ticker]
+        if book.moved:
+            book.moved = False
+            self._check(ev)
+        if ev in self.near or ev in self.episodes:
             self.dirty.add(ev)
+            if ev not in self.woke:
+                self.woke[ev] = (time.time(), self.store.message_ts)
+            self.wake.set()
+
+    def _possible(self, event) -> bool:
+        """Could either basket cost less than it pays at the best prices, ignoring fees and depth?"""
+        yes = no = 0.0
+        all_yes = all_no = True
+        tickers = self.universe[event]["tickers"]
+        for t in tickers:
+            b = self.store.books.get(t)
+            if b is None or not b.updated:
+                return False
+            yes += b.top_yes
+            no += b.top_no
+            all_yes = all_yes and b.top_yes > 0
+            all_no = all_no and b.top_no > 0
+        # Short: YES bids above $1. Long: YES asks (1 - NO bid) below $1.
+        return (all_yes and yes > 1 + 1e-9) or (all_no and no > len(tickers) - 1 + 1e-9)
+
+    def _check(self, event):
+        ep = self.episodes.get(event)
+        if self._possible(event):
+            self.near.add(event)
+            if ep:
+                ep.pop("gone", None)
+        else:
+            self.near.discard(event)
+            if ep:  # timed here, not when the evaluator next runs: it may be busy placing an order
+                ep.setdefault("gone", time.monotonic())
 
     def halt(self, reason):
         if not self.halted:
@@ -506,7 +689,7 @@ class Engine:
     # -- discovery -------------------------------------------------------------
 
     def _discover_sync(self):
-        series = self.discover_client.all_series()
+        series = self.venue.series = self.discover_client.all_series()
         held = self.open_events()
         uni, counts = {}, {}
         for ev in self.discover_client.iter_open_events():
@@ -520,7 +703,8 @@ class Engine:
             tk = ev["event_ticker"]
             approved = tk in self.approvals["events"] or ev.get("series_ticker") in self.approvals["series"]
             needs_approval = cls == UNKNOWN and why == CANDIDATE_REASON and self.cfg.require_candidate_approval
-            eligible = cls in self.cfg.classes and (approved or not needs_approval)
+            excluded = bool(self.cfg.exclude_series) and re.search(self.cfg.exclude_series, ev.get("series_ticker") or "")
+            eligible = cls in self.cfg.classes and (approved or not needs_approval) and not excluded
             if tk in held and not eligible and tk not in self._warned_reclass:
                 self._warned_reclass.add(tk)
                 self.ledger.write("warning", event=tk, kind="held_event_ineligible", cls=cls,
@@ -554,11 +738,16 @@ class Engine:
         while True:
             try:
                 uni, counts = await asyncio.to_thread(self._discover_sync)
+                if self.survival.reload():
+                    a = self.survival.data["all"]
+                    log.info("survival table loaded: %d series, %d aged gaps", len(self.survival.data["series"]), a["reached"])
                 self.universe = uni
                 self.ticker_event = {t: ev for ev, u in uni.items() for t in u["tickers"]}
                 assert self.feed is not None
                 self.feed.set_tickers(list(self.ticker_event))
-                self.dirty.update(uni)
+                self.near = {ev for ev in uni if self._possible(ev)}
+                self.dirty.update(self.near, self.episodes)
+                self.wake.set()
                 self.ledger.write("universe", events=len(uni), markets=len(self.ticker_event), classes=counts)
                 log.info("universe: %d events, %d markets", len(uni), len(self.ticker_event))
             except Exception as e:
@@ -612,38 +801,108 @@ class Engine:
         return (q2, why2) if q2 else (None, "reserve_held")
 
     async def allocate_loop(self):
+        checked_kill = 0.0
         while True:
-            await asyncio.sleep(0.2)
-            if os.path.exists(os.path.join(WS_RUNS, "KILL")):
-                self.halt("kill switch file present")
-            dirty, self.dirty = self.dirty, set()
-            for ev in dirty:
-                # Evaluate against the full bankroll so blocked opportunities are still seen.
-                q, why = self.evaluate(ev, max_capital=self.cfg.bankroll * self.cfg.max_event_frac)
-                if q:
-                    if ev not in self.opps:
-                        self.counters["opportunities"] += 1
-                    prev = self.opps.get(ev)
-                    self.opps[ev] = q
-                    if prev is None or abs(q.apr - prev.apr) > 0.1 * max(abs(prev.apr), 0.05):
-                        if not self._throttled(("opp", ev), 60):
-                            self._log_opp(q)
-                else:
-                    self.opps.pop(ev, None)
-            if self.halted:
-                continue
+            try:
+                await asyncio.wait_for(self.wake.wait(), self.cfg.watchdog_seconds)
+            except TimeoutError:
+                pass
+            self.wake.clear()
+            started = time.monotonic()
+            if started - checked_kill >= self.cfg.watchdog_seconds:
+                checked_kill = started
+                if os.path.exists(os.path.join(WS_RUNS, "KILL")):
+                    self.halt("kill switch file present")
+            await self._allocate()
+            await asyncio.sleep(max(0.0, self.cfg.min_scan_seconds - (time.monotonic() - started)))
+
+    async def _allocate(self):
+        """Evaluate every changed event, then trade what is allowed, best APR first."""
+        dirty, self.dirty = self.dirty, set()
+        woke, self.woke = self.woke, {}
+        for ev in dirty:
+            # Evaluate against the full bankroll so blocked opportunities are still seen.
+            q, why = self.evaluate(ev, max_capital=self.cfg.bankroll * self.cfg.max_event_frac)
+            if q:
+                prev = self.opps.get(ev)
+                if prev is None:
+                    self.counters["opportunities"] += 1
+                    self.detected[ev] = (*woke.get(ev, (None, None)), time.time())
+                self.opps[ev] = q
+                self._opp_seen(q)
+                if prev is None or abs(q.apr - prev.apr) > 0.1 * max(abs(prev.apr), 0.05):
+                    if not self._throttled(("opp", ev), 60):
+                        self._unlogged.append(q)  # written after any order: the write waits on the disk
+            else:
+                self.opps.pop(ev, None)
+                self.detected.pop(ev, None)
+                self._opp_gone(ev, why)
+            await asyncio.sleep(0)  # let the feed apply waiting messages between evaluations
+        if not self.halted:
             for q in sorted(self.opps.values(), key=lambda q: q.apr, reverse=True):  # highest APR first
-                block = self._risk_block(q.event)
+                block = self._risk_block(q.event) or self._gate(q)
+                if block == "too_young":
+                    continue  # woken when it is old enough; not a reject
                 if block:
                     self._reject(q.event, block, apr=q.apr)
                     continue
                 await self.execute(q)
+        unlogged, self._unlogged = self._unlogged, []
+        for q in unlogged:
+            self._log_opp(q)
+
+    def _gate(self, q: Quote) -> str | None:
+        """Age, freshness and survival checks shared with other strategies (czquant.gapgate)."""
+        c = self.cfg
+        ep = self.episodes.get(q.event)
+        age = time.monotonic() - ep["start"] if ep else 0.0
+        streamed = self.feed is not None and self.feed.mode != "rest_poll"
+        lag = time.time() - self.store.exchange_ts if streamed else None
+        p, n = self.survival.p(gapgate.series_of(q.event))
+        why, wait = gapgate.check(gapgate.GateConfig(c.min_gap_age, c.max_feed_lag, c.min_survival, c.miss_loss_frac),
+                                  age, lag, q.net, q.capital, p)
+        if why == "too_young" and q.event not in self._age_wakes:
+            self._age_wakes.add(q.event)
+            asyncio.get_running_loop().call_later(wait + 0.001, self._age_reached, q.event)
+        if why is None and ep is not None:
+            ep["gate"] = {"age_ms": round(age * 1000, 1), "p": None if p is None else round(p, 3), "n": n}
+        return why
+
+    def _age_reached(self, event):
+        self._age_wakes.discard(event)
+        if event in self.opps:
+            self.wake.set()
 
     def _log_opp(self, q: Quote):
-        u = self.universe[q.event]
-        self.ledger.write("opportunity", event=q.event, title=u["title"], cls=u["class"], side=q.side, sets=q.sets,
+        u = self.universe.get(q.event) or {}
+        self.ledger.write("opportunity", event=q.event, title=u.get("title"), cls=u.get("class"), side=q.side, sets=q.sets,
                           net=q.net, gross=q.gross, fees=q.fees, capital=q.capital, apr=q.apr,
                           hurdle_apr=self.cfg.risk_free, excess=q.excess, days=q.days)
+
+    def _opp_seen(self, q: Quote):
+        """Track one gap from the first book that shows it to the first that doesn't."""
+        ep = self.episodes.get(q.event)
+        if ep is None:
+            self.episodes[q.event] = {"start": time.monotonic(), "first_at": datetime.now(timezone.utc).isoformat(),
+                                      "side": q.side, "best_net": q.net, "best_apr": q.apr, "sets": q.sets, "evals": 1}
+        else:
+            ep["evals"] += 1
+            if q.net > ep["best_net"]:
+                ep.update(best_net=q.net, best_apr=q.apr, sets=q.sets)
+
+    def _opp_gone(self, event, why):
+        ep = self.episodes.pop(event, None)
+        if ep is None:
+            return
+        # Lifetime at book-update resolution: the measurement behind "how long do gaps last".
+        self.ledger.write("opportunity_closed", event=event, side=ep["side"], first_at=ep["first_at"],
+                          seconds=round(max(0.0, ep.get("gone", time.monotonic()) - ep["start"]), 3), evals=ep["evals"],
+                          best_net=ep["best_net"], best_apr=min(ep["best_apr"], APR_CAP), sets=ep["sets"],
+                          ended_by=why, traded=event in self.traded_during(ep["start"]),
+                          feed=self.feed.mode if self.feed else None)
+
+    def traded_during(self, start: float) -> set:
+        return {ev for ev, t in self.last_trade.items() if t >= start}
 
     def _risk_block(self, event):
         c = self.cfg
@@ -671,11 +930,35 @@ class Engine:
             u = self.universe.get(event, {})
             self.ledger.write("reject", event=event, title=u.get("title"), reason=reason, **extra)
 
+    async def _caught_up(self, since: float) -> bool:
+        """Wait until the feed has applied everything Kalshi stamped up to `since` (our clock)."""
+        deadline = time.monotonic() + self.cfg.confirm_timeout
+        while self.store.exchange_ts < since:
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.001)
+        return True
+
     async def execute(self, q: Quote):
-        decided = time.monotonic()
-        await asyncio.sleep(self.cfg.latency)
-        tickers = self.universe[q.event]["tickers"]
         assert self.feed is not None
+        streamed = self.feed.mode != "rest_poll"
+        received, stamped, detected = self.detected.get(q.event) or (None, None, time.time())
+        # Milliseconds from the evaluation that found the gap; negative is before it.
+        timing = {name: round((at - detected) * 1000, 1)
+                  for name, at in (("exchange", stamped), ("received", received)) if at}
+        if streamed and self.cfg.confirm_seconds > 0:
+            started = time.time()
+            if not await self._caught_up(started + self.cfg.confirm_seconds):
+                self.counters["feed_behind"] += 1
+                self._reject(q.event, "feed_behind", apr=q.apr)
+                return  # still an opportunity: tried again on the next pass
+            timing["confirmed"] = round((time.time() - detected) * 1000, 1)
+        if self.feed.mode == "rest_poll":
+            # Polled books are a sweep old: wait, refetch and re-check below. Streamed books
+            # are already current, and the paper venue adds `latency` to every order itself,
+            # so waiting here as well would charge the delay twice.
+            await asyncio.sleep(self.cfg.latency)
+        tickers = self.universe[q.event]["tickers"]
         if self.feed.mode == "rest_poll":
             # The sweep's books can be ~10 s old and read at different moments; fetch
             # every leg again in one call so the fill uses one current cross-section.
@@ -696,8 +979,12 @@ class Engine:
         r, why = self.evaluate(q.event)
         self.opps.pop(q.event, None)
         if r is None or r.side != q.side:
-            self._reject(q.event, "recheck_failed", apr=q.apr, why=why if r is None else "side_flipped")
-            self.cooldown_until[q.event] = time.time() + self.cfg.cooldown
+            self.counters["recheck_failed"] += 1
+            self._reject(q.event, "recheck_failed", apr=q.apr, why=why if r is None else "side_flipped", timing_ms=timing)
+            # Streamed and the gap is gone: a new one may be real, so do not sit it out. If only our
+            # limits refuse it, wait, or every price change would stop here again.
+            if not streamed or self.evaluate(q.event, max_capital=self.cfg.bankroll * self.cfg.max_event_frac)[0]:
+                self.cooldown_until[q.event] = time.time() + self.cfg.cooldown
             return
         u = self.universe[q.event]
         trade_id = uuid.uuid4().hex[:12]
@@ -705,37 +992,62 @@ class Engine:
                    "category": u["category"], "cls": u["class"], "side": r.side,
                    "sets": r.sets, "intended_legs": r.legs, "expected_net": r.net,
                    "apr": r.apr, "days": r.days, "settle_source": u.get("settle_source"),
-                   "pool": "priority" if is_priority(r.days, r.apr, self.cfg) else "general"}
+                   "pool": "priority" if is_priority(r.days, r.apr, self.cfg) else "general",
+                   "gate": (self.episodes.get(q.event) or {}).get("gate")}
         orders = []
-        for leg in r.legs:
+        for leg in r.legs:  # IDs set here, so legs can be sent before the basket is recorded
+
             prices = [price for price, qty in leg["levels"] if qty > 0]
             limit = max(prices) if r.side == "long" else min(prices)
-            orders.append({"ticker": leg["ticker"], "side": "bid" if r.side == "long" else "ask",
+            orders.append({"client_order_id": str(uuid.uuid4()), "ticker": leg["ticker"], "side": "bid" if r.side == "long" else "ask",
                 "count": str(r.sets), "price": str(round(limit, 6)),
                 "time_in_force": "immediate_or_cancel", "self_trade_prevention_type": "taker_at_cross"})
         # All legs at once, off the event loop: each leg's book is read at nearly the same
         # moment (sequential legs drifted ~0.4 s apart each) and the feed keeps running.
         loop = asyncio.get_running_loop()
-        results = await asyncio.gather(*(loop.run_in_executor(self._leg_pool, self._submit_leg, order, context)
+        legs_at: dict[str, list] = {}
+        timing["send"] = round((time.time() - detected) * 1000, 1)
+        # The market status read, the ledger write and the legs all start now. One write
+        # covers the basket; a leg refused by the pool refuses them all, and no leg reaches
+        # the venue before the write is done. Each leg's order still arrives `latency` after
+        # its own start, so the write costs time only if it takes longer than that.
+        status = (loop.run_in_executor(self._status_pool, self.venue.prefetch, [o["ticker"] for o in orders])
+                  if not self.cfg.live else None)  # paper fills check market status; live orders hit the venue
+        recorded: Future = self._recorder.submit(self._record_legs, orders, context)
+        recorded.add_done_callback(lambda _: timing.__setitem__("recorded", round((time.time() - detected) * 1000, 1)))
+        results = await asyncio.gather(*(loop.run_in_executor(self._leg_pool, self._send_leg, order, legs_at, recorded)
                                          for order in orders), return_exceptions=True)
+        if status is not None:
+            await status
+        orders, refused = recorded.result()
+        if refused:
+            self._reject(r.event, "leg_refused", apr=r.apr, why=refused["reason"], timing_ms=timing)
+            self.cooldown_until[r.event] = time.time() + self.cfg.cooldown
+            return
+        timing["legs"] = {t: [round((at - detected) * 1000, 1) for at in ats] for t, ats in legs_at.items()}
         outcomes, failure = [], None
         for order, result in zip(orders, results):
             if isinstance(result, BaseException):
                 failure = failure or result
                 outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "error",
                                  "error": f"{type(result).__name__}: {result}"[:200]})
+            elif result is None:  # not sent: the basket was refused
+                outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "not_sent"})
             else:
                 outcomes.append({"ticker": order["ticker"], "filled": result.get("filled", "0"), "status": result["status"]})
-        self.broker.observe("basket_execution", {"context": context, "outcomes": outcomes})
+        self.broker.observe("basket_execution", {"context": context, "outcomes": outcomes, "timing_ms": timing})
         if failure is not None:
             self._resume()
             raise failure
         if len({Decimal(o["filled"]) for o in outcomes}) > 1:
             await self.repair(r, context, orders, results)
         self._resume()
+        self._recorder.submit(self._refresh_recorder)
         if any(float(result["filled"]) > 0 for result in outcomes):
             self.counters["trades"] += 1
-        self.cooldown_until[r.event] = time.time() + self.cfg.cooldown
+            self.last_trade[r.event] = time.monotonic()
+        missed = any(o["status"] != "filled" for o in outcomes)
+        self.cooldown_until[r.event] = time.time() + (self.cfg.miss_cooldown if missed else self.cfg.cooldown)
         self.dirty.add(r.event)
         log.info("BASKET %s %s intended %s sets; actual %s", r.event, r.side, r.sets, outcomes)
 
@@ -748,13 +1060,58 @@ class Engine:
         return await asyncio.gather(*(loop.run_in_executor(self._leg_pool, self._submit_leg, order, context)
                                       for order in orders))
 
-    def _submit_leg(self, order, context):
-        """Submit one leg on a pool thread, through that thread's own broker."""
+    def _leg_broker(self) -> Broker:
         broker = getattr(self._leg_local, "broker", None)
         if broker is None:
             broker = Broker(Store(self.account.root), self.broker.portfolio, self.broker.adapter, self.run_id)
             self._leg_local.broker = broker
-        return broker.submit(order, context)
+        return broker
+
+    def _submit_leg(self, order, context):
+        """Submit one leg on a pool thread, through that thread's own broker."""
+        return self._leg_broker().submit(order, context)
+
+    def _refresh_recorder(self):
+        try:
+            self._leg_broker().state()
+        except Exception:  # only a warm-up: recording reads the ledger again
+            log.exception("could not refresh the recorder's holdings")
+
+    def _record_legs(self, orders, context):
+        return self._leg_broker().record_basket(orders, context)
+
+    def _send_leg(self, order, legs_at: dict, recorded: Future | None = None):
+        """Send one leg once its basket is recorded. Its order arrives `latency` after this
+        thread started. `legs_at` gets when the thread started and its result was in."""
+        started = time.time()
+        try:
+            if recorded is not None:
+                recorded_orders, refused = recorded.result()
+                if refused:
+                    return None
+                order = next(o for o in recorded_orders if o["client_order_id"] == order["client_order_id"])
+            if isinstance(self.broker.adapter, TimedPaper):
+                TimedPaper._local.arrive_at = started + self.broker.adapter._latency
+            try:
+                return self._leg_broker().send_recorded(order)
+            finally:
+                TimedPaper._local.arrive_at = None
+        finally:
+            legs_at[order["ticker"]] = [started, time.time()]
+
+    def _warm_legs(self):
+        """Open every leg thread's ledger connection and replay its holdings before trading,
+        so the first basket does not wait for it."""
+        ready = threading.Barrier(LEG_WORKERS)
+
+        def warm():
+            try:
+                self._leg_broker().state()
+            finally:
+                ready.wait(60)  # hold this thread so the next task starts another
+        for task in [self._leg_pool.submit(warm) for _ in range(LEG_WORKERS)]:
+            task.result()
+        self._recorder.submit(self._refresh_recorder).result()
 
     # -- settlement ------------------------------------------------------------
 
@@ -769,6 +1126,7 @@ class Engine:
         while True:
             await asyncio.sleep(self.cfg.heartbeat_seconds)
             self._resume()
+            self._recorder.submit(self._refresh_recorder)
             now = time.monotonic()
             rate = (self.store.messages - last_msgs) / (now - last_t)
             last_msgs, last_t = self.store.messages, now
@@ -784,7 +1142,7 @@ class Engine:
                               markets=len(self.ticker_event), books_fresh=ready, msgs_per_s=round(rate, 1),
                               opps_now=len(self.opps), best_apr_now=best.apr if best else None,
                               best_event_now=best.event if best else None, halted=self.halted,
-                              feed=self.feed.status(), counters=dict(self.counters))
+                              feed=self.feed.status(), counters=dict(self.counters), fill_books=dict(self.venue.reads))
 
     # -- run -------------------------------------------------------------------
 
@@ -798,6 +1156,7 @@ class Engine:
         self.ledger.write("run_start", feed=self.feed.mode, config=asdict(c), cash=self.cash,
                           resumed_positions=len(self.positions), realized=self.realized)
         self._resume()
+        await asyncio.to_thread(self._warm_legs)
         tasks = [asyncio.create_task(t) for t in (self.feed.run(), self.discover_loop(), self.allocate_loop(),
                                                     self.settle_loop(), self.heartbeat_loop())]
         try:
@@ -816,6 +1175,7 @@ class Engine:
                               realized=round(self.realized, 2), counters=dict(self.counters))
             self.ledger.close()
             self._leg_pool.shutdown(wait=True)
+            self._recorder.shutdown(wait=True)
 
 
 def _duration(s):
@@ -846,7 +1206,24 @@ def main(argv=None, engine_cls=None, add_arguments=None):
                    help=f"highest APR a trade may have, e.g. 20 = 2000%% (default {d.max_apr}; 'none' to unset)")
     p.add_argument("--min-net", type=float, default=d.min_net, help="minimum profit after fees per trade, $ (0.10)")
     p.add_argument("--latency", type=float, default=d.latency, help="seconds between decision and re-check (0.3)")
+    p.add_argument("--confirm", type=float, default=d.confirm_seconds,
+                   help="streamed books: re-check on everything Kalshi published up to X seconds after detection (0.01)")
     p.add_argument("--cooldown", type=float, default=d.cooldown, help="seconds before trading an event again (30)")
+    p.add_argument("--live", action="store_true", help="real Kalshi orders on a live cash pool")
+    p.add_argument("--dry-run", action="store_true", help="with --live: build and record orders, send nothing")
+    p.add_argument("--min-gap-age", type=float, default=d.min_gap_age,
+                   help="seconds a gap must exist before ordering (0.05; 0 = off)")
+    p.add_argument("--max-feed-lag", type=float, default=d.max_feed_lag,
+                   help="refuse to order when the stream's newest message is older than this (0.5 s)")
+    p.add_argument("--survival-table", default=d.survival_table,
+                   help="survival table JSON from survival_table.py (default: none, no survival check)")
+    p.add_argument("--min-survival", type=float, default=d.min_survival, help="floor on the survival rate (0)")
+    p.add_argument("--miss-loss-frac", type=float, default=d.miss_loss_frac,
+                   help="expected loss on a missed basket as a share of its capital (0.01)")
+    p.add_argument("--exclude-series", default=d.exclude_series,
+                   help="regex of series tickers never traded (default: live tennis, esports, team-sport games; '' = none)")
+    p.add_argument("--miss-cooldown", type=float, default=d.miss_cooldown,
+                   help="seconds before trading an event again after a basket missed a leg (1800)")
     p.add_argument("--band", type=float, default=d.band, help="discovery prescreen: top-of-book sums within X of $1 (0.03)")
     p.add_argument("--unknown-mid-gap", type=float, default=d.unknown_mid_gap,
                    help="UNKNOWN events need mid prices summing to >= 1 - X (0.10)")
@@ -875,11 +1252,11 @@ def main(argv=None, engine_cls=None, add_arguments=None):
     cfg = engine_cls.config_cls(feed=a.feed, bankroll=a.bankroll, max_event_frac=a.max_event_frac, max_total_frac=a.max_total_frac,
                  max_open_events=a.max_open_events, max_sets=a.max_sets, risk_free=a.risk_free, min_net=a.min_net,
                  min_apr=a.min_apr, max_apr=a.max_apr,
-                 latency=a.latency, cooldown=a.cooldown, band=a.band, max_days=a.max_days, unknown_mid_gap=a.unknown_mid_gap,
+                 latency=a.latency, cooldown=a.cooldown, miss_cooldown=a.miss_cooldown, exclude_series=a.exclude_series, live=a.live, dry_run=a.dry_run, min_gap_age=a.min_gap_age, max_feed_lag=a.max_feed_lag, survival_table=a.survival_table, min_survival=a.min_survival, miss_loss_frac=a.miss_loss_frac, band=a.band, max_days=a.max_days, unknown_mid_gap=a.unknown_mid_gap,
                  refill_seconds=a.refill_seconds, reserve_frac=a.reserve_frac, max_leg_skew=a.max_leg_skew,
                  reserve_max_days=a.reserve_max_days, reserve_min_apr=a.reserve_min_apr, require_candidate_approval=not a.allow_unapproved_candidates,
                  stale_seconds=a.stale_seconds, discover_minutes=a.discover, settle_minutes=a.settle,
-                 duration_minutes=a.duration, **extra)
+                 duration_minutes=a.duration, confirm_seconds=a.confirm, **extra)
     eng = engine_cls(cfg)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         handlers=[logging.StreamHandler(), logging.FileHandler(os.path.join(eng.run_dir, "run.log"))])
