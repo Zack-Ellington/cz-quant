@@ -124,6 +124,11 @@ class Broker:
         net, bids, asks = self._inventory(order['ticker'], order.get('client_order_id'))
         return max(Decimal(0), net - asks if order['side'] == 'ask' else -net - bids)
 
+    def closing_quantity(self, order: dict[str, Any]) -> Decimal:
+        """Contracts this pool holds that `order` would close, net of pending closes:
+        the most a reduce-only order may ask for."""
+        return self._closing_quantity(order)
+
     def _netting_conflict(self, order: dict[str, Any]) -> str | None:
         from .accounts import netting_conflict
         if decimal(order['count']) <= self._closing_quantity(order):
