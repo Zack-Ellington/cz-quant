@@ -263,7 +263,7 @@ def _two_legs(tmp_path, monkeypatch, **cfg):
     engine.feed, engine.store.stream_since = feed, 0.0
     sent = []
 
-    def send(order, legs_at, recorded=None):
+    def send(order, legs_at, recorded=None, context=None):
         sent.append(order)
         return result(order["count"], [(order["price"], order["count"])])
 
@@ -516,7 +516,7 @@ def test_a_complete_basket_that_really_loses_still_halts(tmp_path, monkeypatch):
 def _trade_once(engine, fill_b):
     import time
 
-    def send(order, legs_at, recorded=None):
+    def send(order, legs_at, recorded=None, context=None):
         n = order["count"] if order["ticker"] == "A" or fill_b else 0
         return result(n, [(order["price"], n)] if n else [])
 
@@ -703,3 +703,155 @@ def test_dry_run_records_orders_and_sends_nothing(tmp_path, monkeypatch):
     result = engine._leg_broker().submit(order, {"trade_id": "t"})
     assert api.sent == [] and result["status"] == "dry_run"
     assert any(e["data"].get("kind") == "dry_run_order" for e in store.events("live"))
+
+
+def test_a_live_basket_sends_every_leg_to_kalshi(tmp_path, monkeypatch):
+    """Live pools can't record a basket at once (paper only): each leg goes through submit."""
+    import time
+    api = _LiveApi()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    for k, v in {"latency": 0.0, "min_net": 0.1, "max_apr": None, "min_gap_age": 0.0, "max_feed_lag": 1e12,
+                 "confirm_seconds": 0, "bankroll": 100.0}.items():
+        setattr(engine.cfg, k, v)
+    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "tickers": ["A", "B"],
+                             "settle_ts": time.time() + 86400, "fee_type": "quadratic", "fee_mult": 1.0}}
+    engine.ticker_event = {"A": "E", "B": "E"}
+    feed = _feed(["A", "B"])
+    feed.store = engine.store
+    engine.feed, engine.store.stream_since = feed, 0.0
+    engine.store.snapshot("A", [(0.39, 100)], [(0.59, 100)])
+    engine.store.snapshot("B", [(0.59, 100)], [(0.39, 100)])
+    engine.store.delta("A", "no", 0.65, 100)  # asks 0.35 + 0.61 < 1
+    engine.dirty.add("E")
+    asyncio.run(engine._allocate())
+    assert sorted(o["ticker"] for o in api.sent) == ["A", "B"]
+    assert all(o["subaccount"] == 3 and o["time_in_force"] == "immediate_or_cancel" for o in api.sent)
+    done = [e["data"] for e in store.events("live") if e["data"].get("kind") == "basket_execution"][-1]
+    assert [o["status"] for o in done["outcomes"]] == ["filled", "filled"]
+    assert sum(float(o["price"]) * int(o["count"]) for o in api.sent) <= 20  # the $20 per-event cap
+
+
+def test_order_prices_use_kalshi_dollar_precision():
+    """Kalshi rejected "0.2" (precision -1) on the first live basket, stranding the other leg."""
+    from pricing import price_str
+    assert [price_str(x) for x in (0.2, 0.77, 0.5, 0.0123, 0.99999, 1 - 0.8)] == ["0.20", "0.77", "0.50", "0.0123", "1.00", "0.20"]
+
+
+def test_a_refused_live_leg_sells_back_the_filled_one(tmp_path, monkeypatch):
+    """2026-12-21 04:18: Kalshi refused one leg (400) after the other filled; the trader
+    crashed holding the filled leg. A definite refusal now counts as zero filled and unwinds."""
+    import time, httpx
+
+    class Refuses(_LiveApi):
+        def create_order(self, order):
+            if order["ticker"] == "B" and not order.get("reduce_only"):
+                self.sent.append(order)
+                req = httpx.Request("POST", "https://x/portfolio/events/orders")
+                raise httpx.HTTPStatusError("400", request=req, response=httpx.Response(400, request=req))
+            return super().create_order(order)
+
+    api = Refuses()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    for k, v in {"latency": 0.0, "min_net": 0.1, "max_apr": None, "min_gap_age": 0.0, "max_feed_lag": 1e12,
+                 "confirm_seconds": 0, "bankroll": 100.0}.items():
+        setattr(engine.cfg, k, v)
+    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "tickers": ["A", "B"],
+                             "settle_ts": time.time() + 86400, "fee_type": "quadratic", "fee_mult": 1.0}}
+    engine.ticker_event = {"A": "E", "B": "E"}
+    feed = _feed(["A", "B"])
+    feed.store = engine.store
+    engine.feed, engine.store.stream_since = feed, 0.0
+    engine.store.snapshot("A", [(0.39, 100)], [(0.59, 100)])
+    engine.store.snapshot("B", [(0.59, 100)], [(0.39, 100)])
+    engine.store.delta("A", "no", 0.65, 100)
+    engine.dirty.add("E")
+    asyncio.run(engine._allocate())  # must not raise
+    back = [o for o in api.sent if o.get("reduce_only")]
+    assert len(back) == 1 and back[0]["ticker"] == "A" and back[0]["side"] == "ask"
+    assert len(back[0]["price"].split(".")[1]) >= 2
+
+
+def _lot(market, qty, cost, trade="T1", side="yes", trade_side="long", legs=("A", "B")):
+    from decimal import Decimal
+    return {"market": market, "side": side, "quantity": Decimal(str(qty)), "cost": Decimal(str(cost)),
+            "context": {"trade_id": trade, "event": "E", "side": trade_side,
+                        "intended_legs": [{"ticker": t} for t in legs]}}
+
+
+def test_stranded_finds_one_sided_legs_per_trade():
+    from decimal import Decimal
+    from unwind import stranded, stranded_orders
+    # Tonight's case: leg A filled 20 at 0.77 (+fee), leg B never filled.
+    lots = {"1": _lot("A", 20, 15.648)}
+    [it] = stranded(lots)
+    assert it["ticker"] == "A" and it["excess"] == Decimal(20) and abs(it["entry"] - 0.7824) < 1e-9
+    [o] = stranded_orders([it], 0.10)
+    assert o["side"] == "ask" and o["reduce_only"] and o["count"] == "20" and o["price"].startswith("0.68")
+    assert stranded(lots, hold={"T1"}) == []  # held trades are left alone
+    # Complete baskets hold nothing extra; uneven ones only the excess.
+    assert stranded({"1": _lot("A", 5, 2), "2": _lot("B", 5, 2.8)}) == []
+    [it] = stranded({"1": _lot("A", 8, 3.2), "2": _lot("B", 5, 2.8)})
+    assert (it["ticker"], it["excess"]) == ("A", Decimal(3))
+    # Short baskets hold NO; selling NO back is a YES bid at 1 - (entry - slippage).
+    [it] = stranded({"1": _lot("A", 4, 2.4, side="no", trade_side="short")})
+    [o] = stranded_orders([it], 0.10)
+    assert it["side"] == "no" and o["side"] == "bid" and o["price"] == "0.50"
+
+
+def test_reconcile_sells_back_stranded_legs_but_not_held_or_recent_trades(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+    api = _LiveApi()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    lots = {"1": _lot("A", 20, 15.648, trade="old"), "2": _lot("C", 5, 3, trade="held", legs=("C", "D")),
+            "3": _lot("E1", 2, 1, trade="new", legs=("E1", "E2"))}
+    engine.cfg.hold_trades = ["held"]
+    engine._sent_trades["new"] = time.time()
+    monkeypatch.setattr(engine.broker, "state", lambda: SimpleNamespace(lots=lots))
+    monkeypatch.setattr(engine, "_held", lambda order: 1000)
+    sent = []
+
+    async def submit_legs(orders, context):  # the ledger itself refuses closes with no real lot
+        sent.extend(orders)
+        return [{"filled": o["count"], "status": "filled"} for o in orders]
+    monkeypatch.setattr(engine, "submit_legs", submit_legs)
+    asyncio.run(engine.reconcile())
+    assert [(o["ticker"], o["side"], o["count"], o["reduce_only"]) for o in sent] == [("A", "ask", "20", True)]
+    done = [e["data"] for e in store.events("live") if e["data"].get("kind") == "basket_reconcile"]
+    assert done and done[-1]["ticker"] == "A" and done[-1]["sold"] == "20"
+
+
+def test_reconcile_never_sells_more_than_the_pool_holds(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    api = _LiveApi()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    monkeypatch.setattr(engine.broker, "state", lambda: SimpleNamespace(lots={"1": _lot("A", 20, 15.648)}))
+    monkeypatch.setattr(engine, "_held", lambda order: 0)  # e.g. a sell is already pending
+    asyncio.run(engine.reconcile())
+    assert api.sent == []
+
+
+def test_a_one_sided_basket_sold_back_by_hand_does_not_halt(tmp_path, monkeypatch):
+    """2026-12-21: one leg of two filled, the user sold it on Kalshi. The sale's context has
+    only the trade ID; it must not hide the basket's legs and make it look complete/unknown."""
+    store, engine = _engine(tmp_path, monkeypatch)
+    basket = {"trade_id": "y", "side": "long", "intended_legs": [{"ticker": "A", "contract": "YES", "qty": 20},
+                                                                  {"ticker": "B", "contract": "YES", "qty": 20}]}
+    rows = [_tx("y", "fill", "-15.648", "A", "yes", "20", "0.77"), _tx("y", "fill", "13.6033", "A", "yes", "-20", "0.69")]
+    rows[0]["data"]["context"] = basket
+    rows[1]["data"]["context"] = {"trade_id": "y", "repair": "manual"}
+    monkeypatch.setattr(paper_ws, "active_events", lambda events: rows)
+    engine._resume()
+    assert engine.halted is None
+
+
+def test_a_reported_loss_does_not_halt_again_after_its_halt_is_cleared(tmp_path, monkeypatch):
+    store, engine = _engine(tmp_path, monkeypatch)
+    context = {"trade_id": "x", "intended_legs": [{"ticker": "A", "contract": "YES", "qty": 5}]}
+    rows = [_tx("x", "fill", "-3", "A", "yes", "5", "0.6"), _tx("x", "settlement", "0", "A", "yes", "-5", "0")]
+    for row in rows:
+        row["data"]["context"] = context
+    rows.append({"type": "observation", "record_id": "r", "data": {"kind": "basket_settled", "trade_id": "x"}})
+    monkeypatch.setattr(paper_ws, "active_events", lambda events: rows)
+    engine._resume()
+    assert engine.halted is None
