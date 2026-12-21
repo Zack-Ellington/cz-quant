@@ -43,7 +43,8 @@ from scan_capture import measure, top_gap
 from stream_book import StreamBook, QuoteUnavailable, rest_snapshot
 from metadata import Metadata
 from czquant.polymarket_us import normalize_market as normalize_us_market
-from slippage import split_limits, second_limit, cost
+from slippage import split_limits, second_limit, cost, limit_for
+import hedge as hedging
 from sum_check import Basket, best, kalshi_offer, polymarket_offer, polymarket_us_offer
 
 STRATEGY = "cross-market-polymarket"
@@ -122,6 +123,18 @@ class Config:
     # not yet repriced after a Bitcoin move, and are gone before an order lands. None: no check.
     kalshi_move_seconds: float | None = None
     kalshi_move_max: float = 0.01
+    # "take": buy both legs of a basket at once, IOC on each venue, when the asks lock
+    # min_edge. "hedge": also keep one post-only bid resting on Kalshi, priced to lock
+    # min_edge against Polymarket US's ask, and buy the other outcome on Polymarket US
+    # the moment it fills (hedge.py). Paper only: live resting orders need Kalshi fill
+    # notifications, which are not built.
+    execution: str = "take"
+    # Hedge: per set, how far below break-even the hedge may be bought after a fill.
+    # A hedge that cannot fill within this leaves Kalshi contracts that automatic
+    # recovery sells back at Kalshi's bid.
+    hedge_max_loss: float = 0.02
+    # Hedge: least seconds a resting bid stays before it is moved to a new price.
+    maker_reprice_seconds: float = 0.5
     max_capital_frac: float = 0.10
     max_sets: int = 20
     risk_free: float = 0.05
@@ -166,6 +179,18 @@ class Config:
             raise ValueError("kalshi_move_max must be finite and not negative")
         if self.dry_run and self.experiment.mode != "live":
             raise ValueError("dry_run requires live mode")
+        if self.execution not in ("take", "hedge"):
+            raise ValueError("execution must be take or hedge")
+        if not math.isfinite(self.hedge_max_loss) or not 0 <= self.hedge_max_loss < 1:
+            raise ValueError("hedge_max_loss must be at least 0 and below 1")
+        if not math.isfinite(self.maker_reprice_seconds) or self.maker_reprice_seconds < 0:
+            raise ValueError("maker_reprice_seconds must be finite and not negative")
+        if self.execution == "hedge":
+            if self.experiment.mode != "paper":
+                raise ValueError("hedge execution is paper only: live Kalshi resting orders need "
+                                 "fill notifications, which are not built")
+            if self.experiment.pair.venue != "polymarket_us":
+                raise ValueError("hedge execution hedges on Polymarket US")
 
 
 class Engine:
@@ -206,6 +231,13 @@ class Engine:
         revision = revision or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
         for broker in self.brokers.values():
             broker.start(STRATEGY, revision, asdict(cfg))
+        # Hedged execution: the one resting Kalshi bid, while it is live.
+        self.maker: dict[str, Any] | None = None
+        if cfg.execution == "hedge":
+            # A paper bid from an earlier run died with that run's adapter.
+            for order in self.kalshi_broker.orders(("pending", "acknowledged")):
+                if order["context"].get("maker"):
+                    self.kalshi_broker.finish(order["client_order_id"], "canceled")
         self.changed = QuoteUpdates()
         self.metadata: Metadata | None = None
         self._pending_scan: dict[str, Any] | None = None
@@ -219,7 +251,7 @@ class Engine:
         self._halts: dict[str, dict[str, Any]] = {}
         self.repairs: list[tuple[dict[str, Any], Decimal, dict[str, Any]]] = []
         self.positions: dict[str, dict[str, Any]] = {}
-        self.counters = {"scans": 0, "baskets": 0, "rejects": 0, "unwinds": 0}
+        self.counters = {"scans": 0, "baskets": 0, "rejects": 0, "unwinds": 0, "maker_orders": 0, "hedges": 0}
         self._last_logged: dict[tuple, float] = {}
         self.resume()
         self.kalshi_stream: KalshiStreamBook | None = None
@@ -334,11 +366,7 @@ class Engine:
         if block:
             return block
         # Opposite inventory would close an existing position instead of buying a set.
-        for leg in basket.legs:
-            if any(lot["market"] == leg["ticker"] and lot["side"].upper() != leg["contract"]
-                   for lot in self.brokers[venue_of(leg["ticker"])].state().lots.values()):
-                return "basket conflicts with existing inventory; reconcile before adding a set"
-        return None
+        return self.inventory_conflict(basket.legs)
 
     # -- state ---------------------------------------------------------------
 
@@ -362,8 +390,9 @@ class Engine:
 
     def _recover(self) -> None:
         # Read orders before lots so reconciliation cannot make older lots look incomplete.
+        # A resting bid is not an order awaiting its outcome: its fills are booked as they come.
         awaiting = {o["context"].get("trade_id") for b in self.brokers.values()
-                    for o in b.orders(("pending", "unknown", "acknowledged"))}
+                    for o in b.orders(("pending", "unknown", "acknowledged")) if not resting(o)}
         state = combine_states([b.state() for b in self.brokers.values()])
         self.cash = sum((b.available for b in self.brokers.values()), Decimal(0))
         self.bankroll = state.contributed
@@ -432,7 +461,9 @@ class Engine:
                     "context": contexts[tid], "filled_legs": [{"ticker": t, "side": s, "quantity": str(q)}
                                                               for (t, s), q in filled.get(tid, {}).items()]})
             # Only a complete basket's loss contradicts the arbitrage; a partial one is directional.
-            if pnl < Decimal("-0.005") and status not in ("partial", "repaired"):
+            # A hedged set may lose up to the hedge allowance it was placed with.
+            allowed = decimal(contexts[tid].get("max_loss") or "0")
+            if pnl < -allowed - Decimal("0.005") and status not in ("partial", "repaired"):
                 self.halt(f"settled trade {tid} lost ${-pnl:.2f}")
 
         # Account for fungible contracts across baskets: FIFO closes can change
@@ -489,7 +520,7 @@ class Engine:
         if unresolved:
             self.halt(f"{unresolved} order(s) awaiting reconciliation", recoverable=True)
             return "halted"
-        busy = any(b.orders(("acknowledged",)) for b in self.brokers.values())
+        busy = any(not resting(o) for b in self.brokers.values() for o in b.orders(("acknowledged",)))
         if not self.live or self.cfg.dry_run:
             return "awaiting_reconciliation" if busy else None
         now = datetime.now(timezone.utc)
@@ -937,19 +968,205 @@ class Engine:
                     "reason": "Automatic recovery: reconciled holdings have no unmatched contracts"})
             self.resume()
 
+    # -- hedged execution ------------------------------------------------------
+
+    def make(self, basket: Basket | None) -> None:
+        """One scan of hedged execution: take a basket when the asks already lock the
+        edge, otherwise keep the best resting Kalshi bid shown (place, move or cancel)."""
+        if basket is not None:
+            if self.maker is not None:
+                # Bids on the same market net against a taker basket's legs: clear first.
+                self.cancel_maker("taking")
+                return
+            block = self.risk_block()
+            if block:
+                self.reject(self.pair.kalshi_event, block)
+                return
+            self.execute(basket)
+            return
+        want, why = self.maker_quote()
+        if self._pending_scan is not None:
+            self._pending_scan["quote"]["maker"] = {"reason": why, **(want.summary() if want else {})}
+        current = self.maker
+        if current is not None:
+            if current["canceling"]:
+                return  # the new bid goes up once the old one is gone
+            if want is None:
+                self.cancel_maker(why)
+            elif (want.key() != current["quote"].key()
+                    and time.monotonic() - current["placed_at"] >= self.cfg.maker_reprice_seconds):
+                self.cancel_maker("reprice")
+            return
+        if want is not None:
+            self.place_maker(want)
+
+    def maker_quote(self) -> tuple[hedging.MakerQuote | None, str]:
+        """The bid to rest now, or (None, why): the best candidate that does not net
+        against held contracts. A new bid must also pass the basket preflight (funding,
+        halts, monitors); the bid already resting holds cash, so it is compared only."""
+        if self.scan_quote.get("status") != "ok" or not self.scan_offers:
+            return None, "no_quotes"
+        kbooks = (self.scan_quote.get("books") or {}).get("kalshi") or {}
+        _, schedule, _ = self.references()
+        with self.one_ledger_read():
+            sets = max(1, min(self.cfg.max_sets, int(self.limits()))) if self.maker else min(self.cfg.max_sets, int(self.limits()))
+            candidates, why = hedging.quotes(self.scan_offers, kbooks, sets,
+                                             Decimal(str(self.cfg.min_edge)), hedging.maker_rate(schedule))
+            for candidate in candidates:
+                legs = self.maker_legs(candidate)
+                if self.maker is not None:
+                    blocked = self.inventory_conflict(legs)
+                else:
+                    blocked = self.check_basket(Basket(candidate.sets, legs=legs))
+                if blocked is None:
+                    return candidate, "ok"
+                why = f"maker_blocked: {blocked}"
+        return None, why
+
+    def inventory_conflict(self, legs: list[dict[str, Any]]) -> str | None:
+        """Buying a leg whose opposite side is held would close it instead of adding a set."""
+        for leg in legs:
+            if any(lot["market"] == leg["ticker"] and lot["side"].upper() != leg["contract"]
+                   for lot in self.brokers[venue_of(leg["ticker"])].state().lots.values()):
+                return "basket conflicts with existing inventory; reconcile before adding a set"
+        return None
+
+    def maker_legs(self, quote: hedging.MakerQuote) -> list[dict[str, Any]]:
+        h = quote.hedge
+        hedge_fee = (Decimal(str(h["fee_coefficient"])) * quote.sets * h["ask"] * (1 - h["ask"])).quantize(
+            Decimal("0.01"), rounding="ROUND_CEILING")
+        _, schedule, _ = self.references()
+        return [{"role": quote.role, "venue": "kalshi", "ticker": quote.ticker, "contract": quote.contract,
+                 "qty": quote.sets, "limit": str(quote.limit), "liquidity": "maker",
+                 "fee": str(hedging.maker_fee(hedging.maker_rate(schedule), quote.limit, quote.sets))},
+                {"role": h["role"], "venue": h["venue"], "ticker": h["ticker"], "contract": h["contract"],
+                 "qty": quote.sets, "limit": str(h["ask"]), "liquidity": "taker", "fee": str(hedge_fee),
+                 "tick": str(h["tick"]), "fee_coefficient": str(h["fee_coefficient"])}]
+
+    def place_maker(self, quote: hedging.MakerQuote) -> None:
+        legs = self.maker_legs(quote)
+        context = {"trade_id": uuid.uuid4().hex[:12], "experiment_id": self.experiment.id, "strategy": STRATEGY,
+                   "kalshi_event": self.pair.kalshi_event, "polymarket_event": self.pair.polymarket_event,
+                   "pair": asdict(self.pair), "sets": quote.sets, "intended_legs": legs,
+                   "expected_net": str(quote.edge * quote.sets), "edge": str(quote.edge),
+                   "execution": "hedge", "maker": True, "quote": quote.summary(),
+                   "max_loss": str(quote.sets * Decimal(str(self.cfg.hedge_max_loss)))}
+        identifier = str(uuid.uuid4())
+        result = self.kalshi_broker.submit({"client_order_id": identifier, "ticker": quote.ticker,
+            **buy({"contract": quote.contract, "limit": str(quote.limit)}), "count": str(quote.sets),
+            "time_in_force": "good_till_canceled", "post_only": True}, context)
+        if result.get("status") != "resting":
+            self.reject(self.pair.kalshi_event, "maker_" + str(result.get("reason") or result.get("status")))
+            return
+        self.counters["maker_orders"] += 1
+        self.maker = {"id": identifier, "quote": quote, "context": context,
+                      "placed_at": time.monotonic(), "canceling": False}
+
+    def cancel_maker(self, reason: str) -> None:
+        """Send the resting bid's cancel. It may still fill until the cancel lands."""
+        maker = self.maker
+        if maker is None or maker["canceling"]:
+            return
+        maker["canceling"], maker["cancel_reason"] = True, reason
+        self.kalshi_broker.cancel(maker["id"])
+
+    def tend_maker(self) -> None:
+        """Book the resting bid's new fills, hedge them, and forget the bid once it is done."""
+        maker = self.maker
+        if maker is None:
+            return
+        try:
+            result = self.kalshi_broker.adapter.poll(self.kalshi_broker, maker["id"])
+        except (QuoteUnavailable, httpx.HTTPError, TimeoutError, ConnectionError) as exc:
+            if not self._throttled(("maker_poll", type(exc).__name__), 5):
+                log.warning("Resting bid poll waiting for current data: %s", exc)
+            return
+        new = decimal(result.get("new") or "0")
+        if new > 0:
+            self.hedge(maker, new, result.get("execution"))
+        if result["status"] != "resting":
+            self.maker = None
+            self.resume()
+
+    def hedge(self, maker: dict[str, Any], quantity: Decimal, execution: dict[str, str] | None) -> None:
+        """Buy the other outcome on Polymarket US for contracts just filled on Kalshi."""
+        quote: hedging.MakerQuote = maker["quote"]
+        context = maker["context"]
+        outcomes: list[dict[str, Any]] = [{"ticker": quote.ticker, "venue": "kalshi", "liquidity": "maker",
+                                           "status": "filled", "filled": str(quantity)}]
+        got = Decimal(0)
+        try:
+            if execution is None or decimal(execution["quantity"]) != quantity:
+                raise ValueError("resting bid fill has no execution evidence")
+            notional = decimal(execution["yes_notional"])
+            per_set = ((notional if quote.contract == "YES" else quantity - notional)
+                       + decimal(execution["fee"])) / quantity
+            outcomes[0]["price_per_set"] = str(per_set)
+            leg = {**quote.hedge, "tick": str(quote.hedge["tick"]), "fee_coefficient": str(quote.hedge["fee_coefficient"])}
+            count = int(quantity)
+            allowance = Decimal(str(self.cfg.hedge_max_loss))
+            limit = limit_for(leg, count, lambda n: n * (1 + allowance - per_set),
+                              lambda p: self.poly_broker.check({"ticker": leg["ticker"], **buy({**leg, "limit": str(p)}),
+                                                               "count": str(count)})["status"] == "ready") if count else None
+            if limit is None:
+                outcomes.append({"ticker": leg["ticker"], "venue": leg["venue"], "status": "no_hedge_price", "filled": "0"})
+            else:
+                identifier = str(uuid.uuid4())
+                result = self.poly_broker.submit({"client_order_id": identifier, "ticker": leg["ticker"],
+                    **buy({**leg, "limit": str(limit)}), "count": str(count), "time_in_force": "immediate_or_cancel",
+                    "self_trade_prevention_type": "taker_at_cross"},
+                    {**context, "maker": False, "hedge_of": maker["id"]})
+                got = decimal(result.get("filled") or "0")
+                outcomes.append({"ticker": leg["ticker"], "venue": leg["venue"], "liquidity": "taker",
+                                 "asked": str(count), "limit": str(limit), "status": result.get("status"), "filled": str(got)})
+                if result.get("status") not in TERMINAL or "filled" not in result:
+                    self.halt(f"order on {leg['ticker']} has an unknown outcome", recoverable=True)
+        except Exception as exc:
+            outcomes.append({"status": "error", "error": f"{type(exc).__name__}: {exc}"[:200]})
+            log.error("hedge failed: %s", exc)
+        if got < quantity:
+            # Unmatched Kalshi contracts: stop adding to them. Automatic recovery sells them back.
+            self.cancel_maker("hedge_short")
+        self.kalshi_broker.observe("hedge_execution", {"context": context, "maker_order": maker["id"],
+                                                        "outcomes": outcomes})
+        self.counters["hedges"] += 1
+        if got > 0:
+            self.counters["baskets"] += 1
+        self.resume()
+        log.info("HEDGE %s: %s filled on Kalshi at %s, hedged %s", self.pair.kalshi_event, quantity,
+                 quote.limit, outcomes[1:] if len(outcomes) > 1 else "nothing")
+
+    def close_maker(self) -> None:
+        """At the end of a run: book and hedge any last fills, then take the bid down."""
+        if self.maker is None:
+            return
+        try:
+            self.tend_maker()
+        except Exception:
+            log.exception("Could not book the resting bid's last fills")
+        if self.maker is not None:
+            self.kalshi_broker.adapter.resting.pop(self.maker["id"], None)
+            self.kalshi_broker.finish(self.maker["id"], "canceled")
+            self.maker = None
+
     # -- run -------------------------------------------------------------------
 
     def step(self, *, scan_quotes: bool = True) -> None:
         if os.path.exists(os.path.join(self.diagnostics, "KILL")):
             self.halt("kill switch file present")
         self.resume()
+        if self.maker is not None:
+            # Fills of the resting bid are hedged first, whatever else is going on.
+            self.tend_maker()
         if self.halted:
             self._entry_waiting = True
+            self.cancel_maker("halted")
             self.recover()
             return
         pause = self.live_block()
         if pause:
             self._entry_waiting = True
+            self.cancel_maker(pause)
             if not self._throttled(("live_block", pause), 60):
                 self.kalshi_broker.observe("live_paused", {"reason": pause})
             return
@@ -962,6 +1179,9 @@ class Engine:
             if reason != self._pause_reason:
                 log.info("Execution scan: %s", reason)
                 self._pause_reason = reason
+            if self.cfg.execution == "hedge":
+                self.make(basket)
+                return
             if basket is None:
                 return
             block = self.risk_block()
@@ -975,6 +1195,8 @@ class Engine:
                 log.warning("Execution paused: %s; waiting for current data", reason)
                 self.kalshi_broker.observe("execution_paused", {"reason": reason})
                 self._pause_reason = reason
+            # A resting bid priced from data that is no longer current comes down.
+            self.cancel_maker(reason)
         finally:
             # Route diagnostics and the scan record come after any order.
             self.finish_scan()
@@ -1017,6 +1239,7 @@ class Engine:
                     time.sleep(wait)
                     scan_quotes = True
         finally:
+            self.close_maker()
             if warmer is not None:
                 warmer.close()
             if self.metadata is not None:
@@ -1041,6 +1264,11 @@ def quote_skew(kbooks: dict[str, dict[str, Any]], pbook: dict[str, Any]) -> floa
     if poly is None or not kalshi:
         return None
     return max(kalshi) - float(poly)
+
+
+def resting(order: dict[str, Any]) -> bool:
+    """A resting maker bid of hedged execution (live until filled or canceled)."""
+    return bool(order["context"].get("maker"))
 
 
 def buy(leg: dict[str, Any]) -> dict[str, str]:

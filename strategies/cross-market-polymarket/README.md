@@ -287,6 +287,47 @@ Each new attempt requires current quotes, funding, and resolved prior orders.
 There is no additional wait after a successful or confirmed empty IOC. Unknown
 writes and unmatched inventory retain their reconciliation and recovery gates.
 
+### Hedged execution (paper only)
+
+Set `parameters.execution` to `"hedge"` (default `"take"`) to rest a bid on Kalshi and
+hedge it on Polymarket US when it fills, instead of only taking both legs at once.
+Each scan prices two candidates: bid one outcome on Kalshi and hedge with the other
+outcome on Polymarket US, or the reverse. A candidate's bid is the highest tick that
+still locks `min_edge` per set after Kalshi's maker fee and Polymarket US's ask and
+taker fee, capped at one tick over Kalshi's best bid (bidding higher only gives edge
+away) and one tick under Kalshi's ask (the order is post-only and must rest). A bid
+that would be the best on Kalshi ranks first, then the larger edge. Only one bid
+rests at a time: bids on both outcomes of one Kalshi market would net against each
+other. See `hedge.py`.
+
+The resting bid passes the same preflight as a basket (funding of both legs, halts,
+monitors, no netting against held contracts). It is moved when the best price
+changes, at most every `maker_reprice_seconds` (default 0.5), by a cancel followed by
+a new order once the cancel has landed. It is taken down when quotes become
+unavailable, the engine halts or pauses, or the asks already lock the edge, in which
+case the basket is taken as in `"take"` mode once the bid is down.
+
+When the bid fills, the same scan buys the other outcome on Polymarket US with an
+IOC order for the filled quantity. The hedge's limit is the highest price at which
+the set loses no more than `hedge_max_loss` per set (default 0.02) after both legs'
+fees. Kalshi contracts the hedge leaves unmatched stop the bid and halt the
+experiment recoverably; automatic recovery sells them back at Kalshi's bid, as for
+a short taker leg. A completed hedged set that settles within its loss allowance
+does not halt. Each hedge is recorded as a `hedge_execution` observation, and the
+scan record carries the bid shown (`quote.maker`).
+
+Paper fills of a resting bid follow `resting-touch-v1` (czquant.paper): the bid goes
+live `kalshi_latency` seconds after it is sent and fills at its own limit, at the
+maker fee, whenever a later book shows the other side at or through the limit. A
+cancel lands after the same latency and the bid can still fill until then. Fills
+that leave no trace in the book (a seller hitting the bid exactly, without leaving
+a resting remainder) are not counted, and queue position is not modeled.
+
+Live hedged execution is refused at startup: it needs Kalshi fill notifications
+(the authenticated `fill` WebSocket channel) to hedge within milliseconds, and live
+post-only orders in the Kalshi adapter. The account monitor books fills once a
+minute, far too late to hedge.
+
 ### Streaming execution quotes
 
 Set parameters.execution_websocket to true to use authenticated Kalshi and

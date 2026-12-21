@@ -299,6 +299,9 @@ class Broker:
     def cancel(self, identifier: str) -> dict[str, Any]:
         row = self._order(identifier)
         if self.mode == "paper":
+            if callable(getattr(self.adapter, "cancel_resting", None)):
+                # A resting paper order stays live, and can fill, until the cancel lands.
+                return self.adapter.cancel_resting(identifier, self)
             self.finish(identifier, "canceled")
             return {"status": "canceled"}
         self._require_venue_id(row)
