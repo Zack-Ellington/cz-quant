@@ -586,7 +586,10 @@ class Engine:
             context = d.get("context", {})
             tid = context.get("trade_id")
             if event["type"] == "transaction" and tid:
-                contexts[tid] = context
+                # The basket's own context (legs, side), not a later sell-back's: manual and
+                # reconcile sell-backs carry only the trade ID.
+                if "intended_legs" in context or tid not in contexts:
+                    contexts[tid] = context
                 for leg in d.get("legs", []):
                     if d["reason"] == "fill" and Decimal(leg["quantity_delta"]) > 0:
                         key = (leg["market"], leg["side"])
@@ -604,7 +607,9 @@ class Engine:
                                     for (ticker, side), qty in quantities.get(tid, {}).items()]})
             # A partial basket has directional exposure. Its loss is a measured
             # execution outcome, not evidence against the full basket's payoff.
-            if pnl < Decimal("-0.005") and status != "partial":
+            # Judged once, when first reported: a reviewed and cleared halt must not return
+            # on every restart.
+            if tid not in reported and pnl < Decimal("-0.005") and status != "partial":
                 self.halt(f"settled trade {tid} lost ${-pnl:.2f}")
         self._sync_consumed()
 

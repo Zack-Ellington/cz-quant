@@ -829,3 +829,29 @@ def test_reconcile_never_sells_more_than_the_pool_holds(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "_held", lambda order: 0)  # e.g. a sell is already pending
     asyncio.run(engine.reconcile())
     assert api.sent == []
+
+
+def test_a_one_sided_basket_sold_back_by_hand_does_not_halt(tmp_path, monkeypatch):
+    """2026-12-21: one leg of two filled, the user sold it on Kalshi. The sale's context has
+    only the trade ID; it must not hide the basket's legs and make it look complete/unknown."""
+    store, engine = _engine(tmp_path, monkeypatch)
+    basket = {"trade_id": "y", "side": "long", "intended_legs": [{"ticker": "A", "contract": "YES", "qty": 20},
+                                                                  {"ticker": "B", "contract": "YES", "qty": 20}]}
+    rows = [_tx("y", "fill", "-15.648", "A", "yes", "20", "0.77"), _tx("y", "fill", "13.6033", "A", "yes", "-20", "0.69")]
+    rows[0]["data"]["context"] = basket
+    rows[1]["data"]["context"] = {"trade_id": "y", "repair": "manual"}
+    monkeypatch.setattr(paper_ws, "active_events", lambda events: rows)
+    engine._resume()
+    assert engine.halted is None
+
+
+def test_a_reported_loss_does_not_halt_again_after_its_halt_is_cleared(tmp_path, monkeypatch):
+    store, engine = _engine(tmp_path, monkeypatch)
+    context = {"trade_id": "x", "intended_legs": [{"ticker": "A", "contract": "YES", "qty": 5}]}
+    rows = [_tx("x", "fill", "-3", "A", "yes", "5", "0.6"), _tx("x", "settlement", "0", "A", "yes", "-5", "0")]
+    for row in rows:
+        row["data"]["context"] = context
+    rows.append({"type": "observation", "record_id": "r", "data": {"kind": "basket_settled", "trade_id": "x"}})
+    monkeypatch.setattr(paper_ws, "active_events", lambda events: rows)
+    engine._resume()
+    assert engine.halted is None
