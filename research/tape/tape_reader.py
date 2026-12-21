@@ -57,6 +57,8 @@ class Replayer:
     def apply(self, r: dict) -> str | None:
         """Apply one record; returns the ticker whose book changed, if any."""
         typ, ticker, p = r["type"], r["ticker"], r["payload"]
+        if typ in ("snapshot", "delta"):
+            p = p["msg"]  # the websocket frame; book fields are in its msg
         if typ == "snapshot":
             self.books.setdefault(ticker, LocalBook()).snapshot(_levels(p, "yes"), _levels(p, "no"))
             return ticker

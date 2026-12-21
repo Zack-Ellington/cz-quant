@@ -1,0 +1,22 @@
+[Unit]
+Description=Kalshi order-book tape recorder (read-only websocket capture)
+After=network-online.target
+
+[Service]
+ExecStart=%h/tape-recorder/cz-quant/deploy/tape-recorder/run.sh
+KillSignal=SIGINT
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+# Live traders share this VM: the recorder yields CPU and disk to them.
+Nice=10
+CPUWeight=20
+IOSchedulingClass=idle
+CPUQuota=25%
+MemoryMax=600M
+StandardOutput=append:%h/tape-recorder/logs/tape-recorder.log
+StandardError=append:%h/tape-recorder/logs/tape-recorder.log
+
+[Install]
+WantedBy=default.target

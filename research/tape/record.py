@@ -28,7 +28,7 @@ from pathlib import Path
 import _strategy_path  # noqa: F401  (before feeds)
 from feeds import KalshiWSFeed, OrderBookStore
 from kalshi_client import KalshiClient
-from tape_format import TapeWriter, now_us, prune, record, recover
+from tape_format import TapeWriter, now_us, prune, raw_line, record, recover
 
 log = logging.getLogger("tape")
 
@@ -40,11 +40,22 @@ def default_exclude() -> str:
 
 
 class RecordingStore(OrderBookStore):
-    """The feed's store, noticing when the stream connects and drops."""
+    """The feed's store: writes each message the feed applies, and notices when the
+    stream connects and drops.
 
-    def __init__(self, on_stream=None):
+    KalshiWSFeed calls snapshot()/delta() exactly for the messages it accepts (sequence
+    checked, live subscription, a delta only onto a book it holds), so recording here
+    keeps the tape identical to the live store without parsing the message twice.
+    The frame itself is written verbatim as the payload.
+    """
+
+    def __init__(self, writer, on_stream=None):
         self._stream_since = None
         self._on_stream = on_stream
+        self.writer = writer
+        self.frame: str = ""  # the raw message being applied, set by RecordingFeed.handle
+        self.frame_ts = 0
+        self.recorded = 0
         super().__init__()
 
     @property
@@ -57,40 +68,48 @@ class RecordingStore(OrderBookStore):
         if self._on_stream is not None and (before is None) != (value is None):
             self._on_stream(value is not None)
 
+    def _record(self, type_: str, ticker: str):
+        ex = self.message_ts
+        self.writer.write_line(self.frame_ts, raw_line(self.frame_ts, None if ex is None else round(ex * 1000),
+                                                       ticker, type_, self.frame))
+        self.recorded += 1
+
+    def snapshot(self, ticker, yes, no):
+        super().snapshot(ticker, yes, no)
+        self._record("snapshot", ticker)
+
+    def delta(self, ticker, side, price, delta):
+        super().delta(ticker, side, price, delta)
+        self._record("delta", ticker)
+
 
 class RecordingFeed(KalshiWSFeed):
     """KalshiWSFeed that writes what it applies, and its gap and reconnect events."""
 
-    def __init__(self, writer_put, credentials=None, **kw):
-        self.put = writer_put
-        store = RecordingStore(on_stream=self._stream_event)
+    def __init__(self, writer, credentials=None, **kw):
+        self.writer = writer
+        store = RecordingStore(writer, on_stream=self._stream_event)
         super().__init__(store, credentials=credentials, **kw)
-        self.recorded = 0
+        self.rstore = store
+
+    @property
+    def recorded(self) -> int:
+        return self.rstore.recorded
+
+    def put(self, rec: dict):
+        self.writer.write(rec)
 
     def _stream_event(self, up: bool):
         self.put(record("connect" if up else "disconnect", None, {"reconnects": getattr(self, "reconnects", 0)}))
 
     def handle(self, raw: str | bytes):
-        ts_local = now_us()
-        gap = super().handle(raw)
-        m = json.loads(raw)  # parsed a second time: the feed's handle() keeps its own copy
-        typ, msg = m.get("type"), m.get("msg") or {}
-        if typ == "error":
-            self.put(record("error", None, msg, ts_local=ts_local))
-            return gap
-        if gap is not None or typ not in ("orderbook_snapshot", "orderbook_delta"):
-            return gap
-        sid = m.get("sid")
-        if sid in self._dead:
-            return gap
-        ticker = msg.get("market_ticker")
-        if typ == "orderbook_delta" and ticker not in self.store.books:
-            return gap  # the feed ignored it too
-        stamp = msg.get("ts_ms")
-        self.put(record("snapshot" if typ == "orderbook_snapshot" else "delta", ticker, msg,
-                        ts_local=ts_local, ts_exchange=int(stamp) if stamp else None,
-                        seq=m.get("seq"), sid=sid))
-        self.recorded += 1
+        text = raw if isinstance(raw, str) else raw.decode()
+        self.rstore.frame, self.rstore.frame_ts = text, now_us()
+        gap = super().handle(text)
+        if '"error"' in text[:40]:
+            m = json.loads(text)
+            if m.get("type") == "error":
+                self.put(record("error", None, m.get("msg"), ts_local=self.rstore.frame_ts))
         return gap
 
     async def _resubscribe(self, sid):
@@ -135,10 +154,12 @@ class Recorder:
         for f in recover(self.root):
             log.warning("recovered crashed part file into %s", f)
         self.writer = TapeWriter(self.root, compresslevel=args.compresslevel, on_rotate=self._checkpoint)
-        self.feed = RecordingFeed(self.writer.write)
+        self.feed = RecordingFeed(self.writer)
         self.client = KalshiClient(max_rps=args.max_rps)
         self.sha = commit()
         self.started = time.time()
+        t = os.times()
+        self._last_stats = (t.user + t.system, self.started, 0)
         self.writer.write(record("meta", None, {"event": "start", "commit": self.sha, "args": vars(args)}))
 
     def _checkpoint(self, ts_us):
@@ -182,12 +203,14 @@ class Recorder:
                 self.stats()
 
     def stats(self):
+        """CPU (all threads) and records since the last stats line, and in total."""
         t = os.times()
-        cpu = t.user + t.system
-        wall = time.time() - self.started
-        log.info("stats: %s records=%d raw_bytes=%d cpu=%.1fs wall=%.0fs cpu_pct=%.2f",
-                 json.dumps(self.feed.status()), self.writer.records, self.writer.bytes_in,
-                 cpu, wall, 100 * cpu / max(wall, 1e-9))
+        cpu, wall = t.user + t.system, time.time()
+        lc, lw, lr = self._last_stats
+        self._last_stats = (cpu, wall, self.writer.records)
+        log.info("stats: %s records=%d raw_bytes=%d cpu=%.1fs wall=%.0fs interval_cpu_pct=%.2f interval_rec_per_s=%.0f",
+                 json.dumps(self.feed.status()), self.writer.records, self.writer.bytes_in, cpu, wall - self.started,
+                 100 * (cpu - lc) / max(wall - lw, 1e-9), (self.writer.records - lr) / max(wall - lw, 1e-9))
 
     async def run(self):
         tasks = [asyncio.create_task(c) for c in (self.feed.run(), self.universe_loop(), self.housekeeping_loop())]
@@ -223,7 +246,7 @@ def parse_args(argv=None):
     p.add_argument("--refresh-minutes", type=float, default=10.0)
     p.add_argument("--keep-days", type=int, default=90, help="retention in days")
     p.add_argument("--flush-seconds", type=float, default=5.0, help="crash loses at most this much")
-    p.add_argument("--compresslevel", type=int, default=6)
+    p.add_argument("--compresslevel", type=int, default=1, help="gzip level; 1 is cheapest on CPU")
     p.add_argument("--max-rps", type=float, default=2.0, help="REST discovery rate (shares the machine budget)")
     p.add_argument("--max-markets", type=int, default=0, help="cap markets (0 = no cap), for tests")
     p.add_argument("--duration", type=float, default=0, help="stop after this many seconds (0 = run forever)")

@@ -13,6 +13,7 @@ jobs:
           - strategies/kalshi-sum-check-unwind
           - strategies/kalshi-sum-check-retry
           - research/draftkings
+          - research/tape
           - strategies/cross-market-polymarket
           - strategies/2026-midterm-prediction-arbitrage
           - strategies/2026-midterm-dependence-arbitrage

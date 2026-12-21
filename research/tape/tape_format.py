@@ -10,8 +10,8 @@ Every line is one record:
   ticker       market ticker, or null for events about the whole connection
   type         meta | universe | checkpoint | snapshot | delta | gap | resubscribe
                | connect | disconnect | error
-  seq, sid     Kalshi's sequence number and subscription id (snapshot/delta only)
-  payload      snapshot/delta: Kalshi's `msg` object exactly as received
+  payload      snapshot/delta: Kalshi's whole websocket message exactly as received
+               ({"type", "sid", "seq", "msg": {...}}); the book fields are in `msg`
                checkpoint: {"yes": [[price, qty], ...], "no": [...]} (dollars, the
                            recorder's own book at the start of the hour)
                gap: {"sid": n}; others: small dicts described in README.md
@@ -62,6 +62,13 @@ def record(type_: str, ticker: str | None, payload, ts_local: int | None = None,
     return r
 
 
+def raw_line(ts_local: int, ts_exchange: int | None, ticker: str, type_: str, frame: str) -> bytes:
+    """A snapshot/delta line with the websocket frame embedded verbatim: no re-encoding."""
+    ex = "null" if ts_exchange is None else str(ts_exchange)
+    return (f'{{"v":{SCHEMA_VERSION},"ts_local":{ts_local},"ts_exchange":{ex},"ticker":{json.dumps(ticker)},'
+            f'"type":"{type_}","payload":{frame}}}\n').encode()
+
+
 def encode(rec: dict) -> bytes:
     return json.dumps(rec, separators=(",", ":")).encode() + b"\n"
 
@@ -89,6 +96,8 @@ class TapeWriter:
         self.compresslevel = compresslevel
         self.on_rotate = on_rotate
         self.key: tuple[str, str] | None = None
+        self._hour = -1
+        self._file_key: tuple[str, str] = ("", "")
         self._raw = None
         self._gz: gzip.GzipFile | None = None
         self.records = 0
@@ -98,10 +107,23 @@ class TapeWriter:
         return self.root / key[0] / (key[1] + (PART if part else SUFFIX))
 
     def write(self, rec: dict):
+        if self.key is not None and rec["ts_local"] // 3_600_000_000 == self._hour:
+            return self._put(rec)
         key = hour_key(rec["ts_local"])
         if key != self.key:
             self._rotate(key, rec["ts_local"])
         self._put(rec)
+
+    def write_line(self, ts_local: int, line: bytes):
+        """Append an already encoded record (the recorder's fast path)."""
+        if self.key is None or ts_local // 3_600_000_000 != self._hour:
+            key = hour_key(ts_local)
+            if key != self.key:
+                self._rotate(key, ts_local)
+        assert self._gz is not None
+        self._gz.write(line)
+        self.records += 1
+        self.bytes_in += len(line)
 
     def _put(self, rec: dict):
         assert self._gz is not None
@@ -126,6 +148,7 @@ class TapeWriter:
         self._raw = open(part, "wb")
         self._gz = gzip.GzipFile(fileobj=self._raw, mode="wb", compresslevel=self.compresslevel, mtime=0)
         self.key = hour_key(ts_us)
+        self._hour = ts_us // 3_600_000_000
         self._file_key = key
         if self.on_rotate:
             for r in self.on_rotate(ts_us) or ():
@@ -152,10 +175,11 @@ class TapeWriter:
         self.key = None
 
 
-def read_lines(path: Path):
-    """Complete JSON records of a tape file; a truncated tail (from a crash) is skipped."""
+def iter_raw_lines(path: Path):
+    """Complete lines (bytes, no newline) of a tape file. A truncated tail, from a crash,
+    is dropped: it decompresses as far as the bytes allow and keeps whole lines only."""
     buf = b""
-    d = zlib.decompressobj(wbits=31)  # gzip; decompresses as far as the bytes allow
+    d = zlib.decompressobj(wbits=31)
     with open(path, "rb") as f:
         while True:
             chunk = f.read(1 << 16)
@@ -171,9 +195,13 @@ def read_lines(path: Path):
                 data += d.decompress(rest)
             buf += data
             *lines, buf = buf.split(b"\n")
-            for line in lines:
-                if line:
-                    yield json.loads(line)
+            yield from (line for line in lines if line)
+
+
+def read_lines(path: Path):
+    """Complete JSON records of a tape file; a truncated tail (from a crash) is skipped."""
+    for line in iter_raw_lines(path):
+        yield json.loads(line)
 
 
 def recover(root: str | Path) -> list[Path]:
@@ -189,8 +217,8 @@ def recover(root: str | Path) -> list[Path]:
         tmp = target.with_name(target.name + ".tmp")
         with open(tmp, "wb") as raw:
             with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as gz:
-                for rec in read_lines(part):
-                    gz.write(encode(rec))
+                for line in iter_raw_lines(part):
+                    gz.write(line + b"\n")
             raw.flush()
             os.fsync(raw.fileno())
         os.replace(tmp, target)

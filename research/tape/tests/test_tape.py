@@ -23,7 +23,7 @@ class FakeWS:
 
 
 def make_feed(writer):
-    feed = RecordingFeed(writer.write, credentials=("key-id", object()))
+    feed = RecordingFeed(writer, credentials=("key-id", object()))
     feed._ws = FakeWS()
     return feed
 
@@ -60,8 +60,9 @@ def all_records(root):
 
 def test_schema_round_trip(tmp_path):
     w = tf.TapeWriter(tmp_path)
-    recs = [tf.record("delta", "A", {"side": "yes", "price_dollars": "0.42", "delta_fp": "-3"},
-                      ts_local=T0 + 5, ts_exchange=1766325600123, seq=7, sid=1),
+    recs = [tf.record("delta", "A", {"type": "orderbook_delta", "sid": 1, "seq": 7,
+                                     "msg": {"side": "yes", "price_dollars": "0.42", "delta_fp": "-3"}},
+                      ts_local=T0 + 5, ts_exchange=1766325600123),
             tf.record("gap", "A", {"sid": 1}, ts_local=T0 + 6),
             tf.record("disconnect", None, {}, ts_local=T0 + 7)]
     for r in recs:
@@ -70,7 +71,13 @@ def test_schema_round_trip(tmp_path):
     assert sorted(p.name for p in (tmp_path / "2026-12-21").iterdir()) == ["14.jsonl.gz"]
     back = all_records(tmp_path)
     assert back == recs
-    assert set(back[0]) == {"v", "ts_local", "ts_exchange", "ticker", "type", "seq", "sid", "payload"}
+    assert set(back[0]) == {"v", "ts_local", "ts_exchange", "ticker", "type", "payload"}
+    # The recorder's fast path writes the same record shape with the frame verbatim.
+    frame = json.dumps(recs[0]["payload"])
+    w2 = tf.TapeWriter(tmp_path / "raw")
+    w2.write_line(T0 + 5, tf.raw_line(T0 + 5, 1766325600123, "A", "delta", frame))
+    w2.close()
+    assert all_records(tmp_path / "raw") == [recs[0]]
     with pytest.raises(AssertionError):
         tf.record("bogus", None, {})
 
@@ -109,7 +116,8 @@ def test_replay_rebuilds_live_store(tmp_path):
         assert (rp.books[t].top_yes, rp.books[t].top_no) == (feed.store.books[t].top_yes, feed.store.books[t].top_no)
     assert best(rp.books["A"]) == (0.41, 0.45)
     deltas = [r for r in all_records(tmp_path) if r["type"] == "delta"]
-    assert deltas[0]["ts_exchange"] == 1766325600100 and deltas[0]["seq"] == 4
+    assert deltas[0]["ts_exchange"] == 1766325600100 and deltas[0]["payload"]["seq"] == 4
+    assert deltas[0]["payload"] == json.loads(msgs[3])  # the frame, verbatim
 
 
 def test_replay_from_mid_range_uses_hour_checkpoint(tmp_path):
@@ -120,9 +128,9 @@ def test_replay_from_mid_range_uses_hour_checkpoint(tmp_path):
                 for t, (y, n) in books.items()]
 
     w = tf.TapeWriter(tmp_path, on_rotate=checkpoint)
-    w.write(tf.record("snapshot", "A", {"yes_dollars_fp": [["0.30", "5"]], "no_dollars_fp": []}, ts_local=T0 + 1))
+    w.write(tf.record("snapshot", "A", {"msg": {"yes_dollars_fp": [["0.30", "5"]], "no_dollars_fp": []}}, ts_local=T0 + 1))
     books["A"] = ({0.30: 5.0}, {})
-    w.write(tf.record("delta", "A", {"side": "no", "price_dollars": "0.60", "delta_fp": "2"}, ts_local=T0 + H + 10))
+    w.write(tf.record("delta", "A", {"msg": {"side": "no", "price_dollars": "0.60", "delta_fp": "2"}}, ts_local=T0 + H + 10))
     w.close()
     out = list(replay(tmp_path, (T0 + H + 5) / 1e6, (T0 + 2 * H) / 1e6, {"A"}))
     assert len(out) == 1  # the checkpoint is applied silently, then the delta is yielded
