@@ -199,3 +199,21 @@ def test_disconnect_after_first_fill_blocks_second_and_retains_repair(setup, mon
     assert len([e for e in store.events(kinds=("order",)) if e['data']['status']=='intent']) == 1
     assert engine.halted
     assert broker.state().lots
+
+
+def test_book_age_is_split_into_transport_and_parse(tmp_path, monkeypatch):
+    trace = tmp_path / "trace.csv"
+    monkeypatch.setenv("POLYMARKET_TRACE", str(trace))
+    f = feed()
+    sent = message(age=0.5)
+    f.accept(sent, arrived=time.time() - 0.2)
+    quote = f.snapshot()["execution_quote"]
+    assert 0.25 < quote["transport_seconds"] < 0.35  # their clock -> recv() returned
+    assert 0.15 < quote["parse_seconds"] < 0.5       # recv() -> stored
+    f.accept(sent, arrived=time.time())              # repeat of the same snapshot: traced, not applied
+    f.accept(message())                              # no arrival time (REST): no split
+    assert f.snapshot()["execution_quote"]["transport_seconds"] is None
+    f.close()
+    lines = [line.split(",") for line in trace.read_text().splitlines()]
+    assert [row[3] for row in lines] == ["1", "0"]
+    assert all(row[4] == "MARKET_STATE_OPEN" and float(row[0]) < float(row[1]) <= float(row[2]) for row in lines)

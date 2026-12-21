@@ -1,0 +1,8 @@
+[Unit]
+Description=Rebuild the sum-check gap survival table from the paper ledger
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/sum-unwind-paper/cz-quant/strategies/kalshi-sum-check-unwind
+Environment=STRATEGY_RUNS_DIR=%h/sum-unwind-paper/runs
+ExecStart=%h/sum-unwind-paper/cz-quant/strategies/kalshi-sum-check-unwind/.venv/bin/python survival_table.py --pool kalshi-sum-check-unwind-v2 --pool kalshi-sum-check-unwind-v3 --out %h/sum-unwind-paper/runs/survival.json

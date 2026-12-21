@@ -5,6 +5,9 @@ One row per opportunity (a scan that selected a basket):
   kalshi_quiet_ms    how long each venue's book had gone without an update when the
   polymarket_quiet_ms scan read it (our clock)
   polymarket_feed_ms Polymarket US update time on its clock -> our receipt
+  polymarket_transport_ms  of which: their clock -> recv() returned the raw message
+                     (Polymarket publishing, network, socket queue)
+  polymarket_parse_ms      of which: recv() -> book stored (our parse)
   scan_to_leg1_ms    book read -> first order sent (pricing, recheck, ledger write)
   leg1_ms, leg2_ms   order sent -> venue result (paper: the simulated venue latency)
   total_ms           book read -> last leg result
@@ -31,7 +34,7 @@ from czquant.config import load_config
 
 FIELDS = ["detected_at", "trade_id", "outcome", "recheck", "first_leg", "leg1_venue", "leg1_status",
           "leg2_venue", "leg2_status", "expected_net", "kalshi_quiet_ms", "polymarket_quiet_ms", "polymarket_feed_ms",
-          "scan_to_leg1_ms", "leg1_ms", "leg1_to_leg2_ms", "leg2_ms", "unwind_ms", "total_ms",
+          "polymarket_transport_ms", "polymarket_parse_ms", "scan_to_leg1_ms", "leg1_ms", "leg1_to_leg2_ms", "leg2_ms", "unwind_ms", "total_ms",
           "edge_visible_ms"]
 TERMINAL = {"filled", "canceled", "rejected", "failed", "dry_run"}
 
@@ -109,6 +112,9 @@ def row(scan: dict[str, Any], gone: dict[str, Any], pending: list[dict[str, Any]
         out["polymarket_quiet_ms"] = round(us["receive_age_seconds"] * 1000, 1)
         if us.get("exchange_age_seconds") is not None:
             out["polymarket_feed_ms"] = round((us["exchange_age_seconds"] - us["receive_age_seconds"]) * 1000, 1)
+    for key, field in (("transport_seconds", "polymarket_transport_ms"), ("parse_seconds", "polymarket_parse_ms")):
+        if us.get(key) is not None:
+            out[field] = round(us[key] * 1000, 1)
     rejects = [p for p in pending if p["type"] == "observation"]
     intents = [p for p in pending if p["type"] == "order" and not p["data"]["context"].get("repair")]
     unwinds = [p for p in pending if p["type"] == "order" and p["data"]["context"].get("repair")]
@@ -151,7 +157,7 @@ def summary(rows: list[dict[str, Any]]) -> str:
         return "No finished opportunities yet."
     lines = [f"{len(rows)} opportunities: " + ", ".join(
         f"{k} {sum(r['outcome'] == k for r in rows)}" for k in sorted({r["outcome"] for r in rows}))]
-    for field in ("kalshi_quiet_ms", "polymarket_quiet_ms", "polymarket_feed_ms", "scan_to_leg1_ms", "leg1_ms", "leg1_to_leg2_ms", "leg2_ms", "total_ms",
+    for field in ("kalshi_quiet_ms", "polymarket_quiet_ms", "polymarket_feed_ms", "polymarket_transport_ms", "polymarket_parse_ms", "scan_to_leg1_ms", "leg1_ms", "leg1_to_leg2_ms", "leg2_ms", "total_ms",
                   "edge_visible_ms"):
         for outcome in sorted({r["outcome"] for r in rows}):
             values = [r[field] for r in rows if r["outcome"] == outcome and r[field] is not None]

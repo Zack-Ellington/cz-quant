@@ -17,7 +17,10 @@ def measure(offers: dict[str, list[Offer]], names: list[str], max_sets: int,
         combo = (offers[str(i)][0], offers[str(j)][1])
         feasible = []
         one = None
-        for size in range(1, max_sets + 1):
+        # Before fees, one set at the best asks bounds every size's net per set: when it
+        # is not positive no size can profit, so only the one-set price is worth recording.
+        sizes = max_sets if top_gap(combo) > 0 else 1
+        for size in range(1, sizes + 1):
             basket = price(combo, size, 1, 0)
             if basket is None:
                 break
@@ -34,3 +37,10 @@ def measure(offers: dict[str, list[Offer]], names: list[str], max_sets: int,
                        "one_set": one, "best": best, "max_gap": gap,
                        "opportunity": bool(gap and gap["net_per_set"] > 0)})
     return {"legs": legs, "routes": routes, "capital_limit": capital}
+
+
+def top_gap(combo: tuple[Offer, ...]) -> Decimal:
+    """1 - the sum of each leg's best ask (no fees); -1 when a leg has no ask."""
+    if not all(o.asks for o in combo):
+        return Decimal(-1)
+    return 1 - sum((o.asks[0][0] for o in combo), Decimal(0))

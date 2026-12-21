@@ -1,0 +1,15 @@
+[Unit]
+Description=Paper Kalshi sum check with unwind (websocket books, cloud)
+After=network-online.target
+
+[Service]
+ExecStart=%h/sum-unwind-paper/cz-quant/deploy/sum-unwind/run.sh
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+StandardOutput=append:%h/sum-unwind-paper/runs/logs/sum-unwind.log
+StandardError=append:%h/sum-unwind-paper/runs/logs/sum-unwind.log
+
+[Install]
+WantedBy=default.target

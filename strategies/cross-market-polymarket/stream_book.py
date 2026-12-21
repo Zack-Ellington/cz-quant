@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -32,6 +33,13 @@ class StreamBook:
         self.data: dict[str, Any] | None = None
         self.exchange_time = 0.0
         self.received = 0.0
+        # Wall-clock split of the current book's age: Polymarket timestamp -> recv()
+        # returned the raw message (their publishing + network + socket queue), and
+        # recv() -> book stored (our JSON parse and conversion).
+        self.transport = self.parse = None
+        # Diagnostic: one line per message to this file (exchange time, arrival, parsed).
+        trace = os.environ.get("POLYMARKET_TRACE")
+        self.trace = open(trace, "a", buffering=1) if trace else None
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self._run, name="polymarket-book", daemon=True)
@@ -43,7 +51,8 @@ class StreamBook:
             self.exchange_time = self.received = 0.0
         self.changed.set()
 
-    def accept(self, message: dict[str, Any]) -> None:
+    def accept(self, message: dict[str, Any], arrived: float | None = None) -> None:
+        """`arrived`: time.time() when recv() returned this message, before parsing."""
         if message.get("error"):
             self.clear()
             raise QuoteUnavailable("polymarket_websocket_subscription_lost")
@@ -57,14 +66,22 @@ class StreamBook:
         if not isinstance(data.get("bids"), list) or not isinstance(data.get("offers"), list):
             raise ValueError("incomplete book snapshot")
         book = kalshi_layout(data)
+        parsed = time.time()
         with self.lock:
-            if self.data is not None and stamp.timestamp() <= self.exchange_time:
+            stale = self.data is not None and stamp.timestamp() <= self.exchange_time
+            if self.trace is not None and arrived is not None:
+                self.trace.write(f"{stamp.timestamp():.6f},{arrived:.6f},{parsed:.6f},{int(not stale)},{data.get('state')}\n")
+            if stale:
                 if stamp.timestamp() == self.exchange_time and self.data != {"book": book, "state": data.get("state")}:
                     self.clear()
                     raise QuoteUnavailable("polymarket_websocket_conflicting_snapshot")
                 return
             self.data = {"book": book, "state": data.get("state")}
             self.exchange_time, self.received = stamp.timestamp(), time.monotonic()
+            if arrived is None:
+                self.transport = self.parse = None
+            else:
+                self.transport, self.parse = arrived - self.exchange_time, parsed - arrived
         self.changed.set()
 
     def snapshot(self) -> dict[str, Any]:
@@ -78,7 +95,8 @@ class StreamBook:
                 raise QuoteUnavailable("polymarket_websocket_not_open")
             return {**self.data["book"], "execution_quote": {
                 "source": "polymarket_us_websocket", "exchange_time": self.exchange_time,
-                "exchange_age_seconds": exchange_age, "receive_age_seconds": receive_age}}
+                "exchange_age_seconds": exchange_age, "receive_age_seconds": receive_age,
+                "transport_seconds": self.transport, "parse_seconds": self.parse}}
 
     def _run(self) -> None:
         path = "/v1/ws/markets"
@@ -95,7 +113,9 @@ class StreamBook:
                     heard = time.monotonic()
                     while not self.stop.is_set():
                         try:
-                            self.accept(json.loads(socket.recv(timeout=1)))
+                            raw = socket.recv(timeout=1)
+                            arrived = time.time()  # before parsing, so parse time is ours to see
+                            self.accept(json.loads(raw), arrived=arrived)
                             heard = time.monotonic()
                         except TimeoutError:
                             # A subscription made as a market opens can get an old CLOSED snapshot and
@@ -119,6 +139,9 @@ class StreamBook:
         if self.thread is not None:
             self.thread.join(timeout=2)
         self.clear()
+        if self.trace is not None:
+            self.trace.close()
+            self.trace = None
 
 
 def rest_snapshot(client: PolymarketUS, slug: str, max_age: float) -> dict[str, Any]:

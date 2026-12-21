@@ -238,3 +238,110 @@ def test_recovery_reruns_only_when_the_ledger_changed(setup, monkeypatch):
     engine.kalshi_broker.observe("halt", {"reason": "operator halt"})
     engine.step()
     assert len(calls) == 1 and engine.halted == "operator halt"
+
+
+def stamp_books(monkeypatch, engine, kalshi_time, poly_time):
+    kbook, pbook = engine.kalshi_execution_book, engine.us_execution_book
+
+    def stamped(book, at):
+        return {**book, "execution_quote": {**(book.get("execution_quote") or {}), "exchange_time": at}}
+    monkeypatch.setattr(engine, "kalshi_execution_book", lambda ticker: stamped(kbook(ticker), kalshi_time))
+    monkeypatch.setattr(engine, "us_execution_book", lambda: stamped(pbook(), poly_time))
+
+
+@pytest.mark.parametrize("poly_time, skew, expected", [
+    (1000.00, None, "ok"),                       # no check configured
+    (1000.00, 0.05, "polymarket_quote_behind"),  # Polymarket 120 ms behind Kalshi
+    (1000.09, 0.05, "ok"),                       # 30 ms behind
+    (1000.20, 0.05, "ok"),                       # Polymarket newer
+])
+def test_a_polymarket_quote_trailing_kalshi_is_not_traded(setup, monkeypatch, poly_time, skew, expected):
+    store, create, build = setup
+    engine = build(create(), max_quote_skew=skew)
+    stamp_books(monkeypatch, engine, 1000.12, poly_time)
+    engine.step()
+    scan = scans(store)[-1]["data"]
+    intents = [e for e in store.events(kinds=("order",)) if e["data"]["status"] == "intent"]
+    assert scan["reason"] == expected and bool(intents) == (expected == "ok")
+    assert engine.scan_quote["quote_skew_seconds"] == pytest.approx(1000.12 - poly_time)
+
+
+def test_rest_books_without_exchange_times_are_not_filtered(setup):
+    store, create, build = setup
+    engine = build(create(), max_quote_skew=0)
+    engine.step()
+    assert scans(store)[-1]["data"]["reason"] == "ok" and engine.scan_quote["quote_skew_seconds"] is None
+
+
+def test_max_quote_skew_must_not_be_negative(setup):
+    _, create, build = setup
+    with pytest.raises(ValueError, match="max_quote_skew"):
+        build(create(), max_quote_skew=-0.1)
+
+
+def kbook(yes, no):
+    return {"orderbook_fp": {"yes_dollars": [[str(yes), "10"]], "no_dollars": [[str(no), "10"]]}}
+
+
+def test_kalshi_move_is_the_largest_top_change_within_the_window(setup, monkeypatch):
+    _, create, build = setup
+    engine = build(create(), kalshi_move_seconds=0.5)
+    clock = iter([0.0, 0.2, 0.4, 1.0])
+    monkeypatch.setattr(trader.time, "monotonic", lambda: next(clock))
+    assert engine.kalshi_move({"A": kbook(.45, .53)}) == 0
+    assert engine.kalshi_move({"A": kbook(.46, .53)}) == pytest.approx(.01)
+    assert engine.kalshi_move({"A": kbook(.55, .44)}) == pytest.approx(.10)
+    assert engine.kalshi_move({"A": kbook(.55, .44)}) == 0  # the earlier tops left the window
+
+
+@pytest.mark.parametrize("move, expected", [(0.01, "ok"), (0.02, "kalshi_just_moved")])
+def test_a_gap_right_after_a_kalshi_move_is_recorded_but_not_traded(setup, monkeypatch, move, expected):
+    store, create, build = setup
+    engine = build(create(), kalshi_move_seconds=0.5, kalshi_move_max=0.01)
+    monkeypatch.setattr(engine, "kalshi_move", lambda books: move)
+    engine.step()
+    scan = scans(store)[-1]["data"]
+    intents = [e for e in store.events(kinds=("order",)) if e["data"]["status"] == "intent"]
+    assert scan["reason"] == expected and bool(intents) == (expected == "ok")
+    if expected != "ok":  # the refused basket is kept for judging later
+        assert scan["quote"]["filtered"]["basket"]["legs"] and scan["quote"]["legs"]
+
+
+def test_filtered_scans_without_an_edge_keep_the_no_edge_reason(setup, monkeypatch):
+    store, create, build = setup
+    engine = build(create(), max_quote_skew=0.05, min_edge=0.9)
+    stamp_books(monkeypatch, engine, 1000.12, 1000.0)
+    engine.step()
+    assert scans(store)[-1]["data"]["reason"] != "polymarket_quote_behind"
+
+
+def test_a_pair_with_no_gap_before_fees_skips_sizing_with_the_same_reason(setup, monkeypatch):
+    store, create, build = setup
+    engine = build(create())
+    calls = []
+    real = trader.best
+    monkeypatch.setattr(trader, "best", lambda *a, **k: calls.append(1) or real(*a, **k))
+    monkeypatch.setattr(trader, "top_gap", lambda combo: trader.Decimal("-0.01"))
+    engine.step()
+    assert scans(store)[-1]["data"]["reason"] == "no_edge" and not calls
+    monkeypatch.setattr(trader, "top_gap", lambda combo: trader.Decimal("0.05"))
+    engine.step()
+    assert calls
+
+
+def test_measured_routes_without_a_gap_price_only_one_set():
+    from decimal import Decimal as D
+    import scan_capture
+    from sum_check import Offer
+    offers = {"0": [Offer("0", "kalshi", "K", ((D(".50"), D(100)),), fee_multiplier=D(1)),
+                    Offer("0", "polymarket", "P", ((D(".52"), D(100)),), fee_schedule={"theta": "0.11"})],
+              "1": [Offer("1", "kalshi", "K", ((D(".51"), D(100)),), fee_multiplier=D(1)),
+                    Offer("1", "polymarket", "P", ((D(".50"), D(100)),), fee_schedule={"theta": "0.11"})]}
+    seen = []
+    real = scan_capture.price
+    scan_capture.price = lambda combo, size, *a: seen.append(size) or real(combo, size, *a)
+    try:
+        routes = scan_capture.measure(offers, ["a", "b"], 20, D(100), lambda b: True)["routes"]
+    finally:
+        scan_capture.price = real
+    assert max(seen) == 1 and all(not r["opportunity"] for r in routes)

@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -38,7 +39,7 @@ from czquant.store import decimal
 
 from experiments import Experiment
 from kalshi_stream import KalshiStreamBook
-from scan_capture import measure
+from scan_capture import measure, top_gap
 from stream_book import StreamBook, QuoteUnavailable, rest_snapshot
 from metadata import Metadata
 from czquant.polymarket_us import normalize_market as normalize_us_market
@@ -112,6 +113,15 @@ class Config:
     profit_slippage: bool = False
     execution_websocket: bool = False
     quote_max_age: float = 2.0
+    # Streaming: most seconds the Polymarket book's exchange time may trail the newest
+    # Kalshi book's. Polymarket publishes about every 100 ms, so right after a move Kalshi
+    # is current and Polymarket is not, and the gap is often already gone. None: no check.
+    max_quote_skew: float | None = None
+    # Streaming: skip a basket when any Kalshi best bid moved more than kalshi_move_max
+    # (dollars) within the last kalshi_move_seconds. Such gaps are Polymarket's quoters
+    # not yet repriced after a Bitcoin move, and are gone before an order lands. None: no check.
+    kalshi_move_seconds: float | None = None
+    kalshi_move_max: float = 0.01
     max_capital_frac: float = 0.10
     max_sets: int = 20
     risk_free: float = 0.05
@@ -147,6 +157,13 @@ class Config:
             raise ValueError("min_scan_seconds must be finite and not negative")
         if not math.isfinite(self.quote_max_age) or self.quote_max_age <= 0:
             raise ValueError("quote_max_age must be finite and positive")
+        if self.max_quote_skew is not None and (not math.isfinite(self.max_quote_skew) or self.max_quote_skew < 0):
+            raise ValueError("max_quote_skew must be finite and not negative")
+        if self.kalshi_move_seconds is not None and (not math.isfinite(self.kalshi_move_seconds)
+                                                     or self.kalshi_move_seconds <= 0):
+            raise ValueError("kalshi_move_seconds must be finite and positive")
+        if not math.isfinite(self.kalshi_move_max) or self.kalshi_move_max < 0:
+            raise ValueError("kalshi_move_max must be finite and not negative")
         if self.dry_run and self.experiment.mode != "live":
             raise ValueError("dry_run requires live mode")
 
@@ -195,6 +212,8 @@ class Engine:
         self._pending_offers: dict[str, list] = {}
         self._last_recorded: tuple[Any, float] | None = None
         self._pause_reason: str | None = None
+        self._kalshi_tops: deque = deque()
+        self._kalshi_move: float | None = None
         self._entry_waiting = True
         self.halted: str | None = None
         self._halts: dict[str, dict[str, Any]] = {}
@@ -419,9 +438,10 @@ class Engine:
         # Account for fungible contracts across baskets: FIFO closes can change
         # lot provenance without changing the experiment's matched quantities.
         self.repairs = []
-        if awaiting or settled:
-            # Once a selected market starts settling, wait for the other payout.
-            # FIFO may have moved lot provenance between equivalent baskets.
+        if awaiting or settled & self.positions.keys():
+            # Once a trade still holding contracts starts settling, wait for the other payout.
+            # FIFO may have moved lot provenance between equivalent baskets. Trades that
+            # settled completely (earlier markets on a long-lived pool) must not block repairs.
             return
         by_role: list[list[dict[str, Any]]] = [[], []]
         for lot in state.lots.values():
@@ -531,6 +551,8 @@ class Engine:
             return None, str(exc)
         self.scan_quote["fee_multiplier"] = multiplier
         self.scan_quote["books"] = {"kalshi": kbooks}
+        move = self.kalshi_move(kbooks) if recheck is None else self._kalshi_move
+        self.scan_quote["kalshi_move"] = move
         self.scan_quote["kalshi_read_at"] = datetime.now(timezone.utc).isoformat()
         offers: dict[str, list] = {}
         if self.us:
@@ -545,6 +567,8 @@ class Engine:
                 return None, str(exc)
             self.scan_quote["books"]["polymarket"] = pbook
             self.scan_quote["source"] = pbook["execution_quote"]
+            skew = quote_skew(kbooks, pbook)
+            self.scan_quote["quote_skew_seconds"] = skew
             theta = self.theta_override if self.theta_override is not None else decimal(market.get("feeCoefficient", DEFAULT_THETA))
             self.scan_quote["fee_coefficient"] = theta
         else:
@@ -572,10 +596,50 @@ class Engine:
         self.scan_offers = offers
         self.scan_quote["status"] = "ok"
         days = max((datetime.fromisoformat(pair.resolves_at).timestamp() - time.time()) / 86400, 1 / 24)
+        if (recheck is None and self.cfg.require_cross and len(offers) == 2
+                and all(len(ways) == 2 and all(w.asks for w in ways) for ways in offers.values())
+                and max(top_gap((offers["0"][0], offers["1"][1])), top_gap((offers["1"][0], offers["0"][1]))) <= 0):
+            # Neither cross-venue pair is profitable even before fees and at the best asks,
+            # so no basket can pass: skip sizing. Empty books and capital keep best()'s reasons.
+            with self.one_ledger_read():
+                if self.limits() >= 1:
+                    return None, "no_edge"
         with self.one_ledger_read():
-            return best(offers, days, self.cfg.risk_free, self.cfg.max_sets, self.limits(),
+            basket, reason = best(offers, days, self.cfg.risk_free, self.cfg.max_sets, self.limits(),
                         Decimal(str(self.cfg.min_net)), Decimal(str(self.cfg.min_edge)), self.cfg.max_apr,
                         self.cfg.require_cross, fundable=lambda basket: self.budget_block(basket) is None)
+        if basket is None:
+            return None, reason
+        # Filters run after pricing, so a basket they refuse is still recorded (with its
+        # legs and limits) and can be judged later: was it real, or noise?
+        blocked = self.quote_filter()
+        if blocked:
+            self.scan_quote["filtered"] = {"reason": blocked, "basket": basket.summary()}
+            return None, blocked
+        return basket, reason
+
+    def quote_filter(self) -> str | None:
+        skew, move = self.scan_quote.get("quote_skew_seconds"), self.scan_quote.get("kalshi_move")
+        if skew is not None and self.cfg.max_quote_skew is not None and skew > self.cfg.max_quote_skew:
+            return "polymarket_quote_behind"
+        if move is not None and self.cfg.kalshi_move_seconds is not None and move > self.cfg.kalshi_move_max:
+            return "kalshi_just_moved"
+        return None
+
+    def kalshi_move(self, kbooks: dict[str, dict[str, Any]]) -> float | None:
+        """Largest change in any Kalshi best bid (either side) over the last
+        kalshi_move_seconds, from the tops seen by earlier scans."""
+        window = self.cfg.kalshi_move_seconds or 1.0
+        now = time.monotonic()
+        tops = tuple(top_bid(kbooks[name], side) for name in sorted(kbooks) for side in ("yes", "no"))
+        history = self._kalshi_tops
+        history.append((now, tops))
+        while history and now - history[0][0] > window:
+            history.popleft()
+        moves = [abs(a - b) for _, old in history for a, b in zip(old, tops)
+                 if a is not None and b is not None]
+        self._kalshi_move = round(max(moves), 4) if moves else None
+        return self._kalshi_move
 
     def scan(self, *, defer: bool = False, measure_now: bool = True) -> Basket | None:
         """Price the pair. The route diagnostic is measured here, or by finish_scan after
@@ -962,6 +1026,21 @@ class Engine:
             if self.stream_book is not None:
                 self.stream_book.close()
             self.kalshi_broker.observe("run_stop", {"cash": str(self.cash), "counters": dict(self.counters)})
+
+
+def top_bid(book: dict[str, Any], side: str) -> float | None:
+    levels = (book.get("orderbook_fp") or {}).get(f"{side}_dollars") or []
+    return max((float(price) for price, size in levels if float(size) > 0), default=None)
+
+
+def quote_skew(kbooks: dict[str, dict[str, Any]], pbook: dict[str, Any]) -> float | None:
+    """Seconds the Polymarket book's exchange time trails the newest Kalshi book's;
+    None when either side carries no exchange time (REST books)."""
+    poly = (pbook.get("execution_quote") or {}).get("exchange_time")
+    kalshi = [t for b in kbooks.values() if (t := (b.get("execution_quote") or {}).get("exchange_time")) is not None]
+    if poly is None or not kalshi:
+        return None
+    return max(kalshi) - float(poly)
 
 
 def buy(leg: dict[str, Any]) -> dict[str, str]:
