@@ -8,6 +8,7 @@ jobs:
       matrix:
         project:
           - packages/czquant
+          - strategies/_template
           - scripts/cross-market-monitor
           - strategies/kalshi_sum_check
           - strategies/kalshi-sum-check-unwind

@@ -327,26 +327,15 @@ records remain readable with a deprecation label.
    scripts/new-strategy.sh my-new-strategy
    ```
 
-2. Install and run the empty strategy to check the scaffold. The command must exit with no output and no error.
+2. Install and test the copy. It is a working example (the Kalshi sum check) on czquant's shared basket engine, and its tests include every incident in `czquant.replay`.
 
    ```bash
    cd strategies/my-new-strategy
    uv sync
-   cp .env.example .env
-   set -a; source .env; set +a
-   uv run strategy
+   uv run pytest -q
    ```
 
-3. Write the strategy in `src/strategy/runner.py`, or replace the scaffold with the structure the experiment needs. Route every trade through a broker bound to its venue and cash pool; see the [design principles](docs/design-principles.md) and [broker example](docs/services/kalshi-broker.md#paper-execution). Read secrets with `os.environ`. The code must not read `.env`; the user exports the variables. The scaffold's options go in `cli.py` and pass to `run()`.
-
-   ```python
-   import os
-
-
-   def run() -> None:
-       api_key = os.environ["EXAMPLE_API_KEY"]
-       ...
-   ```
+3. Write the rule in `detector.py` and the limits in `sizing.py`; override `Engine.repair` in `strategy.py` only for another repair policy. Fill in `idea.yaml` and the README's Claim / How to run / How it can fail. Every trade goes through the engine's broker, bound to one venue cash pool; see the [design principles](docs/design-principles.md). Read secrets with `os.environ`; the code must not read `.env`.
 
 4. Add dependencies with `uv add <package>`.
 
@@ -378,7 +367,7 @@ cz-quant/
 │       ├── run.json             # run metadata
 │       └── run.log              # what the run printed
 └── strategies/
-    ├── _template/               # optional starting scaffold
+    ├── _template/               # starting point: detector, sizing, shared basket engine
     └── <strategy-id>/
         ├── pyproject.toml       # standalone install
         ├── uv.lock              # pinned dependencies, committed

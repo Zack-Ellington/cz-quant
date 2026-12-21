@@ -3,8 +3,7 @@
 *.pem
 *.key
 
-# The template has no lockfile. Each real strategy commits its own uv.lock.
-strategies/_template/uv.lock
+# The template commits its uv.lock for CI; scripts/new-strategy.sh leaves it out of copies.
 
 # Python
 .venv/
