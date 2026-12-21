@@ -65,6 +65,8 @@ def record(type_: str, ticker: str | None, payload, ts_local: int | None = None,
 def raw_line(ts_local: int, ts_exchange: int | None, ticker: str, type_: str, frame: str) -> bytes:
     """A snapshot/delta line with the websocket frame embedded verbatim: no re-encoding."""
     ex = "null" if ts_exchange is None else str(ts_exchange)
+    if "\n" in frame:  # Kalshi ends frames with a newline; JSON never needs a raw one
+        frame = frame.replace("\n", "")
     return (f'{{"v":{SCHEMA_VERSION},"ts_local":{ts_local},"ts_exchange":{ex},"ticker":{json.dumps(ticker)},'
             f'"type":"{type_}","payload":{frame}}}\n').encode()
 
@@ -238,6 +240,23 @@ def prune(root: str | Path, keep_days: int, today: datetime | None = None) -> li
             shutil.rmtree(d)
             removed.append(d)
     return removed
+
+
+def free_space_guard(root: str | Path, min_free_bytes: int, usage=shutil.disk_usage) -> tuple[list[Path], bool]:
+    """Delete the oldest day directories (never today's) until `min_free_bytes` are free.
+
+    Returns (removed, ok). ok is False when only today's directory is left and the disk
+    is still short: the caller should stop rather than fill a disk live traders write to.
+    """
+    root = Path(root)
+    removed = []
+    while usage(root).free < min_free_bytes:
+        days = sorted(d for d in root.glob("????-??-??") if d.is_dir())
+        if len(days) <= 1:
+            return removed, False
+        shutil.rmtree(days[0])
+        removed.append(days[0])
+    return removed, True
 
 
 def files(root: str | Path, start_us: int, end_us: int) -> list[Path]:

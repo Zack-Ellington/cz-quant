@@ -45,6 +45,20 @@ def subscribed(cid, sid, seq):
     return json.dumps({"type": "subscribed", "id": cid, "sid": sid, "seq": seq, "msg": {"channel": "orderbook_delta", "sid": sid}})
 
 
+def test_frames_with_newlines_stay_one_line(tmp_path):
+    # Kalshi's frames end with a newline (seen on the live socket, 2026-12-21).
+    w = tf.TapeWriter(tmp_path)
+    feed = make_feed(w)
+    feed._cmd_tickers[1] = ["A"]
+    run_messages(feed, [subscribed(1, 1, 1) + "\n", snap(1, 2, "A", [(0.4, 1)], [], ts=None) + "\n",
+                        json.dumps({"type": "orderbook_delta", "sid": 1, "seq": 3, "msg": {
+                            "market_ticker": "A", "side": "yes", "price_dollars": "0.41", "delta_fp": "2"}}, indent=1)])
+    w.close()
+    recs = all_records(tmp_path)
+    assert [r["type"] for r in recs] == ["snapshot", "delta"]
+    assert recs[0]["ts_exchange"] is None and recs[1]["payload"]["msg"]["price_dollars"] == "0.41"
+
+
 def run_messages(feed, msgs):
     async def go():
         for raw in msgs:
@@ -230,3 +244,20 @@ def test_discover_matches_sum_check_universe():
     assert discover(c, default_exclude(), [], set()) == {"P1", "P2"}  # type: ignore[arg-type]
     assert discover(c, default_exclude(), ["KXEXTRA"], set()) == {"P1", "P2", "X1"}  # type: ignore[arg-type]
     assert discover(c, default_exclude(), [], {"Sports"}) == set()  # type: ignore[arg-type]
+
+
+def test_free_space_guard_deletes_oldest_then_stops(tmp_path):
+    from types import SimpleNamespace
+
+    for d in ("2026-12-19", "2026-12-20", "2026-12-21"):
+        (tmp_path / d).mkdir()
+    free = {"n": 1}
+
+    def usage(_):  # each deleted day frees one unit
+        return SimpleNamespace(free=free["n"] + 3 - len(list(tmp_path.iterdir())))
+
+    removed, ok = tf.free_space_guard(tmp_path, 2, usage=usage)
+    assert ([p.name for p in removed], ok) == (["2026-12-19"], True)
+    removed, ok = tf.free_space_guard(tmp_path, 10, usage=usage)
+    assert ([p.name for p in removed], ok) == (["2026-12-20"], False)
+    assert [p.name for p in tmp_path.iterdir()] == ["2026-12-21"]  # today is never deleted

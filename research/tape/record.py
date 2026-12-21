@@ -28,7 +28,7 @@ from pathlib import Path
 import _strategy_path  # noqa: F401  (before feeds)
 from feeds import KalshiWSFeed, OrderBookStore
 from kalshi_client import KalshiClient
-from tape_format import TapeWriter, now_us, prune, raw_line, record, recover
+from tape_format import TapeWriter, free_space_guard, now_us, prune, raw_line, record, recover
 
 log = logging.getLogger("tape")
 
@@ -158,6 +158,8 @@ class Recorder:
         self.client = KalshiClient(max_rps=args.max_rps)
         self.sha = commit()
         self.started = time.time()
+        self.stop = asyncio.Event()
+        self.exit_code = 0
         t = os.times()
         self._last_stats = (t.user + t.system, self.started, 0)
         self.writer.write(record("meta", None, {"event": "start", "commit": self.sha, "args": vars(args)}))
@@ -176,6 +178,8 @@ class Recorder:
 
     async def universe_loop(self):
         exclude = default_exclude() if self.args.exclude is None else self.args.exclude
+        if self.args.also_exclude:
+            exclude = "|".join(f"(?:{x})" for x in [exclude, *self.args.also_exclude] if x)
         while True:
             try:
                 tickers = await asyncio.to_thread(discover, self.client, exclude, self.args.series, set(self.args.category))
@@ -199,6 +203,14 @@ class Recorder:
                 last_prune = time.time()
                 for d in prune(self.root, self.args.keep_days):
                     log.info("retention: removed %s", d)
+            removed, ok = free_space_guard(self.root, int(self.args.min_free_gb * 1e9))
+            for d in removed:
+                log.warning("disk: under %.1f GB free, removed oldest day %s", self.args.min_free_gb, d)
+            if not ok:
+                log.error("disk: under %.1f GB free with only today's tape left; stopping", self.args.min_free_gb)
+                self.exit_code = 2  # systemd: RestartPreventExitStatus=2
+                self.stop.set()
+                return
             if self.args.stats_seconds and int(time.time()) % self.args.stats_seconds < self.args.flush_seconds:
                 self.stats()
 
@@ -214,7 +226,7 @@ class Recorder:
 
     async def run(self):
         tasks = [asyncio.create_task(c) for c in (self.feed.run(), self.universe_loop(), self.housekeeping_loop())]
-        stop = asyncio.Event()
+        stop = self.stop
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
@@ -243,8 +255,12 @@ def parse_args(argv=None):
     p.add_argument("--series", action="append", default=[], help="also record every open market of this series")
     p.add_argument("--category", action="append", default=[], help="only events in this category (repeatable)")
     p.add_argument("--exclude", default=None, help="series regex to skip (default: the sum-check's EXCLUDE_SERIES)")
+    p.add_argument("--also-exclude", action="append", default=[],
+                   help="series regex to skip in addition to --exclude (repeatable)")
     p.add_argument("--refresh-minutes", type=float, default=10.0)
     p.add_argument("--keep-days", type=int, default=90, help="retention in days")
+    p.add_argument("--min-free-gb", type=float, default=5.0,
+                   help="delete oldest days to keep this much disk free; stop if only today is left")
     p.add_argument("--flush-seconds", type=float, default=5.0, help="crash loses at most this much")
     p.add_argument("--compresslevel", type=int, default=1, help="gzip level; 1 is cheapest on CPU")
     p.add_argument("--max-rps", type=float, default=2.0, help="REST discovery rate (shares the machine budget)")
@@ -257,7 +273,12 @@ def parse_args(argv=None):
 def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     args = parse_args(argv)
-    asyncio.run(Recorder(args).run())
+    async def go():
+        rec = Recorder(args)
+        await rec.run()
+        return rec.exit_code
+
+    raise SystemExit(asyncio.run(go()))
 
 
 if __name__ == "__main__":
