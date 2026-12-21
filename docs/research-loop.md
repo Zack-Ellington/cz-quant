@@ -297,4 +297,6 @@ Agents hand work to each other through the repo (ideas, reports, scorecards, cod
 5. First scorecard: sum-check, once it has settled trades.
 6. Research and backtest agents on a weekly cycle (start with 3 to 5 ideas a week).
 
-Steps 1 and 2 are independent and were started in parallel on 2026-12-21.
+Steps 1 and 2 are independent and were started in parallel on 2026-12-21. The
+template, shared basket engine (`czquant/basket.py`) and failure-replay library
+(`czquant/replay.py`) are in PR #54; the tape recorder is in progress.
