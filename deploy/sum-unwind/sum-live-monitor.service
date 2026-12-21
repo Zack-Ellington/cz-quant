@@ -1,0 +1,11 @@
+[Unit]
+Description=Kalshi account monitor for live pools in ~/runs
+After=network-online.target
+
+[Service]
+ExecStart=%h/sum-unwind/cz-quant/deploy/sum-unwind/live-monitor.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
