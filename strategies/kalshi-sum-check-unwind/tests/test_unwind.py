@@ -543,11 +543,11 @@ def test_a_missed_leg_keeps_the_event_off_limits_far_longer(tmp_path, monkeypatc
 
 def test_legs_go_while_the_basket_is_recorded_and_arrive_after_the_latency(tmp_path, monkeypatch):
     import time
-    store, engine = _stream_engine(tmp_path, monkeypatch, latency=0.05)
+    store, engine = _stream_engine(tmp_path, monkeypatch, latency=0.2)
     slow = engine._record_legs
 
     def record(orders, context):
-        time.sleep(0.02)  # a write shorter than the latency costs nothing
+        time.sleep(0.15)  # a write shorter than the latency costs nothing
         return slow(orders, context)
 
     engine._record_legs = record
@@ -557,10 +557,11 @@ def test_legs_go_while_the_basket_is_recorded_and_arrive_after_the_latency(tmp_p
     starts = [v[0] for v in t["legs"].values()]
     assert all(s < t["recorded"] for s in starts)  # sent before the write finished
     # The result arrives at the latency or when the write lands, whichever is later; never
-    # write + latency. (A fixed bound flaked when the test ledger write ran slow on Windows.)
-    assert all(v[1] - v[0] >= 50 and v[1] - max(v[0] + 50, t["recorded"]) < 30 for v in t["legs"].values())
+    # write + latency, which would be ~150 ms later. The 80 ms allowance leaves room for slow
+    # CI runners and Windows ledger writes (a 30 ms one flaked on both).
+    assert all(v[1] - v[0] >= 200 and v[1] - max(v[0] + 200, t["recorded"]) < 80 for v in t["legs"].values())
     assert [o["status"] for o in done["outcomes"]] == ["filled", "filled"]
-    assert engine.broker.adapter.latency == 0.05  # other orders keep the fixed delay
+    assert engine.broker.adapter.latency == 0.2  # other orders keep the fixed delay
 
 
 def test_a_refused_basket_sends_nothing(tmp_path, monkeypatch):
