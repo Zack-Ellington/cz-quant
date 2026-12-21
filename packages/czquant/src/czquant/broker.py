@@ -91,18 +91,17 @@ class Broker:
         Booked fills replace confirmations rather than adding to them. Pending
         quantities are kept separately: they can reserve closes or open exposure.
         """
+        # Filtered in SQL: every order event carries its whole basket's context, and decoding
+        # them all for each order grew with the pool's history.
         acknowledgements = self._memo('acknowledgements', lambda: {
-            e['data']['client_order_id']: e['data'] for e in self.store.events(self.pool_id, kinds=('order',))
-            if e['data'].get('status') == 'acknowledged'})
+            d['client_order_id']: d for d in (json.loads(r[0]) for r in self.store.db.execute(
+                "SELECT data FROM events INDEXED BY events_pool_type WHERE portfolio_id=? AND type='order' "
+                "AND json_extract(data,'$.status')='acknowledged' ORDER BY effective_at,sequence", (self.pool_id,)))})
         net = sum((lot['quantity'] * (1 if lot['side'] == 'yes' else -1)
                    for lot in self.state().lots.values() if lot['market'] == ticker), Decimal(0))
         pending = {'bid': Decimal(0), 'ask': Decimal(0)}
-        rows = self._memo('orders', lambda: self.store.db.execute(
-            'SELECT * FROM orders WHERE portfolio_id=?', (self.pool_id,)).fetchall())
-        for row in rows:
-            other = json.loads(row['request'])
-            if other['ticker'] != ticker:
-                continue
+        for row in self._memo('orders', self._orders_by_ticker).get(ticker, ()):
+            other = row['request']
             ack = acknowledgements.get(row['id'], {})
             confirmed = decimal(ack.get('confirmed_filled', '0'))
             booked = decimal(row['filled'])
@@ -111,6 +110,15 @@ class Broker:
                     and not ack.get('terminal')):
                 pending[other['side']] += max(Decimal(0), decimal(other['count']) - max(booked, confirmed))
         return net, pending['bid'], pending['ask']
+
+    def _orders_by_ticker(self) -> dict[str, list[dict[str, Any]]]:
+        result: dict[str, list[dict[str, Any]]] = {}
+        for identifier, request, status, filled in self.store.db.execute(
+                'SELECT id,request,status,filled FROM orders WHERE portfolio_id=?', (self.pool_id,)):
+            order = json.loads(request)
+            result.setdefault(order['ticker'], []).append(
+                {'id': identifier, 'request': order, 'status': status, 'filled': filled})
+        return result
 
     def _closing_quantity(self, order: dict[str, Any]) -> Decimal:
         net, bids, asks = self._inventory(order['ticker'], order.get('client_order_id'))
@@ -245,10 +253,60 @@ class Broker:
                 self.observe("order_rejected", {**checked, "order": order, "context": context})
                 return {"client_order_id": identifier, "status": "rejected", "filled": "0",
                         "reason": checked.get("detail", checked["reason"])}
-            reserve = decimal(checked["reserved"])
-            self.store.db.execute("INSERT INTO orders(id,portfolio_id,run_id,request,context,status,reserved) VALUES(?,?,?,?,?,?,?)",
-                                  (identifier, self.pool_id, self.run_id, encode(order), encode(context), "pending", str(reserve)))
-            self.store.append("order", {"status": "intent", "order": order, "context": context, "reserved": str(reserve)}, self.pool_id, self.run_id)
+            self._record_intent(order, context, decimal(checked["reserved"]))
+        return self._send(order)
+
+    def _record_intent(self, order: dict[str, Any], context: dict[str, Any] | None, reserve: Decimal) -> None:
+        self.store.db.execute("INSERT INTO orders(id,portfolio_id,run_id,request,context,status,reserved) VALUES(?,?,?,?,?,?,?)",
+                              (order["client_order_id"], self.pool_id, self.run_id, encode(order), encode(context), "pending", str(reserve)))
+        self.store.append("order", {"status": "intent", "order": order, "context": context, "reserved": str(reserve)}, self.pool_id, self.run_id)
+
+    def record_basket(self, orders: list[dict[str, Any]], context: dict[str, Any] | None = None,
+                      ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Record every leg's intent in one transaction, so no leg waits for another's write.
+
+        Paper only. Each leg gets submit's checks, counting the legs before it. Returns
+        (orders, None), each order then sent once with send_recorded; or ([], refusal) if any
+        leg is refused, in which case none is recorded. One ledger read serves all the checks:
+        the write lock is held, so nothing else can change underneath them."""
+        if self.mode != "paper":
+            raise ValueError("baskets are recorded together in paper pools only")
+        if self._frozen is not None:
+            raise RuntimeError("orders are never submitted against a frozen ledger read")
+        context = json.loads(encode(context or {}))
+        orders = [{"client_order_id": str(uuid.uuid4()), **order} for order in orders]
+
+        class Refused(Exception):
+            pass
+
+        try:
+            with self.store.transaction(), self.frozen():
+                assert self._frozen is not None
+                for order in orders:
+                    self._validate_order(order)
+                    checked = self._check_budget(order)
+                    if checked["status"] == "rejected":
+                        raise Refused({**checked, "order": order, "context": context})
+                    reserve = decimal(checked["reserved"])
+                    self._record_intent(order, context, reserve)
+                    # Later legs must see this one, as if the ledger were read again.
+                    self._frozen["reserved"] += reserve
+                    self._frozen["orders"].setdefault(order["ticker"], []).append(
+                        {"id": order["client_order_id"], "request": order, "status": "pending", "filled": "0"})
+        except Refused as refused:
+            self.observe("order_rejected", refused.args[0])
+            return [], refused.args[0]
+        return orders, None
+
+    def send_recorded(self, order: dict[str, Any]) -> dict[str, Any]:
+        """Send one leg recorded by record_basket."""
+        row = self._order(order["client_order_id"])
+        if self.mode != "paper" or row["status"] != "pending" or row["request"] != encode(order):
+            raise ValueError("only a pending recorded paper order can be sent")
+        return self._send(order)
+
+    def _send(self, order: dict[str, Any]) -> dict[str, Any]:
+        identifier = order["client_order_id"]
         try:
             if self.mode == "paper":
                 return self.adapter.create_order(order, self)

@@ -44,17 +44,23 @@ def _levels(msg: dict, side: str):
 class LocalBook:
     """One market's bids, keyed by price, from Kalshi's YES and NO perspectives."""
 
-    __slots__ = ("yes", "no", "updated")
+    __slots__ = ("yes", "no", "updated", "snapshot_at", "top_yes", "top_no", "moved")
 
     def __init__(self):
         self.yes: dict[float, float] = {}
         self.no: dict[float, float] = {}
         self.updated = 0.0
+        self.snapshot_at = 0.0
+        # Best bid on each side (0 = none), and whether either changed since last looked at.
+        self.top_yes = self.top_no = 0.0
+        self.moved = True
 
     def snapshot(self, yes, no):
         self.yes = {p: q for p, q in yes if q > 0}
         self.no = {p: q for p, q in no if q > 0}
-        self.updated = time.time()
+        self.top_yes, self.top_no = max(self.yes, default=0.0), max(self.no, default=0.0)
+        self.moved = True
+        self.updated = self.snapshot_at = time.time()
 
     def apply_delta(self, side: str, price: float, delta: float):
         levels = self.yes if side == "yes" else self.no
@@ -63,6 +69,15 @@ class LocalBook:
             levels[price] = q
         else:
             levels.pop(price, None)
+        top = self.top_yes if side == "yes" else self.top_no
+        if price >= top:  # nothing below the best price can change it
+            best = price if price in levels else max(levels, default=0.0)
+            if best != top:
+                if side == "yes":
+                    self.top_yes = best
+                else:
+                    self.top_no = best
+                self.moved = True
         self.updated = time.time()
 
     def to_book(self) -> Book:
@@ -87,6 +102,13 @@ class OrderBookStore:
         self.on_update = on_update  # callback(ticker)
         self.refill_seconds = refill_seconds
         self.messages = 0
+        # Set by a streaming feed: the connection's start time while it is up, else None.
+        # A streamed book with no messages is unchanged, not old, so while the stream is up
+        # any book snapshotted on it counts as current however quiet its market is.
+        self.stream_since: float | None = None
+        # Kalshi's own clock: the stamp on the message being applied, and the latest applied.
+        self.message_ts: float | None = None
+        self.exchange_ts = 0.0
 
     def _changed(self, ticker):
         self.messages += 1
@@ -131,17 +153,40 @@ class OrderBookStore:
         entry[0] += qty
         entry[1] = None
 
+    def load_consumed(self, rows):
+        """Replace the overlay with the paper venue's own record of taken liquidity.
+
+        rows: (ticker, side, native_price, quantity, absent_since). The paper broker nets
+        these from every fill, so pricing against anything else sizes baskets on depth
+        the venue will refuse, and legs come back canceled or partial.
+        """
+        overlay: dict[str, dict[tuple[str, float], list]] = defaultdict(dict)
+        for ticker, side, price, qty, absent_since in rows:
+            overlay[ticker][(side, round(float(price), 6))] = [float(qty), absent_since]
+        self.consumed = overlay
+
     def consumed_qty(self, ticker) -> float:
         return sum(e[0] for e in (self.consumed.get(ticker) or {}).values())
 
+    def _live(self, b) -> bool:
+        return self.stream_since is not None and b.snapshot_at >= self.stream_since
+
     def skew(self, tickers) -> float:
-        """Seconds between the oldest and newest of these books: legs read at different moments."""
-        times = [self.books[t].updated for t in tickers if t in self.books and self.books[t].updated]
-        return (max(times) - min(times)) if len(times) == len(tickers) else float("inf")
+        """Seconds between the oldest and newest of these books: legs read at different moments.
+
+        Streamed books that are live are all current now, so they are in step whatever
+        their last change was."""
+        books = [b for b in (self.books.get(t) for t in tickers) if b is not None and b.updated]
+        if len(books) != len(tickers):
+            return float("inf")
+        times = [time.time() if self._live(b) else b.updated for b in books]
+        return max(times) - min(times)
 
     def age(self, ticker) -> float:
         b = self.books.get(ticker)
-        return time.time() - b.updated if b and b.updated else float("inf")
+        if not b or not b.updated:
+            return float("inf")
+        return 0.0 if self._live(b) else time.time() - b.updated
 
 
 class KalshiWSFeed:
@@ -158,8 +203,9 @@ class KalshiWSFeed:
         self._ws = None
         self._next_id = 1
         self._cmd_tickers: dict[int, list[str]] = {}
-        self._sid_tickers: dict[int, list[str]] = {}
+        self._sid_tickers: dict[int | None, list[str]] = {}
         self._seq: dict[int, int] = {}
+        self._dead: set[int] = set()  # cancelled sids whose last messages may still arrive
         self.connected = False
         self.reconnects = 0
         self.gaps = 0
@@ -179,44 +225,66 @@ class KalshiWSFeed:
                                             "params": {"channels": ["orderbook_delta"], "market_tickers": chunk}}))
             self.subscribed.update(chunk)
 
+    def _drop(self, tickers):
+        """Forget these books and let the sync loop subscribe the wanted ones again."""
+        for ticker in tickers:
+            self.store.books.pop(ticker, None)
+        self.subscribed.difference_update(tickers)
+
     async def _resubscribe(self, sid):
+        """Messages were lost on `sid`: cancel it and subscribe every market it carried."""
         assert self._ws is not None
         tickers = self._sid_tickers.pop(sid, [])
         self._seq.pop(sid, None)
+        self._dead.add(sid)
         self.gaps += 1
+        self._drop(tickers)
         cid = self._next_id
         self._next_id += 1
         await self._ws.send(json.dumps({"id": cid, "cmd": "unsubscribe", "params": {"sids": [sid]}}))
-        self.subscribed.difference_update(tickers)
-        await self._subscribe(tickers)
+        await self._subscribe(sorted(self.wanted & set(tickers)))
 
     def handle(self, raw: str | bytes):
-        """Apply one message. Returns a sid needing resubscription, or None."""
+        """Apply one message. Returns a sid needing resubscription, or None.
+
+        Kalshi keeps one subscription per channel: the first subscribe is answered with
+        `subscribed`, and later ones add markets to the same sid and are answered with `ok`.
+        That `ok` takes a number in the sid's sequence, so it has to be counted like a book
+        message, and a lost message means every market on the sid needs a new snapshot.
+        """
         m = json.loads(raw)
-        typ, sid, msg = m.get("type"), m.get("sid"), m.get("msg") or {}
-        if typ == "subscribed":
-            cid = m.get("id")
-            if cid in self._cmd_tickers:
-                self._sid_tickers[msg.get("sid", sid)] = self._cmd_tickers.pop(cid)
-            return None
+        typ, msg = m.get("type"), m.get("msg") or {}
+        sid = m.get("sid") if m.get("sid") is not None else (msg.get("sid") if isinstance(msg, dict) else None)
         if typ == "error":
             self.errors += 1
             log.warning("ws error: %s", msg)
+            self._drop(self._cmd_tickers.pop(m.get("id"), []))  # not subscribed: try again
             return None
-        if typ not in ("orderbook_snapshot", "orderbook_delta"):
+        if typ in ("subscribed", "ok"):
+            tickers = self._cmd_tickers.pop(m.get("id"), [])
+            if sid in self._dead:  # added to a subscription that has since been cancelled
+                self._drop(tickers)
+            else:
+                self._sid_tickers.setdefault(sid, []).extend(tickers)
+        if sid in self._dead:
             return None
         seq = m.get("seq")
         if sid is not None and seq is not None:
             last = self._seq.get(sid)
-            if typ == "orderbook_delta" and last is not None and seq != last + 1:
-                for ticker in self._sid_tickers.get(sid, []):
-                    self.store.books.pop(ticker, None)
+            if last is not None and seq != last + 1:
                 return sid
             self._seq[sid] = seq
+        if typ not in ("orderbook_snapshot", "orderbook_delta"):
+            return None
         ticker = msg.get("market_ticker")
+        stamp = msg.get("ts_ms")
+        message_ts = float(stamp) / 1000 if stamp else None
+        self.store.message_ts = message_ts
+        if message_ts is not None:
+            self.store.exchange_ts = max(self.store.exchange_ts, message_ts)
         if typ == "orderbook_snapshot":
             self.store.snapshot(ticker, _levels(msg, "yes"), _levels(msg, "no"))
-        else:
+        elif ticker in self.store.books:  # a change to a book we hold no snapshot of is not a book
             dollars = "price_dollars" in msg
             price = _price(msg["price_dollars"] if dollars else msg["price"], dollars)
             delta = float(msg["delta_fp"] if "delta_fp" in msg else msg["delta"])
@@ -233,9 +301,12 @@ class KalshiWSFeed:
                 async with websockets.connect(self.url, additional_headers=headers, max_size=2**24,
                                               ping_interval=10, open_timeout=15) as ws:
                     self._ws, self.connected, backoff = ws, True, 1.0
+                    self.store.stream_since = time.time()
                     self.subscribed.clear()
                     self._seq.clear()
                     self._sid_tickers.clear()
+                    self._cmd_tickers.clear()
+                    self._dead.clear()
                     pending = asyncio.create_task(self._sync_loop())
                     try:
                         async for raw in ws:
@@ -249,6 +320,7 @@ class KalshiWSFeed:
             except Exception as e:  # network drop, auth refusal, server close
                 log.warning("websocket disconnected: %s", e)
             self.connected = False
+            self.store.stream_since = None  # books age from their last message until resubscribed
             self.reconnects += 1
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60)

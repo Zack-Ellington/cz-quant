@@ -43,6 +43,85 @@ them here without affecting the base strategy.
 | `--unwind-attempts` | 3 | tries to sell back the unhedged legs |
 | `--unwind-delay` | 1 | seconds between tries |
 
+## Cloud operation
+
+The cloud VM runs this on the websocket feed (`--feed ws --latency 0.2`) with its own ledger
+under `~/sum-unwind/runs`. The deploy kit lives outside the repo in
+`czquant-runs/vm-sum-unwind/`: `bash deploy.sh user@host` installs and starts it, a daily
+timer exports old heartbeats and book snapshots, and a PC task pulls them and prunes the VM.
+
+Fixes made for streaming (December 2026):
+
+- **Same depth as the paper venue.** Pricing now nets the liquidity the paper broker has
+  already given this pool (its `consumed` table). Before, the engine sized baskets on depth
+  the venue refused: every unfilled leg in the Oct–Nov runs still had its price in the book.
+- **Quiet streamed books are current.** A market with no messages is unchanged, not old, so
+  while the stream is up, books count as fresh and in step; they age again after a disconnect.
+- **No double delay.** On the websocket the engine no longer waits `--latency` before its
+  recheck; the paper venue already charges it on every order.
+- **Gap lifetimes.** Each gap writes an `opportunity_closed` observation with its duration,
+  what ended it and whether it was traded.
+- **Added markets no longer freeze the others (Dec 16).** Kalshi numbers its `ok` reply to a
+  subscribe; that was read as a lost message, the subscription was cancelled and only part of
+  it renewed, leaving frozen books that counted as current. Pool `kalshi-sum-check-unwind` ran
+  on them from Dec 15 01:16 UTC, so its gaps and fills are not evidence; `-v2` starts clean.
+- **Sell-backs (Dec 16).** Fractional fills are counted exactly, legs under one cent can be sold,
+  and one refused leg neither stops the trader nor hides what the others sold.
+
+### Send path (2026-12-18)
+
+Legs leave as soon as the basket is priced: the market status read, the basket's ledger
+write and the legs start together, and no leg reaches the paper venue before the write is
+done. Each leg's order arrives `--latency` after its own start (`TimedPaper`), so a write
+shorter than the latency costs nothing. The VM runs `--latency 0.02` (a Kalshi request from
+the VM takes 21 ms there and back) and `--confirm 0` (re-check on the current books, no wait
+for the next message). A live trader would still have to write each order before sending it.
+
+Probe on the VM, beside the running trader, 7 baskets: gap seen to first leg sent 6 ms at
+best; leg sent to its book read median 43 ms (20 ms latency, ~15 ms waiting for the stream to
+reach the arrival time, the rest thread and ledger overhead); basket write median 15 ms.
+
+### Settlement
+
+`sum-unwind-settle.timer` runs `settle_due.py` every 15 minutes. It asks Kalshi for the
+status of every held market and runs one `czquant monitor market` pass only when one is
+final; otherwise it writes nothing. Log: `runs/logs/settle.log`.
+
+Each basket's result is computed from its own fills (`trade_pnls`), because the ledger
+closes the oldest lot first and can credit a settlement to another basket on the same event.
+
+### Price change to order
+
+Ported from the cross-market trader's hot path and adapted to ~6,000 markets (Dec 17):
+
+1. **First check, in the feed.** Each book keeps its best bid on both sides. When one moves, the
+   event's best prices are summed; only if they alone beat $1 is the event evaluated. Fees and
+   depth only make a basket worse, so no real gap is skipped.
+2. **Wake, not poll.** A possible gap wakes the evaluator at once (it used to sleep 200 ms), which
+   yields to the feed after every event.
+3. **Re-check on new prices.** Before ordering, the trader waits until the feed has applied
+   everything Kalshi stamped up to `--confirm` (10 ms) after detection, then prices again. On Dec 16
+   both tennis baskets were half of someone else's sweep: the second quote had gone 34 and 70 ms
+   before detection. `feed_behind` counts waits that ran out (150 ms); `recheck_failed`, vanished gaps.
+4. **One ledger write per basket.** Every leg's intent is recorded in one transaction
+   (`Broker.record_basket`, paper only) by a thread that keeps its holdings current, then all legs
+   are sent. If the pool refuses any leg, none is sent (`leg_refused`). On the VM the whole basket
+   is recorded in roughly 10-35 ms; separate writes took 670 ms for 18 legs.
+5. **Timing.** `basket_execution` carries `timing_ms`, relative to detection: `exchange` (Kalshi's
+   stamp) and `received` for the change that showed the gap, `confirmed`, `send`, `recorded`, and each leg's
+   start and result. `opportunity_closed.seconds` now ends at the price that closed the gap;
+   earlier values mostly measured our own order placement.
+
+**Paper fills** (`stream_venue.py`, from Dec 17): each leg fills on its own streamed book once the
+stream has reached the order's arrival time (`--latency` after sending), with one status request
+for the whole basket. Before, two rate-limited REST reads per leg priced a 7-leg basket's last leg
+about a second late, so earlier fill results are not comparable. A leg falls back to REST when the
+stream is down or behind; heartbeats count both (`fill_books`) and each stored book names its
+`source`. Paper still cannot show how the market reacts to an order.
+
+Measured on the VM beside the running trader: price received to evaluated, median 1.8 ms and p90
+5.8 ms (was 204 and 265); Kalshi's stamp to evaluated, 11.6 and 17.3 ms.
+
 ## Trade-off
 
 Unwinding turns a coin-flip outcome into a small, nearly certain loss: the
@@ -53,3 +132,17 @@ Brewers–Rays trade would have.
 ```bash
 uv run pytest -q
 ```
+
+## Entry gates (2026-12-19)
+
+Shared checks in `czquant.gapgate`, usable by any strategy that records gap lifetimes:
+
+- **Age:** a gap must have existed `--min-gap-age` (0.05 s) before ordering. On Dec 16-18
+  streamed books, a new gap lasted another 150 ms 32% of the time; a 50 ms-old one 83%.
+  The trader schedules a wake-up for the moment the gap is old enough; waiting is not a reject.
+- **Freshness:** no order when the stream's newest message is over `--max-feed-lag` (0.5 s) old.
+- **Survival:** `survival_table.py` (nightly timer `sum-unwind-survival`, 00:40 UTC) counts, per
+  series, untraded gaps that reached 50 ms and lasted 150 ms more. A series' rate is shrunk
+  toward the all-series rate until it has ~10 aged gaps. A basket must satisfy
+  `p * net >= (1 - p) * miss_loss_frac * capital`; `--miss-loss-frac 0.024` is the average loss
+  of missed baskets so far. Each basket records its gate values in `context.gate`.

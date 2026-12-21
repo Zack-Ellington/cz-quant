@@ -27,6 +27,8 @@ typeCheckingMode = "basic"
 venvPath = "."
 venv = ".venv"
 exclude = ["tests", ".venv"]
+# sum_history.py reuses the cross-market history study's Kalshi readers.
+extraPaths = ["../cross-market-polymarket"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
