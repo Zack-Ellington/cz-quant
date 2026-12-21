@@ -211,7 +211,7 @@ class Recorder:
                 self.exit_code = 2  # systemd: RestartPreventExitStatus=2
                 self.stop.set()
                 return
-            if self.args.stats_seconds and int(time.time()) % self.args.stats_seconds < self.args.flush_seconds:
+            if self.args.stats_seconds and time.time() - self._last_stats[1] >= self.args.stats_seconds:
                 self.stats()
 
     def stats(self):

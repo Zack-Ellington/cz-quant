@@ -18,7 +18,9 @@ from pathlib import Path
 
 import _strategy_path  # noqa: F401  (before feeds)
 from feeds import LocalBook, _levels, _price
-from tape_format import files, read_lines
+import json
+
+from tape_format import files, iter_raw_lines
 
 
 def to_us(t) -> int:
@@ -37,8 +39,13 @@ def records(root: str | Path, start, end, tickers: Iterable[str] | None = None) 
     (ticker null) always pass the ticker filter."""
     s, e = to_us(start), to_us(end)
     want = set(tickers) if tickers is not None else None
+    # Byte prefilter so a one-market replay does not parse every market's lines.
+    keys = None if want is None else [b'"ticker":null'] + [b'"ticker":' + json.dumps(t).encode() for t in want]
     for f in files(Path(root).expanduser(), s, e):
-        for r in read_lines(f):
+        for line in iter_raw_lines(f):
+            if keys is not None and not any(k in line[:200] for k in keys):
+                continue
+            r = json.loads(line)
             if r["ts_local"] > e:
                 break
             if r["ts_local"] < s:
