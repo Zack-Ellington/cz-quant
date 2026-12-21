@@ -263,7 +263,7 @@ def _two_legs(tmp_path, monkeypatch, **cfg):
     engine.feed, engine.store.stream_since = feed, 0.0
     sent = []
 
-    def send(order, legs_at, recorded=None):
+    def send(order, legs_at, recorded=None, context=None):
         sent.append(order)
         return result(order["count"], [(order["price"], order["count"])])
 
@@ -516,7 +516,7 @@ def test_a_complete_basket_that_really_loses_still_halts(tmp_path, monkeypatch):
 def _trade_once(engine, fill_b):
     import time
 
-    def send(order, legs_at, recorded=None):
+    def send(order, legs_at, recorded=None, context=None):
         n = order["count"] if order["ticker"] == "A" or fill_b else 0
         return result(n, [(order["price"], n)] if n else [])
 
@@ -703,3 +703,29 @@ def test_dry_run_records_orders_and_sends_nothing(tmp_path, monkeypatch):
     result = engine._leg_broker().submit(order, {"trade_id": "t"})
     assert api.sent == [] and result["status"] == "dry_run"
     assert any(e["data"].get("kind") == "dry_run_order" for e in store.events("live"))
+
+
+def test_a_live_basket_sends_every_leg_to_kalshi(tmp_path, monkeypatch):
+    """Live pools can't record a basket at once (paper only): each leg goes through submit."""
+    import time
+    api = _LiveApi()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    for k, v in {"latency": 0.0, "min_net": 0.1, "max_apr": None, "min_gap_age": 0.0, "max_feed_lag": 1e12,
+                 "confirm_seconds": 0, "bankroll": 100.0}.items():
+        setattr(engine.cfg, k, v)
+    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "tickers": ["A", "B"],
+                             "settle_ts": time.time() + 86400, "fee_type": "quadratic", "fee_mult": 1.0}}
+    engine.ticker_event = {"A": "E", "B": "E"}
+    feed = _feed(["A", "B"])
+    feed.store = engine.store
+    engine.feed, engine.store.stream_since = feed, 0.0
+    engine.store.snapshot("A", [(0.39, 100)], [(0.59, 100)])
+    engine.store.snapshot("B", [(0.59, 100)], [(0.39, 100)])
+    engine.store.delta("A", "no", 0.65, 100)  # asks 0.35 + 0.61 < 1
+    engine.dirty.add("E")
+    asyncio.run(engine._allocate())
+    assert sorted(o["ticker"] for o in api.sent) == ["A", "B"]
+    assert all(o["subaccount"] == 3 and o["time_in_force"] == "immediate_or_cancel" for o in api.sent)
+    done = [e["data"] for e in store.events("live") if e["data"].get("kind") == "basket_execution"][-1]
+    assert [o["status"] for o in done["outcomes"]] == ["filled", "filled"]
+    assert sum(float(o["price"]) * int(o["count"]) for o in api.sent) <= 20  # the $20 per-event cap
