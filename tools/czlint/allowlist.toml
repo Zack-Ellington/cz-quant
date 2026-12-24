@@ -1,4 +1,4 @@
-# Every exception to a czlint rule. CODEOWNERS-protected: changes need the owner's review.
+# Every exception to a czlint rule. Each change here shows in a PR diff: review it like code.
 # count must equal the number of findings exactly, so a new finding and a fixed one both fail.
 # Fields: rule, path, key (CZ009 only), count, reason, owner, added.
 
