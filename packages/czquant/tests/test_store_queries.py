@@ -36,6 +36,7 @@ def test_recovery_query_uses_selective_pool_indexes(tmp_path):
 
 def test_writers_wait_minutes_for_the_ledger_lock(tmp_path):
     import sqlite3
+
     from czquant.store import LOCK_TIMEOUT_SECONDS, Store
     store = Store(tmp_path)
     holder = sqlite3.connect(store.path, timeout=0, isolation_level=None)

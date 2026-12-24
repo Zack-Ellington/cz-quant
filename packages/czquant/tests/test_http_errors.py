@@ -2,7 +2,6 @@
 
 import httpx
 import pytest
-
 from czquant.kalshi import Kalshi
 from czquant.polymarket import Polymarket
 from czquant.polymarket_us import PolymarketUS
@@ -24,13 +23,16 @@ def test_venue_error_logging(venue, statuses, monkeypatch, caplog):
             client = Kalshi(authenticated=False)
             client.http.close()
             client.http = http
-            call = lambda: client.get("/markets", params={"secret": "private-query"})
+            def call():  # pyright: ignore[reportRedeclaration]
+                return client.get("/markets", params={"secret": "private-query"})
         elif venue == "Polymarket":
             client = Polymarket(http=http, min_interval=0)
-            call = lambda: client._request("GET", client.gamma + "/markets", params={"secret": "private-query"})
+            def call():
+                return client._request("GET", client.gamma + "/markets", params={"secret": "private-query"})
         else:
             client = PolymarketUS(http=http, min_interval=0)
-            call = lambda: client.public("/markets", params={"secret": "private-query"})
+            def call():
+                return client.public("/markets", params={"secret": "private-query"})
         if statuses[-1] == 200:
             assert call() == {"message": "venue explanation"}
             assert "HTTP error" not in caplog.text

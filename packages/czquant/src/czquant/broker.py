@@ -6,14 +6,13 @@ import json
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from decimal import Decimal, ROUND_CEILING
+from decimal import ROUND_CEILING, Decimal
 from typing import Any
 
 import httpx
 
 from .accounting import State, portfolio_state, venue_of
 from .store import Store, decimal, encode
-
 
 PRIMARY = 0  # the account itself; Kalshi's default when no subaccount is named
 # Fee allowance reserved per contract until the exact fee is known: Kalshi's taker fee
@@ -282,7 +281,8 @@ class Broker:
 
         try:
             with self.store.transaction(), self.frozen():
-                assert self._frozen is not None
+                if self._frozen is None:
+                    raise RuntimeError("self._frozen not set")
                 for order in orders:
                     self._validate_order(order)
                     checked = self._check_budget(order)

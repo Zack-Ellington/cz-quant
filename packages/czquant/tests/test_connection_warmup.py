@@ -1,6 +1,5 @@
 """Order connections stay open between rare orders."""
 import httpx
-
 from czquant import kalshi as kalshi_module
 from czquant.kalshi import KEEPALIVE_SECONDS, Kalshi
 from czquant.polymarket_us import PolymarketUS
@@ -9,7 +8,7 @@ from czquant.polymarket_us import PolymarketUS
 def test_clients_keep_idle_connections_past_httpx_default():
     assert KEEPALIVE_SECONDS >= 120
     for client in (Kalshi(authenticated=False), PolymarketUS()):
-        assert client.http._transport._pool._keepalive_expiry == KEEPALIVE_SECONDS
+        assert client.http._transport._pool._keepalive_expiry == KEEPALIVE_SECONDS  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def test_kalshi_warm_reads_the_order_host_outside_the_rate_limiter(monkeypatch):

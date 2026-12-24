@@ -1,0 +1,41 @@
+# Repository-wide ruff settings. Projects may not add their own ruff config (czlint CZ011).
+# Active projects are checked in full; inactive ones are listed in extend-exclude until revived.
+target-version = "py312"
+line-length = 120
+extend-exclude = [
+    # Inactive (retired, superseded or finished): not run anywhere today.
+    "strategies/kalshi_sum_check",
+    "strategies/kalshi-sum-check-retry",
+    "strategies/2026-midterm-prediction-arbitrage",
+    "strategies/2026-midterm-dependence-arbitrage",
+    "strategies/wcbb-favorites",
+    "strategies/_template",
+    "research",
+    "scripts",
+    "dashboards",
+]
+
+[lint]
+# Loggers imported from another module, so BLE001/LOG rules recognize them.
+logger-objects = ["paper_ws.log"]
+# Bug-finding rule families. Pure style rules stay off (see ignore).
+select = [
+    "F", "E", "W", "I", "B", "BLE", "S", "DTZ", "TRY", "RUF", "UP", "PLE", "PLW",
+    "SIM", "PERF", "ASYNC", "LOG", "G", "PIE", "RET", "C4", "ISC",
+]
+ignore = [
+    "E501",          # line length: not a bug
+    "E701", "E702",  # one-line compound statements: house style
+    "E741",          # short names like l/I in formulas
+    "TRY003",        # long exception messages are fine
+    "S311",          # random for simulation, not cryptography
+    "TRY004",        # would change ValueError to TypeError, which callers may catch
+    "TRY300",        # try/else placement: style
+    "TRY301",        # raise inside try: style
+    "PERF401",       # list-comprehension rewrite: style, not a bug
+    "SIM102",        # nested ifs: style
+    "S603",          # flags every subprocess call; S607 and fixed argument lists cover the risk
+]
+
+[lint.per-file-ignores]
+"**/tests/**" = ["S101", "S105", "S106", "S108"]

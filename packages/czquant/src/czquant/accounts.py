@@ -191,7 +191,7 @@ def _check_live_cash(store: Store, p: dict[str, Any], api: Any = None) -> dict[s
     a shortfall must be reconciled before any recorded ownership is reassigned.
     """
     if p["mode"] != "live":
-        return
+        return None
     group = [q for q in active_pools(store) if store.account_key(q) == store.account_key(p)]
     balances = [portfolio_state(store, q["id"]).venue_cash.get(p["venue"], ZERO) for q in group]
     if p["venue"] == "kalshi":
@@ -341,7 +341,7 @@ def book_reserve_difference(store: Store, api: Any, account_id: str, note: str) 
             raise ValueError("only live Kalshi accounts need this; other venues report their funding")
         group = members(store, account_id)
         ids = tuple(p["id"] for p in group)
-        pending = store.db.execute(f"SELECT COUNT(*) FROM orders WHERE status IN ('pending','unknown','acknowledged') "
+        pending = store.db.execute(f"SELECT COUNT(*) FROM orders WHERE status IN ('pending','unknown','acknowledged') "  # noqa: S608 -- only ? placeholders
                                    f"AND portfolio_id IN ({','.join('?' for _ in ids)})", ids).fetchone()[0]
         if pending:
             raise ValueError("orders on the account are unresolved: let the monitor book them first")
@@ -397,6 +397,19 @@ def netting_conflict(store: Store, p: dict[str, Any], ticker: str, opening_side:
     return None
 
 
-__all__ = ["accounts", "account", "members", "register_paper", "register_kalshi", "register_polymarket_us",
-           "open_sub", "close_sub", "allocate", "move_lots", "book_reserve_difference", "summary",
-           "reserve_id", "venue_of"]
+__all__ = [
+    "account",
+    "accounts",
+    "allocate",
+    "book_reserve_difference",
+    "close_sub",
+    "members",
+    "move_lots",
+    "open_sub",
+    "register_kalshi",
+    "register_paper",
+    "register_polymarket_us",
+    "reserve_id",
+    "summary",
+    "venue_of",
+]
