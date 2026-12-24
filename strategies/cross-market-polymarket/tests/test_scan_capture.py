@@ -1,11 +1,10 @@
+from datetime import UTC, datetime
 from decimal import Decimal as D
-from datetime import datetime, timezone
 
 import pytest
-
 from scan_capture import measure
 from sum_check import kalshi_offer, polymarket_us_offer, price
-from tests.test_experiments import setup
+
 from tests.test_stream_book import feed, message
 
 
@@ -15,7 +14,7 @@ def test_scan_capture_preserves_decision_and_venue_reads(setup, monkeypatch, pro
     engine = build(create())
     if not profitable:
         engine.kalshi.asks = {"BOS": "0.70", "SAC": "0.70"}
-    now = datetime.now(timezone.utc).timestamp()
+    now = datetime.now(UTC).timestamp()
     monkeypatch.setattr("trader.time.time", lambda: now)
     calls = []
     for client, method in ((engine.kalshi, "market"), (engine.kalshi, "get"),
@@ -74,7 +73,7 @@ def test_blocked_and_failed_scans_do_not_reuse_prices(setup, monkeypatch):
 def test_diagnostic_failure_does_not_change_trade_decision(setup, monkeypatch):
     store, create, build = setup
     engine = build(create())
-    now = datetime.now(timezone.utc).timestamp()
+    now = datetime.now(UTC).timestamp()
     monkeypatch.setattr("trader.time.time", lambda: now)
     expected, _ = engine.price_pair()
     def fail(*args):

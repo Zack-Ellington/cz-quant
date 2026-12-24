@@ -1,6 +1,7 @@
 """Record scan prices using the execution pricer, without another market connection."""
 from collections.abc import Callable
 from decimal import Decimal
+
 from sum_check import Basket, Offer, price
 
 
