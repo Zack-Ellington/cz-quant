@@ -12,13 +12,15 @@ from __future__ import annotations
 import argparse
 import ast
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any
 
 import yaml
 
@@ -29,6 +31,9 @@ ALLOWED_EXCLUDES = {"tests", ".venv", "build", "dist"}
 REQUIRED_STEPS = ("uv sync --locked", "uv run pytest -q", "uv run basedpyright")
 LF_SUFFIXES = (".sh", ".service", ".timer")
 CZQUANT = "packages/czquant"
+RUFF_CONFIG = "ruff.toml"
+STRICT_MODES = {"standard", "strict", "recommended", "all"}
+STRICT_REPORTS = ("reportUnusedVariable", "reportUnusedImport", "reportUnnecessaryTypeIgnoreComment")
 
 RULES = {
     "CZ001": "every project is in the CI matrix, and every matrix entry is a project",
@@ -41,6 +46,8 @@ RULES = {
     "CZ008": "deploy scripts and units have LF line endings, kept by .gitattributes",
     "CZ009": "every lint/type suppression names its code and is allowlisted",
     "CZ010": "allowlist entries match exactly what is in the code",
+    "CZ011": "ruff has one config, ruff.toml at the root, and CI runs it",
+    "CZ012": "active projects keep the strict settings: basedpyright standard on tests too, deptry in CI",
 }
 
 
@@ -82,8 +89,15 @@ class Repo:
         return (f for f in self.files if f.endswith(".py"))
 
 
+def git() -> str:
+    path = shutil.which("git")
+    if path is None:
+        raise RuntimeError("git is not on PATH")
+    return path
+
+
 def tracked(root: Path) -> list[str]:
-    out = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout
+    out = subprocess.run([git(), "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout
     return [f for f in out.decode().split("\0") if f and (root / f).is_file()]
 
 
@@ -255,6 +269,53 @@ def check_code(repo: Repo) -> list[Problem]:
     return problems
 
 
+# -- CZ011 / CZ012: ruff and the strict bar for active projects --------------------------
+
+def ruff_excludes(repo: Repo) -> list[str]:
+    if RUFF_CONFIG not in repo.files:
+        return []
+    return [e.strip("/") for e in tomllib.loads(repo.text(RUFF_CONFIG)).get("extend-exclude", [])]
+
+
+def active_projects(repo: Repo) -> list[str]:
+    """Strategies and packages that ruff checks: not listed in ruff.toml's extend-exclude."""
+    excluded = ruff_excludes(repo)
+    return [p for p in repo.projects if p.startswith(("strategies/", "packages/"))
+            and not any(p == e or p.startswith(e + "/") for e in excluded)]
+
+
+def check_ruff_and_strict(repo: Repo) -> list[Problem]:
+    problems: list[Problem] = []
+    if RUFF_CONFIG not in repo.files:
+        problems.append(Problem("CZ011", RUFF_CONFIG, 0, "the repo-wide ruff config is missing"))
+    for f in repo.files:
+        name = PurePosixPath(f).name
+        if name in ("ruff.toml", ".ruff.toml") and f != RUFF_CONFIG:
+            problems.append(Problem("CZ011", f, 0, "a second ruff config; use the root ruff.toml"))
+        if name == "pyproject.toml" and "ruff" in tomllib.loads(repo.text(f)).get("tool", {}):
+            problems.append(Problem("CZ011", f, 0, "has [tool.ruff]; ruff is configured only in the root ruff.toml"))
+    workflow = repo.text(WORKFLOW) if WORKFLOW in repo.files or (repo.root / WORKFLOW).exists() else ""
+    if not re.search(r"run:\s*uvx ruff@[\w.]+ check \.\s*$", workflow, re.M):
+        problems.append(Problem("CZ011", WORKFLOW, 0, "CI must run `uvx ruff@<version> check .`"))
+    for p in active_projects(repo):
+        path = f"{p}/pyproject.toml"
+        data = tomllib.loads(repo.text(path))
+        cfg = data.get("tool", {}).get("basedpyright") or {}
+        if cfg.get("typeCheckingMode", "standard") not in STRICT_MODES:
+            problems.append(Problem("CZ012", path, 0, "active project: typeCheckingMode must be standard or stricter"))
+        if "tests" in [e.strip("/") for e in cfg.get("exclude") or []]:
+            problems.append(Problem("CZ012", path, 0, "active project: basedpyright must check tests/ too"))
+        for report in STRICT_REPORTS:
+            if cfg.get(report) != "error":
+                problems.append(Problem("CZ012", path, 0, f"active project: {report} must be \"error\""))
+        dev = " ".join(str(d) for d in data.get("dependency-groups", {}).get("dev", []))
+        if "deptry" not in dev:
+            problems.append(Problem("CZ012", path, 0, "active project: deptry must be a dev dependency"))
+        if f'"{p}"' not in workflow or "uv run deptry ." not in workflow:
+            problems.append(Problem("CZ012", WORKFLOW, 0, f"CI must run deptry for active project {p}"))
+    return problems
+
+
 # -- CZ008: line endings ------------------------------------------------------------------
 
 def check_line_endings(repo: Repo) -> list[Problem]:
@@ -327,7 +388,7 @@ def apply_allowlist(found: list[Problem], entries: list[dict[str, Any]]) -> list
 def run(root: Path, files: list[str] | None = None) -> list[Problem]:
     repo = Repo(root, files)
     found = (check_ci(repo) + check_projects(repo) + check_code(repo)
-             + check_line_endings(repo) + check_suppressions(repo))
+             + check_line_endings(repo) + check_suppressions(repo) + check_ruff_and_strict(repo))
     entries, bad = load_allowlist(repo)
     return sorted(set(bad + apply_allowlist(found, entries)))
 
@@ -341,7 +402,7 @@ def main(argv: list[str] | None = None) -> int:
         for code, text in RULES.items():
             print(f"{code}  {text}")
         return 0
-    root = args.root or Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
+    root = args.root or Path(subprocess.run([git(), "rev-parse", "--show-toplevel"], capture_output=True,
                                             text=True, check=True).stdout.strip())
     problems = run(root)
     for p in problems:

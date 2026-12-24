@@ -7,7 +7,9 @@ requires-python = ">=3.12"
 dependencies = [
     "czquant",
     # zoneinfo has no time zone database on Windows.
+    "httpx>=0.28.1",
     "tzdata>=2024.1",
+    "websockets>=17.4",
 ]
 
 [tool.uv]
@@ -20,15 +22,26 @@ link-mode = "copy"
 czquant = { path = "../../packages/czquant", editable = true }
 
 [dependency-groups]
-dev = ["pytest>=8", "basedpyright>=1.30"]
+dev = [
+    "pytest>=8",
+    "basedpyright>=1.30",
+    "deptry>=0.23",
+]
 
 [tool.basedpyright]
-typeCheckingMode = "basic"
+typeCheckingMode = "standard"
+reportUnusedVariable = "error"
+reportUnusedImport = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
 venvPath = "."
 venv = ".venv"
 include = [".", "../../scripts/cross-market-pairs"]
 extraPaths = ["../../scripts/cross-market-pairs"]
-exclude = ["tests", ".venv"]
+exclude = [".venv"]
 
 [tool.pytest.ini_options]
 pythonpath = [".", "../../scripts/cross-market-pairs"]
+
+[tool.deptry.per_rule_ignores]
+# zoneinfo reads tzdata at runtime on Windows; nothing imports it by name.
+DEP002 = ["tzdata"]

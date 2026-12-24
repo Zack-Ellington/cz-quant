@@ -15,6 +15,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: uv run --locked --project tools/czlint czlint
+  ruff:
+    steps:
+      - run: uvx ruff@0.17.8 check .
   tests:
     strategy:
       matrix:
@@ -24,8 +27,13 @@ jobs:
       - run: uv sync --locked
       - run: uv run pytest -q
       - run: uv run basedpyright
+      - if: contains(fromJSON('[{quoted}]'), matrix.project)
+        run: uv run deptry .
 """
-PYPROJECT = '[project]\nname = "x"\n\n[tool.basedpyright]\ntypeCheckingMode = "basic"\nexclude = ["tests", ".venv"]\n'
+PYPROJECT = ('[project]\nname = "x"\n\n[dependency-groups]\ndev = ["deptry"]\n\n[tool.basedpyright]\n'
+             'typeCheckingMode = "standard"\nexclude = [".venv"]\nreportUnusedVariable = "error"\n'
+             'reportUnusedImport = "error"\nreportUnnecessaryTypeIgnoreComment = "error"\n')
+RUFF = 'extend-exclude = ["research"]\n'
 ATTRS = "*.sh text eol=lf\n*.service text eol=lf\n*.timer text eol=lf\n"
 
 
@@ -38,7 +46,9 @@ def project(name: str, **files: str) -> dict[str, str]:
 def repo(tmp_path: Path, files: dict[str, str], matrix: list[str] | None = None, allow: str = "") -> list[str]:
     projects = sorted({f.rsplit("/pyproject.toml", 1)[0] for f in files if f.endswith("/pyproject.toml")})
     entries = "\n".join(f"          - {p}" for p in (projects if matrix is None else matrix))
-    files = {".github/workflows/broker.yml": WORKFLOW.format(entries=entries), ".gitattributes": ATTRS, **files}
+    quoted = ", ".join(f'"{p}"' for p in projects)
+    files = {".github/workflows/broker.yml": WORKFLOW.format(entries=entries, quoted=quoted),
+             ".gitattributes": ATTRS, "ruff.toml": RUFF, **files}
     if allow:
         files[czlint.ALLOWLIST] = allow
     for name, text in files.items():
@@ -67,15 +77,16 @@ def test_required_steps_and_lint_job(tmp_path: Path) -> None:
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text)
     (tmp_path / ".gitattributes").write_text(ATTRS)
-    found = [str(p) for p in czlint.run(tmp_path, [*files, ".gitattributes"])]
+    (tmp_path / "ruff.toml").write_text(RUFF)
+    found = [str(p) for p in czlint.run(tmp_path, [*files, ".gitattributes", "ruff.toml"])]
     assert any("uv sync --locked" in p for p in found)
     assert any("continue on error" in p for p in found)
     assert any("no job runs czlint" in p for p in found)
 
 
 def test_basedpyright_cannot_be_narrowed(tmp_path: Path) -> None:
-    files = project("strategies/a")
-    files["strategies/a/pyproject.toml"] = (
+    files = project("research/a")
+    files["research/a/pyproject.toml"] = (
         '[tool.basedpyright]\ntypeCheckingMode = "off"\ninclude = ["src/one.py"]\n'
         'extraPaths = ["../b"]\nexclude = ["src"]\nreportAttributeAccessIssue = false\n')
     found = repo(tmp_path, files)
@@ -83,7 +94,7 @@ def test_basedpyright_cannot_be_narrowed(tmp_path: Path) -> None:
 
 
 def test_missing_section_lock_and_tests(tmp_path: Path) -> None:
-    found = repo(tmp_path, {"strategies/a/pyproject.toml": "[project]\nname='a'\n"})
+    found = repo(tmp_path, {"research/a/pyproject.toml": "[project]\nname='a'\n"})
     assert sorted(rules(found)) == ["CZ003", "CZ004", "CZ004"]
 
 
@@ -140,3 +151,21 @@ def test_allowlist_entries_need_reason_and_known_rule(tmp_path: Path) -> None:
 def test_rules_listing(capsys) -> None:
     assert czlint.main(["--rules"]) == 0
     assert "CZ001" in capsys.readouterr().out
+
+
+def test_one_ruff_config_and_ci_runs_it(tmp_path: Path) -> None:
+    files = project("strategies/a")
+    files["strategies/a/pyproject.toml"] += "\n[tool.ruff]\nline-length = 200\n"
+    files["strategies/a/ruff.toml"] = ""
+    found = repo(tmp_path, files)
+    assert rules(found) == ["CZ011", "CZ011"]
+
+
+def test_active_projects_keep_the_strict_bar(tmp_path: Path) -> None:
+    weak = '[tool.basedpyright]\ntypeCheckingMode = "basic"\nexclude = ["tests", ".venv"]\n'
+    files = {**project("strategies/a"), **project("research/r")}
+    files["strategies/a/pyproject.toml"] = weak
+    files["research/r/pyproject.toml"] = weak  # excluded from ruff, so not active
+    found = repo(tmp_path, files)
+    assert all(p.startswith("strategies/a/") for p in found if "CZ012" in p)
+    assert sum("CZ012" in p for p in found) == 6

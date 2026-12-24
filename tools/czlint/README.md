@@ -20,6 +20,11 @@ uv run --project tools/czlint czlint --rules  # list the rules
 | CZ008 | `.sh`, `.service` and `.timer` files have LF endings, and `.gitattributes` keeps them that way. |
 | CZ009 | Every `noqa`, `type: ignore` and `pyright: ignore` names its code and is allowlisted. |
 | CZ010 | Allowlist entries are complete and match the code exactly. |
+| CZ011 | ruff has one config, the root `ruff.toml`; no project adds `[tool.ruff]` or its own ruff file; CI runs `uvx ruff@<version> check .`. |
+| CZ012 | Active projects (strategies and packages that `ruff.toml` doesn't exclude) keep basedpyright at `standard` or stricter with tests checked, the unused-code reports as errors, deptry as a dev dependency, and deptry in CI. |
+
+A project becomes inactive only by being listed in `ruff.toml`'s `extend-exclude`, which
+shows in the diff. Removing it from that list makes CZ012 apply in full.
 
 ## Exceptions
 

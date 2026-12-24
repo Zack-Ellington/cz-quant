@@ -7,10 +7,12 @@ only through `allocate`; a retired portfolio releases its cash back to the accou
 where the next portfolio mapped there opens with it.
 """
 from __future__ import annotations
+
 import json
 import uuid
 from decimal import Decimal
 from typing import Any
+
 from .accounting import portfolio_state, venue_of
 from .broker import PRIMARY, scope
 from .store import Store, decimal, encode, utc
