@@ -36,11 +36,13 @@ LIMITS = {KALSHI: Limiter(12)}
 
 def get(base: str, path: str, params: dict | list | None = None) -> Any:
     url = base + path + ("?" + urllib.parse.urlencode(params, doseq=True) if params else "")
+    if not url.startswith("https://"):
+        raise ValueError(f"refusing non-https URL {url}")
     for attempt in range(6):
         LIMITS[base].wait()
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "research", "Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=60) as r:
+            req = urllib.request.Request(url, headers={"User-Agent": "research", "Accept": "application/json"})  # noqa: S310 -- https only, checked above
+            with urllib.request.urlopen(req, timeout=60) as r:  # noqa: S310 -- https only, checked above
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             if e.code == 404:

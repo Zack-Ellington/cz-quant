@@ -1,11 +1,12 @@
 import asyncio
 import json
 from decimal import Decimal
+from typing import Any
 
-from czquant import Store
 import paper_ws
-from paper_ws import Quote
 import unwind
+from czquant import Store
+from paper_ws import Quote
 from unwind import UnwindConfig, UnwindEngine, unwind_orders
 
 
@@ -77,13 +78,15 @@ def test_pricing_nets_the_depth_the_paper_venue_already_gave_us(tmp_path, monkey
     # baskets on depth the venue would refuse.
     store, engine = _engine(tmp_path, monkeypatch)
     engine.store.snapshot("T", yes=[(0.40, 50)], no=[(0.55, 100)])  # YES ask 0.45 x 100
-    assert engine.store.book("T").yes_asks == [(0.45, 100)]
+    book = engine.store.book("T")
+    assert book is not None and book.yes_asks == [(0.45, 100)]
     store.db.execute("""CREATE TABLE consumed (portfolio TEXT, market TEXT, side TEXT, price TEXT,
                         quantity TEXT, absent_since REAL, PRIMARY KEY(portfolio,market,side,price))""")
     store.db.execute("INSERT INTO consumed VALUES ('unwind','T','no','0.55','70',NULL)")
     store.db.execute("INSERT INTO consumed VALUES ('other','T','no','0.55','30',NULL)")
     engine._resume()
-    assert engine.store.book("T").yes_asks == [(0.45, 30)]
+    book = engine.store.book("T")
+    assert book is not None and book.yes_asks == [(0.45, 30)]
 
 
 def test_each_gap_records_how_long_it_lasted(tmp_path, monkeypatch):
@@ -104,8 +107,8 @@ def test_each_gap_records_how_long_it_lasted(tmp_path, monkeypatch):
 def test_quiet_streamed_books_stay_current_until_the_stream_drops(monkeypatch):
     # Dec 15 websocket smoke run: books_fresh fell from 4,581 to 1,715 within two minutes
     # because quiet markets send no messages, so their legs were refused as stale.
-    from feeds import OrderBookStore
     import feeds
+    from feeds import OrderBookStore
     now = [1000.0]
     monkeypatch.setattr(feeds.time, "time", lambda: now[0])
     store = OrderBookStore()
@@ -168,7 +171,7 @@ def test_a_refused_leg_neither_stops_the_trader_nor_hides_the_other_sales(tmp_pa
 def test_fractional_fills_are_sold_back_exactly(tmp_path, monkeypatch):
     # Dec 15: 0.91 of 31 sold was counted as 0, so the next try asked for 31 with 30.09 held.
     # A 0.77 fill was later rounded up to 1 and took 0.23 from a complete set.
-    store, engine = _engine(tmp_path, monkeypatch)
+    _store, engine = _engine(tmp_path, monkeypatch)
     held = {"B": Decimal(31), "C": Decimal("49.77")}
     sent = _repair(engine, monkeypatch, held,
                    lambda t, attempt, n: Decimal("0.91") if (t, attempt) == ("B", 1) else n,
@@ -196,7 +199,7 @@ class _Socket:
 def _feed(wanted):
     from feeds import KalshiWSFeed, OrderBookStore
     feed = KalshiWSFeed(OrderBookStore(), credentials=("id", "key"))
-    feed._ws, feed.store.stream_since = _Socket(), 0.0
+    feed._ws, feed.store.stream_since = _Socket(), 0.0  # pyright: ignore[reportAttributeAccessIssue]
     feed.set_tickers(wanted)
     return feed
 
@@ -223,15 +226,17 @@ def test_adding_markets_is_not_a_gap_and_a_real_gap_renews_every_market():
 
     assert feed.handle(_book("orderbook_delta", 5, "A", side="yes", price_dollars="0.4000", delta_fp="1.00")) == 1
     asyncio.run(feed._resubscribe(1))
-    assert feed._ws.sent[-2]["params"] == {"sids": [1]}
-    assert feed._ws.sent[-1]["params"]["market_tickers"] == ["A", "B"]
+    ws: Any = feed._ws
+    assert ws.sent[-2]["params"] == {"sids": [1]}
+    assert ws.sent[-1]["params"]["market_tickers"] == ["A", "B"]
     assert feed.store.age("A") == feed.store.age("B") == float("inf")  # not tradable until renewed
     # Late messages from the cancelled sid do not bring back a partial book.
     assert feed.handle(_book("orderbook_delta", 6, "A", side="yes", price_dollars="0.4000", delta_fp="1.00")) is None
     assert feed.handle(json.dumps({"type": "unsubscribed", "id": 3, "sid": 1, "seq": 7})) is None
     assert feed.store.age("A") == float("inf")
     feed.handle(json.dumps({"type": "subscribed", "id": 4, "msg": {"channel": "orderbook_delta", "sid": 2}}))
-    feed.handle(_snap(1, "A", 2)), feed.handle(_snap(2, "B", 2))
+    feed.handle(_snap(1, "A", 2))
+    feed.handle(_snap(2, "B", 2))
     assert feed.store.age("A") == feed.store.age("B") == 0 and feed.gaps == 1
 
 
@@ -283,7 +288,9 @@ def test_tops_follow_every_change_and_only_moves_are_flagged():
     b = LocalBook()
     b.snapshot([(0.40, 5), (0.39, 5)], [(0.50, 5)])
     b.moved = False
-    b.apply_delta("yes", 0.39, 5), b.apply_delta("yes", 0.40, -1), b.apply_delta("no", 0.45, 5)
+    b.apply_delta("yes", 0.39, 5)
+    b.apply_delta("yes", 0.40, -1)
+    b.apply_delta("no", 0.45, 5)
     assert (b.top_yes, b.top_no, b.moved) == (0.40, 0.50, False)
     b.apply_delta("yes", 0.40, -4)
     assert (b.top_yes, b.moved) == (0.39, True)
@@ -322,7 +329,7 @@ def test_a_gap_left_by_a_half_received_sweep_is_not_traded(tmp_path, monkeypatch
     # Dec 16 20:43: a sweep took both players' quotes 4 ms apart; the trader saw the first leg
     # move, re-checked on the same books and sent orders for a quote that was already gone.
     import time
-    store, engine, sent = _two_legs(tmp_path, monkeypatch)
+    _store, engine, sent = _two_legs(tmp_path, monkeypatch)
 
     async def go():
         now = time.time()
@@ -383,7 +390,8 @@ def test_leg_threads_are_ready_before_the_first_basket(tmp_path, monkeypatch):
     monkeypatch.setattr(paper_ws, "Broker", lambda *a, **k: opened.append(1) or real(*a, **k))
     engine._warm_legs()
     assert len(opened) == paper_ws.LEG_WORKERS + 1  # and the basket recorder
-    engine._leg_pool.submit(engine._leg_broker).result(), engine._recorder.submit(engine._leg_broker).result()
+    engine._leg_pool.submit(engine._leg_broker).result()
+    engine._recorder.submit(engine._leg_broker).result()
     assert len(opened) == paper_ws.LEG_WORKERS + 1
 
 
@@ -402,6 +410,7 @@ class _Rest:
         return {"ticker": ticker, "status": self.status, "series_ticker": "S"}
 
     def get(self, path, params=None):
+        assert params is not None
         self.calls.append((path, params["tickers"]))
         return {"markets": [{"ticker": t, "status": self.status, "series_ticker": "S"} for t in params["tickers"].split(",")]}
 
@@ -454,6 +463,7 @@ def test_a_closed_market_never_fills(tmp_path, monkeypatch):
 
 def test_fills_use_rest_whenever_the_stream_cannot_be_trusted(monkeypatch):
     import time
+
     import stream_venue
     from feeds import OrderBookStore
     monkeypatch.setattr(stream_venue, "CATCH_UP_SECONDS", 0.01)
@@ -503,7 +513,7 @@ def test_results_for_no_contracts_and_full_sell_backs():
 
 
 def test_a_complete_basket_that_really_loses_still_halts(tmp_path, monkeypatch):
-    store, engine = _engine(tmp_path, monkeypatch)
+    _store, engine = _engine(tmp_path, monkeypatch)
     context = {"trade_id": "x", "intended_legs": [{"ticker": "A", "contract": "YES", "qty": 5}]}
     rows = [_tx("x", "fill", "-3", "A", "yes", "5", "0.6"), _tx("x", "settlement", "0", "A", "yes", "-5", "0")]
     for row in rows:
@@ -575,6 +585,7 @@ def test_a_refused_basket_sends_nothing(tmp_path, monkeypatch):
 
 def test_default_exclusion_skips_live_game_series_only():
     import re
+
     from paper_ws import EXCLUDE_SERIES
     for s in ("KXATPMATCH", "KXWTAMATCH", "KXCS2MAP", "KXDOTA2GAME", "KXEPLGAME", "KXNBAGAME", "KXNFLGAME", "KXMLBGAME"):
         assert re.search(EXCLUDE_SERIES, s), s
@@ -676,7 +687,7 @@ def _live_engine(tmp_path, monkeypatch, api, dry_run=False):
 
 def test_live_mode_needs_a_live_pool_and_paper_a_paper_pool(tmp_path, monkeypatch):
     import pytest
-    store, _ = _engine(tmp_path / "p", monkeypatch)
+    _store, _ = _engine(tmp_path / "p", monkeypatch)
     with pytest.raises(ValueError, match="live pool"):
         UnwindEngine(UnwindConfig(live=True))
     with pytest.raises(ValueError, match="requires live"):
@@ -740,7 +751,9 @@ def test_order_prices_use_kalshi_dollar_precision():
 def test_a_refused_live_leg_sells_back_the_filled_one(tmp_path, monkeypatch):
     """2026-12-21 04:18: Kalshi refused one leg (400) after the other filled; the trader
     crashed holding the filled leg. A definite refusal now counts as zero filled and unwinds."""
-    import time, httpx
+    import time
+
+    import httpx
 
     class Refuses(_LiveApi):
         def create_order(self, order):
@@ -751,7 +764,7 @@ def test_a_refused_live_leg_sells_back_the_filled_one(tmp_path, monkeypatch):
             return super().create_order(order)
 
     api = Refuses()
-    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    _store, engine = _live_engine(tmp_path, monkeypatch, api)
     for k, v in {"latency": 0.0, "min_net": 0.1, "max_apr": None, "min_gap_age": 0.0, "max_feed_lag": 1e12,
                  "confirm_seconds": 0, "bankroll": 100.0}.items():
         setattr(engine.cfg, k, v)
@@ -780,6 +793,7 @@ def _lot(market, qty, cost, trade="T1", side="yes", trade_side="long", legs=("A"
 
 def test_stranded_finds_one_sided_legs_per_trade():
     from decimal import Decimal
+
     from unwind import stranded, stranded_orders
     # Tonight's case: leg A filled 20 at 0.77 (+fee), leg B never filled.
     lots = {"1": _lot("A", 20, 15.648)}
@@ -824,7 +838,7 @@ def test_reconcile_sells_back_stranded_legs_but_not_held_or_recent_trades(tmp_pa
 def test_reconcile_never_sells_more_than_the_pool_holds(tmp_path, monkeypatch):
     from types import SimpleNamespace
     api = _LiveApi()
-    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    _store, engine = _live_engine(tmp_path, monkeypatch, api)
     monkeypatch.setattr(engine.broker, "state", lambda: SimpleNamespace(lots={"1": _lot("A", 20, 15.648)}))
     monkeypatch.setattr(engine, "_held", lambda order: 0)  # e.g. a sell is already pending
     asyncio.run(engine.reconcile())
@@ -834,7 +848,7 @@ def test_reconcile_never_sells_more_than_the_pool_holds(tmp_path, monkeypatch):
 def test_a_one_sided_basket_sold_back_by_hand_does_not_halt(tmp_path, monkeypatch):
     """2026-12-21: one leg of two filled, the user sold it on Kalshi. The sale's context has
     only the trade ID; it must not hide the basket's legs and make it look complete/unknown."""
-    store, engine = _engine(tmp_path, monkeypatch)
+    _store, engine = _engine(tmp_path, monkeypatch)
     basket = {"trade_id": "y", "side": "long", "intended_legs": [{"ticker": "A", "contract": "YES", "qty": 20},
                                                                   {"ticker": "B", "contract": "YES", "qty": 20}]}
     rows = [_tx("y", "fill", "-15.648", "A", "yes", "20", "0.77"), _tx("y", "fill", "13.6033", "A", "yes", "-20", "0.69")]
@@ -846,7 +860,7 @@ def test_a_one_sided_basket_sold_back_by_hand_does_not_halt(tmp_path, monkeypatc
 
 
 def test_a_reported_loss_does_not_halt_again_after_its_halt_is_cleared(tmp_path, monkeypatch):
-    store, engine = _engine(tmp_path, monkeypatch)
+    _store, engine = _engine(tmp_path, monkeypatch)
     context = {"trade_id": "x", "intended_legs": [{"ticker": "A", "contract": "YES", "qty": 5}]}
     rows = [_tx("x", "fill", "-3", "A", "yes", "5", "0.6"), _tx("x", "settlement", "0", "A", "yes", "-5", "0")]
     for row in rows:

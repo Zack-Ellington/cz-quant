@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 EXHAUSTIVE, GAP, NOT_EXHAUSTIVE, RISKY, UNKNOWN = "EXHAUSTIVE", "GAP", "NOT_EXHAUSTIVE", "RISKY", "UNKNOWN"
 
@@ -136,7 +136,7 @@ def classify(event: dict, now: datetime | None = None) -> tuple[str, str]:
     if _PARTY.search(rules):
         return RISKY, "party or sworn-in legs: a third party or vacancy loses every leg"
 
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     exp = max((m.get("latest_expiration_time") or m.get("close_time") or "" for m in markets), default="")
     if exp:
         years = (datetime.fromisoformat(exp.replace("Z", "+00:00")) - now).days / 365
