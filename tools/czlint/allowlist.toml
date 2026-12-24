@@ -1,0 +1,201 @@
+# Every exception to a czlint rule. Each change here shows in a PR diff: review it like code.
+# count must equal the number of findings exactly, so a new finding and a fixed one both fail.
+# Fields: rule, path, key (CZ009 only), count, reason, owner, added.
+
+[[allow]]
+rule = "CZ001"
+path = "research/kalshi-calibration"
+count = 1
+reason = "Tests pass, but basedpyright reports 9 errors (scipy TtestResult stubs, Optional handling). Add to CI once they are fixed."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ001"
+path = "strategies/_template"
+count = 1
+reason = "The template is copied, not run, and deliberately has no uv.lock (see .gitignore), so `uv sync --locked` cannot run in CI."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ001"
+path = "strategies/wcbb-favorites"
+count = 1
+reason = "Tests pass, but basedpyright reports 19 errors (str vs Decimal arguments). Add to CI once they are fixed."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ003"
+path = "research/kalshi-calibration/pyproject.toml"
+count = 1
+reason = "Not type-checked yet: 9 basedpyright errors to fix first (see CZ001)."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ003"
+path = "strategies/2026-midterm-dependence-arbitrage/pyproject.toml"
+count = 1
+reason = "Only trading.py is checked; the whole project has 32 basedpyright errors. Widen once fixed."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ003"
+path = "strategies/2026-midterm-prediction-arbitrage/pyproject.toml"
+count = 1
+reason = "Only trading.py is checked; the whole project has 23 basedpyright errors. Widen once fixed."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ003"
+path = "strategies/cross-market-polymarket/pyproject.toml"
+count = 2
+reason = "Imports its own pair-preparation tools from scripts/cross-market-pairs (design principle 8 keeps preprocessing separate). Make that folder a project or copy the code in."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ003"
+path = "strategies/wcbb-favorites/pyproject.toml"
+count = 1
+reason = "Not type-checked yet: 19 basedpyright errors to fix first (see CZ001)."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ004"
+path = "strategies/_template"
+count = 2
+reason = "The template has no uv.lock by design (see .gitignore); a copied strategy adds its lock and tests."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "packages/czquant/src/czquant/polymarket_us.py"
+key = "type:operator"
+count = 1
+reason = "The checker can't see that amount() returns a Decimal here."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "packages/czquant/tests/test_polymarket_us.py"
+key = "type:method-assign"
+count = 1
+reason = "The test swaps a method on one instance to fake an unauthenticated client."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "research/kalshi-calibration/scripts/spread.py"
+key = "noqa:E402"
+count = 1
+reason = "The import follows a sys.path insert or other module-level setup."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "research/kalshi-calibration/src/calibration/pull.py"
+key = "noqa:BLE001"
+count = 1
+reason = "The bulk download keeps going past any single failure and reports at the end."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "strategies/2026-midterm-dependence-arbitrage/src/strategy/checks.py"
+key = "noqa:E731"
+count = 2
+reason = "A small inline lambda kept for readability in a table of checks."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "strategies/2026-midterm-dependence-arbitrage/tests/conftest.py"
+key = "noqa:E402"
+count = 1
+reason = "The import follows a sys.path insert or other module-level setup."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "strategies/2026-midterm-prediction-arbitrage/src/strategy/checks.py"
+key = "noqa:E731"
+count = 2
+reason = "A small inline lambda kept for readability in a table of checks."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "strategies/2026-midterm-prediction-arbitrage/tests/conftest.py"
+key = "noqa:E402"
+count = 1
+reason = "The import follows a sys.path insert or other module-level setup."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "strategies/cross-market-polymarket/tests/test_hot_path.py"
+key = "noqa:F401"
+count = 1
+reason = "The import is for its side effect."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "strategies/kalshi-sum-check-unwind/tests/test_settle_due.py"
+key = "noqa:E402"
+count = 1
+reason = "The import follows a sys.path insert or other module-level setup."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "strategies/kalshi-sum-check-unwind/unwind.py"
+key = "noqa:E402"
+count = 1
+reason = "The import follows a sys.path insert or other module-level setup."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "strategies/kalshi_sum_check/tests/test_classifier.py"
+key = "noqa:E402"
+count = 1
+reason = "The import follows a sys.path insert or other module-level setup."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "strategies/kalshi_sum_check/tests/test_paper.py"
+key = "noqa:E402"
+count = 3
+reason = "The import follows a sys.path insert or other module-level setup."
+owner = "Zack-Ellington"
+added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "strategies/kalshi_sum_check/tests/test_sum_check.py"
+key = "noqa:E402"
+count = 2
+reason = "The import follows a sys.path insert or other module-level setup."
+owner = "Zack-Ellington"
+added = "2026-12-24"

@@ -1,6 +1,15 @@
 name: Broker and strategy validation
 on: [push, pull_request]
 jobs:
+  czlint:
+    # Repository rules (tools/czlint). Exceptions live only in tools/czlint/allowlist.toml.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+      - run: uv run --locked --project tools/czlint czlint
   tests:
     runs-on: ubuntu-latest
     strategy:
@@ -13,6 +22,7 @@ jobs:
           - strategies/kalshi-sum-check-unwind
           - strategies/kalshi-sum-check-retry
           - research/draftkings
+          - tools/czlint
           - strategies/cross-market-polymarket
           - strategies/2026-midterm-prediction-arbitrage
           - strategies/2026-midterm-dependence-arbitrage

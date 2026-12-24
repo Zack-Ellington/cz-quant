@@ -125,7 +125,7 @@ class UnwindEngine(Engine):
 
     def _held(self, order: dict) -> Decimal:
         """Contracts this pool can still close on the order's side (reduce-only limit)."""
-        return self.broker._closing_quantity(order)
+        return self.broker.closing_quantity(order)
 
     def _extra_tasks(self) -> list:
         return [self.reconcile_loop()] if self.cfg.reconcile_every > 0 else []

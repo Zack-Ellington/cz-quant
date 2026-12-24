@@ -1,0 +1,31 @@
+[project]
+name = "czlint"
+version = "0.1.0"
+description = "Repository rules from AGENTS.md and docs/design-principles.md, checked statically."
+requires-python = ">=3.12"
+dependencies = ["pyyaml>=6"]
+
+[project.scripts]
+czlint = "czlint:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "basedpyright>=1.30", "types-pyyaml"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["czlint.py"]
+
+[tool.uv]
+link-mode = "copy"
+
+[tool.basedpyright]
+typeCheckingMode = "basic"
+venvPath = "."
+venv = ".venv"
+exclude = ["tests", ".venv"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

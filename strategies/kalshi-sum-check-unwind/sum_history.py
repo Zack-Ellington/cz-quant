@@ -25,13 +25,11 @@ import concurrent.futures as cf
 import json
 import random
 import statistics
-import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cross-market-polymarket"))
-from history_study import KALSHI, dollars, get, kalshi_markets, ts  # noqa: E402
+from kalshi_history import KALSHI, dollars, get, kalshi_markets, ts
 
 SINCE = datetime(2025, 12, 18, tzinfo=timezone.utc)
 UNTIL = datetime(2026, 12, 18, tzinfo=timezone.utc)

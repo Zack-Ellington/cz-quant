@@ -125,6 +125,11 @@ uv run pytest -q
 uv run basedpyright
 ```
 
+A separate `czlint` job checks the repository rules (CI coverage, type-check scope,
+imports between projects, czquant's private interface, line endings, suppressions); see
+[tools/czlint](tools/czlint/README.md). Run `uv run --project tools/czlint czlint` before
+pushing. Its only exceptions are entries in `tools/czlint/allowlist.toml`, each with a reason.
+
 Run the same three commands locally, from each project directory your change
 touches, before every push. A project is any directory with its own
 `pyproject.toml` (`packages/czquant`, each `strategies/*`, `scripts/cross-market-monitor`,
