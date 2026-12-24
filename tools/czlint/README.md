@@ -1,0 +1,35 @@
+# czlint
+
+Static checks for the repository rules in [AGENTS.md](../../AGENTS.md) and
+[docs/design-principles.md](../../docs/design-principles.md). CI runs it on every push and PR.
+
+```
+uv run --project tools/czlint czlint          # check the repo (exit 1 on any problem)
+uv run --project tools/czlint czlint --rules  # list the rules
+```
+
+| Rule | Checks |
+|---|---|
+| CZ001 | Every project (a folder with a `pyproject.toml`) is in the CI matrix, and every matrix entry is a project. |
+| CZ002 | CI runs `uv sync --locked`, `pytest` and `basedpyright` per project and a czlint job, on pull requests, without `continue-on-error`. |
+| CZ003 | A project's `[tool.basedpyright]` exists and doesn't narrow `include`, point `include`/`extraPaths` outside the project, exclude more than tests/.venv/build/dist, drop below `basic`, or switch a `report*` check off. |
+| CZ004 | Every project commits a `uv.lock` and has a `tests/` folder. |
+| CZ005 | A project never imports a module that only another project defines (design principle 3). A project's own copy of a module is fine. |
+| CZ006 | `sys.path` edits never name another project's folder. |
+| CZ007 | Code outside czquant uses only its public interface: no `broker._x`, no `from czquant... import _x`, no `czquant.mod._x`. |
+| CZ008 | `.sh`, `.service` and `.timer` files have LF endings, and `.gitattributes` keeps them that way. |
+| CZ009 | Every `noqa`, `type: ignore` and `pyright: ignore` names its code and is allowlisted. |
+| CZ010 | Allowlist entries are complete and match the code exactly. |
+
+## Exceptions
+
+There is no inline way to silence a czlint rule. Every exception is an entry in
+[allowlist.toml](allowlist.toml) with a reason, owner and date, and a `count` that must equal
+the number of findings exactly. A new finding in an allowlisted file fails, and so does a
+fixed one until its entry is updated, so the list can't drift.
+
+## What makes it binding
+
+czlint only blocks merges when `main` requires the `czlint` and `tests` checks to pass
+(GitHub branch protection, with "include administrators"). Without that, CI reports
+problems but doesn't stop a merge.
