@@ -174,20 +174,21 @@ class Archive:
             raise ValueError("incomplete Kalshi universe archive")
 
 
-def _manifest(path: Path) -> Row:
+def _manifest(path: Path) -> tuple[Row, bytes]:
     try:
-        meta = json.loads((path / "universe.json").read_bytes())
+        payload = (path / "universe.json").read_bytes()
+        meta = json.loads(payload)
     except OSError as exc:
         raise ValueError("missing Kalshi universe manifest") from exc
     if not isinstance(meta, dict):
         raise ValueError("invalid Kalshi universe manifest")
-    return meta
+    return meta, payload
 
 
 def rows(path: Path, *, manifest: Row | None = None) -> Iterator[Row]:
     """Replay the sealed prefix from its initial catalog. Exhaust to verify checksums, or preflight with archive_info."""
     path = Path(path)
-    meta = _manifest(path) if manifest is None else dict(manifest)
+    meta = _manifest(path)[0] if manifest is None else dict(manifest)
     if meta.pop("manifest_sha256", None) != _seal(meta) or meta.get("version") != 1:
         raise ValueError("invalid Kalshi universe manifest seal")
     if type(meta.get("complete")) is not bool or not isinstance(meta.get("segments"), list) or not meta["segments"]:
@@ -212,9 +213,34 @@ def rows(path: Path, *, manifest: Row | None = None) -> Iterator[Row]:
         raise ValueError("damaged or incomplete Kalshi universe archive") from exc
 
 
-def archive_info(path: Path) -> Row:
-    """Verify a frozen prefix. Complete is true only for a cleanly ended recording."""
-    meta = _manifest(Path(path))
+def _verified_manifest(path: Path) -> tuple[Row, bytes]:
+    meta, payload = _manifest(path)
     for _ in rows(path, manifest=meta):
         pass
+    return meta, payload
+
+
+def archive_info(path: Path) -> Row:
+    """Verify a frozen prefix. Complete is true only for a cleanly ended recording."""
+    return _verified_manifest(Path(path))[0]
+
+
+def freeze(path: Path, output: Path) -> Row:
+    """Pin the verified prefix in a new directory. Sealed segments on one filesystem share immutable data."""
+    meta, payload = _verified_manifest(path)
+    output.mkdir()
+    for index in range(1, len(meta["segments"]) + 1):
+        source = path / f"{index:06d}.jsonl.gz"
+        target = output / source.name
+        try:
+            os.link(source, target)
+        except OSError:
+            with source.open("rb") as src, target.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+    with (output / "universe.json").open("xb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
     return meta

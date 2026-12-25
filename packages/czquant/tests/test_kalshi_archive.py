@@ -2,10 +2,11 @@
 
 import gzip
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
-from czquant.kalshi_archive import Archive, archive_info, rows
+from czquant.kalshi_archive import Archive, archive_info, freeze, rows
 
 
 def archive(path, **kwargs):
@@ -60,6 +61,47 @@ def test_interrupt_preserves_prefix_but_never_claims_completion(tmp_path):
     assert list(rows(path)) == [CATALOG, SNAP, READY, DELTA]
     with pytest.raises(ValueError, match="closed"):
         writer.write(BEAT)
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_freeze_pins_manifest_even_if_writer_rotates_during_link(tmp_path, monkeypatch, copy):
+    source, frozen = tmp_path / "session", tmp_path / "frozen"
+    link = os.link
+    with archive(source) as writer:
+        for row in (CATALOG, SNAP, READY, DELTA):
+            writer.write(row)
+        prefix = (source / "universe.json").read_bytes()
+
+        def rotate(src, dst):
+            writer.write(BEAT)
+            if copy:
+                raise OSError("different filesystems")
+            link(src, dst)
+
+        monkeypatch.setattr(os, "link", rotate)
+        info = freeze(source, frozen)
+    assert archive_info(frozen) == info == json.loads(prefix)
+    assert (frozen / "universe.json").read_bytes() == prefix
+    assert list(rows(frozen)) == [CATALOG, SNAP, READY]
+    assert not (frozen / "000002.jsonl.gz").exists()
+    assert (frozen / "000001.jsonl.gz").samefile(source / "000001.jsonl.gz") is not copy
+    assert archive_info(source)["count"] == 5
+    with pytest.raises(FileExistsError):
+        freeze(source, frozen)
+    assert archive_info(frozen) == info
+
+
+def test_freeze_requires_a_verified_prefix(tmp_path):
+    source, frozen = tmp_path / "session", tmp_path / "frozen"
+    with archive(source) as writer:
+        for row in (CATALOG, SNAP, READY):
+            writer.write(row)
+        with pytest.raises(ValueError, match="missing"):
+            freeze(source, frozen)
+    (source / "000001.jsonl.gz").write_bytes(b"truncated")
+    with pytest.raises(ValueError, match="damaged"):
+        freeze(source, frozen)
+    assert not frozen.exists()
 
 
 def test_sequenced_ack_is_not_an_opening_snapshot(tmp_path):
