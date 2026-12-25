@@ -159,7 +159,7 @@ def portfolio_state(store: Any, portfolio: str) -> State:
                 store.state_cache.pop(portfolio, None)  # partly applied: never reuse it
                 raise
             store.state_cache[portfolio] = (max(e["sequence"] for e in new),
-                                            max(latest, max(e["effective_at"] for e in new)), state)
+                                            max(latest, *(e["effective_at"] for e in new)), state)
             return state
     events = store.events(portfolio, kinds=ECONOMIC, observations=ECONOMIC_OBSERVATIONS)
     state = replay(events)

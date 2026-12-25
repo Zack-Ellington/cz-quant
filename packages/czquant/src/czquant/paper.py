@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
+from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 from typing import Any
 
+from .book import levels
 from .broker import Broker, execution_summary
 from .store import decimal, utc
-
-
-from .book import levels
 
 
 class Paper:

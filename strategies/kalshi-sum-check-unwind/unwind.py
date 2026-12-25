@@ -20,12 +20,10 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-
-from paper_ws import Config, Engine, Quote, leg_cost, log, main as run_main
-
-from czquant.basket import (CENT, SUB_CENT, count_str as _count, reconcile_lots, sell_floor as _limit,  # noqa: F401
-                            stranded, stranded_orders, unwind, unwind_orders)
-from pricing import price_str  # noqa: E402,F401
+from czquant.basket import count_str as _count
+from czquant.basket import reconcile_lots, unwind
+from paper_ws import Config, Engine, Quote, log
+from paper_ws import main as run_main
 
 
 @dataclass
@@ -45,7 +43,7 @@ class UnwindEngine(Engine):
 
     def _held(self, order: dict) -> Decimal:
         """Contracts this pool can still close on the order's side (reduce-only limit)."""
-        return self.broker._closing_quantity(order)
+        return self.broker.closing_quantity(order)
 
     def _extra_tasks(self) -> list:
         return [self.reconcile_loop()] if self.cfg.reconcile_every > 0 else []

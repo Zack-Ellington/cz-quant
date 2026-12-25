@@ -1,19 +1,18 @@
 """The dashboard's numbers follow the report's valuation; it reads only the store."""
 import asyncio
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 
 import pytest
-
 from czquant import Store
-from czquant.store import encode
 from czquant.dashboard import Ledger
 from czquant.report import compare
+from czquant.store import encode
 
 
 def iso(seconds_ago=0.0):
-    return (datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)).isoformat()
+    return (datetime.now(UTC) - timedelta(seconds=seconds_ago)).isoformat()
 
 
 def book(bid, ask, depth="100"):
@@ -72,7 +71,7 @@ def test_the_current_point_matches_the_offline_report(tmp_path):
     ledger = Ledger(store)
     ledger.backfill()
     point = {r["id"]: r for r in ledger.tick()["portfolios"]}["sum-low"]["now"]
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     _, curves = compare(store, now, now)  # the report at one instant, after every fixture record
     last = [r for r in curves if r["portfolio"] == "sum-low"][-1]
     assert last["equity"] == point["equity"] and last["realized"] == point["realized"]
@@ -128,6 +127,7 @@ def test_server_serves_the_page_and_streams_snapshot_then_ticks(tmp_path):
 
     async def scenario():
         server = asyncio.create_task(dashboard.serve(str(tmp_path), "127.0.0.1", 8799, interval=0.2, step=60))
+        page = None
         for _ in range(50):
             await asyncio.sleep(0.1)
             try:
@@ -136,7 +136,7 @@ def test_server_serves_the_page_and_streams_snapshot_then_ticks(tmp_path):
                 break
             except httpx.ConnectError:
                 continue
-        assert page.status_code == 200 and "Strategy ledger" in page.text
+        assert page is not None and page.status_code == 200 and "Strategy ledger" in page.text
         async with httpx.AsyncClient() as client:
             script = await client.get("http://127.0.0.1:8799/plotly.min.js")
         assert script.status_code == 200 and "Plotly" in script.text[:5000] and len(script.content) > 1_000_000
@@ -197,7 +197,7 @@ def test_a_correction_or_a_new_step_discards_the_saved_replay(tmp_path):
     ledger.save()
     assert Ledger(store, step=60)._load() is not None
     assert Ledger(store, step=120)._load() is None
-    sale = [e for e in store.events() if e["type"] == "transaction" and e["data"]["cash_delta"] == "5"][0]
+    sale = next(e for e in store.events() if e["type"] == "transaction" and e["data"]["cash_delta"] == "5")
     store.append("correction", {"targets": [sale["record_id"]], "reason": "fixture"}, "sum-low")
     assert Ledger(store, step=60)._load() is None
     (tmp_path / "dashboard_replay.json").write_text("{not json")

@@ -12,6 +12,7 @@ Kalshi refuses, and keeps its own account so the ledger can be checked against i
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -26,7 +27,6 @@ from .basket import Book, Leg, Opportunity, Quote, quote
 from .paper import Paper
 from .store import Store, decimal
 
-
 # --------------------------------------------------------------------------- fakes
 
 def http_error(code: int) -> httpx.HTTPStatusError:
@@ -34,6 +34,7 @@ def http_error(code: int) -> httpx.HTTPStatusError:
     return httpx.HTTPStatusError(f"{code}", request=request, response=httpx.Response(code, request=request))
 
 
+log = logging.getLogger(__name__)
 PRICE = re.compile(r"^(0|1)\.\d{2,4}$")
 
 
@@ -166,7 +167,9 @@ class Target(Protocol):
     `basket_reconcile` records it wrote.
     """
     broker: Any
-    halted: str | None
+
+    @property
+    def halted(self) -> str | None: ...
 
     def execute(self, q: Quote) -> dict: ...
     def scan(self) -> None: ...
@@ -317,7 +320,7 @@ def partial_and_uneven_fills(h: Harness) -> None:
 
 @incident("2026-12-21", "One YES leg of a two-leg long basket filled alone (the live ledger shape); the sell-back order is the same as before.")
 def lone_yes_leg_of_a_long_basket(h: Harness) -> None:
-    engine, fake, store = h.setup("live", ask=0.45, bid=0.44)
+    engine, fake, _ = h.setup("live", ask=0.45, bid=0.44)
     a, b = h.tickers
     fake.script[b] = [0]
     engine.execute(basket(h, 10))
@@ -353,7 +356,7 @@ def unclear_send_error_stops_without_unwinding(h: Harness) -> None:
         except AssertionError:
             raise
         except Exception:
-            pass
+            log.info("stopped, as it must", exc_info=True)
         else:
             raise AssertionError(f"{error!r} did not stop the trader")
         assert fake.sent(reduce_only=True) == []
@@ -362,7 +365,7 @@ def unclear_send_error_stops_without_unwinding(h: Harness) -> None:
 
 @incident("2026-12-16", "Frozen books counted as current after a lost subscription; stale or silent feeds must block entries.")
 def stale_or_silent_feed_blocks_entries(h: Harness) -> None:
-    engine, fake, store = h.setup("paper", ask=0.40, bid=0.38, max_feed_lag=0.5, max_book_age=60.0)
+    engine, _, store = h.setup("paper", ask=0.40, bid=0.38, max_feed_lag=0.5, max_book_age=60.0)
     h.books.feed_lag = 5.5  # stream silent
     engine.scan()
     h.books.feed_lag, h.books.age = None, 120.0  # books too old
@@ -401,7 +404,7 @@ def manual_trade_booked_to_pool(h: Harness) -> None:
 
 @incident("2026-12-21", "A halt that had been reviewed and cleared came back on every restart.")
 def cleared_halt_does_not_return(h: Harness) -> None:
-    engine, fake, store = h.setup("paper", ask=0.45, bid=0.44)
+    engine, _, store = h.setup("paper", ask=0.45, bid=0.44)
     engine.execute(basket(h, 10))
     for lot_id in list(engine.broker.state().lots):  # neither leg wins: the full basket loses
         engine.broker.settle(lot_id, "0", {"fake": True})
@@ -416,7 +419,7 @@ def cleared_halt_does_not_return(h: Harness) -> None:
 
 @incident("2026-12-21", "A losing trade with no recorded basket legs (a manual trade) halts once; cleared, it stays cleared.")
 def unknown_trade_loss_halts_once(h: Harness) -> None:
-    engine, fake, store = h.setup("paper", ask=0.45, bid=0.44)
+    engine, _, store = h.setup("paper", ask=0.45, bid=0.44)
     a = h.tickers[0]
     engine.broker.submit({"ticker": a, "side": "bid", "count": "5", "price": "0.45",
                           "time_in_force": "immediate_or_cancel"}, {"trade_id": "manual-1"})
@@ -441,7 +444,7 @@ def money_rules(h: Harness) -> None:
     assert all(Decimal(o["count"]) <= 50 for o in orders)
     assert engine.exposure(EVENT) <= 0.20 * 100 + 1e-6
     assert engine.broker.state().cash >= 0
-    a, b = h.tickers
+    _, b = h.tickers
     fake.script[b] = [0]
     before = held(store, h.pool)
     engine.execute(basket(h, 5))

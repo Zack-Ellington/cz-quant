@@ -2,14 +2,16 @@
 import json
 from dataclasses import replace
 
+import prepare
 import pytest
 from czquant import Store
-
-import prepare
-from tests.test_trader import EVENT, FakeKalshi, FakePoly
-from tests.test_trader_us import FakeUSVenue, SLUG
-from tests.test_markets import LISTING, FakeKalshi as QuestionKalshi, FakePoly as QuestionPoly
 from runner import load_experiment
+
+from tests.test_markets import LISTING
+from tests.test_markets import FakeKalshi as QuestionKalshi
+from tests.test_markets import FakePoly as QuestionPoly
+from tests.test_trader import EVENT, FakeKalshi, FakePoly
+from tests.test_trader_us import SLUG, FakeUSVenue
 
 
 def load_pair(tmp_path, pair):
@@ -27,7 +29,7 @@ def test_public_preparation_exports_a_loadable_pair_without_a_store(tmp_path, mo
     if venue == 'polymarket-us':
         monkeypatch.setattr(prepare.PolymarketUS, 'from_env', lambda **kw: client())
     else:
-        monkeypatch.setattr(prepare.Polymarket, 'from_env', lambda: client())
+        monkeypatch.setattr(prepare.Polymarket, 'from_env', client)
     out = tmp_path / 'candidates.json'
     prepare.main(['--venue', venue, '--leagues', 'nba', '--out', str(out)])
     result = json.loads(out.read_text())
@@ -69,6 +71,7 @@ def test_reviewed_pin_resolves_aliases_but_cannot_change_an_exported_pair(tmp_pa
 
     def unmatched(event):
         game = parse(event)
+        assert game is not None
         for team in game.teams:
             team['abbr'] = 'unmatched-' + team['abbr']
         return game

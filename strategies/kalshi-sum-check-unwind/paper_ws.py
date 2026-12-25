@@ -41,33 +41,36 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import math
-import re
 import os
+import re
+import shutil
+import subprocess
+import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
-from feeds import KalshiWSFeed, OrderBookStore, RestPollFeed
-from kalshi_client import KalshiClient, load_credentials
-from pricing import parse_book, price_str, taker_fee
-from stream_venue import StreamVenue
-from czquant import Broker, Store
+from czquant import Broker, Store, gapgate
+from czquant.accounting import active_events
+from czquant.basket import classify as classify_legs
+from czquant.basket import ledger_verdicts, price_str
 from czquant.kalshi import Kalshi
 from czquant.live import KalshiLive
 from czquant.paper import Paper
-from czquant import gapgate
-from czquant.basket import classify as classify_legs, definitely_rejected, leg_cost, ledger_verdicts, trade_pnls  # noqa: F401
-from concurrent.futures import Future
-from czquant.accounting import active_events
-import subprocess
-import threading
-from concurrent.futures import ThreadPoolExecutor
+from feeds import KalshiWSFeed, OrderBookStore, RestPollFeed
+from kalshi_client import KalshiClient, load_credentials
+from pricing import parse_book, taker_fee
+from stream_venue import StreamVenue
+
+GIT = shutil.which("git") or "git"  # absolute path when available (ruff S607)
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 WS_RUNS = os.path.join(os.environ.get("STRATEGY_RUNS_DIR", os.path.join(REPO_ROOT, "runs")), "diagnostics", os.environ.get("CZQUANT_PORTFOLIO", "sum"))
@@ -84,9 +87,6 @@ EXCLUDE_SERIES = (r"^KX(ATP|WTA|ITF|DAVIS|UNITEDCUP|CS2|DOTA|LOL|VALORANT|R6|OW|
                   r"|^KX(EPL|SERIEA|LALIGA|BUNDES|LIGUE|UCL|UEL|UECL|MLS|SOCCER|FACUP|EFL|EREDIV|LIGAMX|BRASIL"
                   r"|SAUDI|COPA|ARGPREM|SCOTPREM|PORT|TURK|NBA|WNBA|NCAAMB|NCAAWB|EUROLEAGUE|NBL|CBA|NFL|NCAAF"
                   r"|NHL|KHL|AHL|SHL|MLB|NPB|KBO).*(GAME|MATCH)$")
-
-
-_definitely_rejected = definitely_rejected  # shared: czquant.basket
 
 
 @dataclass
@@ -193,14 +193,14 @@ def settle_estimate(legs: list, now: float) -> tuple[float | None, str]:
     """
     best, source = None, ""
     for m in legs:
-        for field in ("expected_expiration_time", "latest_expiration_time", "close_time"):
-            raw = m.get(field)
+        for key in ("expected_expiration_time", "latest_expiration_time", "close_time"):
+            raw = m.get(key)
             if not raw:
                 continue
             ts = datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
             if ts > now:
                 if best is None or ts > best:
-                    best, source = ts, field
+                    best, source = ts, key
                 break
     if best is None:
         return None, "every deadline has passed"
@@ -250,7 +250,7 @@ def _fill(levels, qty):
 def quote(event, tickers, books, side, sets, fee_type, fee_mult, days, rf) -> Quote | None:
     n = len(tickers)
     legs, cost, fees = [], 0.0, 0.0
-    for t, b in zip(tickers, books):
+    for t, b in zip(tickers, books, strict=True):
         fills = _fill(b.yes_asks if side == "long" else b.yes_bids, sets)
         if fills is None:
             return None
@@ -283,7 +283,7 @@ def best_quote(event, tickers, books, fee_type, fee_mult, days, rf, max_sets, ma
     for side in ("long", "short"):
         levels = [b.yes_asks if side == "long" else b.yes_bids for b in books]
         depth = min(sum(q for _, q in lv) for lv in levels)
-        top = min(int(math.floor(min(depth, max_sets) + 1e-9)), max_sets)
+        top = min(math.floor(min(depth, max_sets) + 1e-9), max_sets)
         if top < 1:
             continue
         # Capital rises with size: binary-search the largest size the limits allow.
@@ -306,7 +306,7 @@ def best_quote(event, tickers, books, fee_type, fee_mult, days, rf, max_sets, ma
                 cum += q
                 if cum >= lo:
                     break
-                cands.add(int(math.floor(cum + 1e-9)))
+                cands.add(math.floor(cum + 1e-9))
         for s in sorted(c for c in cands if 1 <= c <= lo):
             q = quote(event, tickers, books, side, s, fee_type, fee_mult, days, rf)
             if q is None:
@@ -344,7 +344,7 @@ def settle_trade(position: dict, by_ticker: dict) -> dict | None:
     yes/no `result` implies, and every disagreement is listed in `mismatches`.
     """
     traded = [l["ticker"] for l in position["legs"]]
-    extra = [t for t, m in by_ticker.items() if t not in traded]
+    extra = [t for t in by_ticker if t not in traded]
     for t in traded:
         m = by_ticker.get(t)
         if m is None or m.get("status") not in FINAL_STATUSES:
@@ -441,7 +441,7 @@ class Engine:
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+        self.run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
         self.run_dir = os.path.join(WS_RUNS, self.run_id)
         os.makedirs(self.run_dir, exist_ok=True)
         self.account = Store()
@@ -471,7 +471,7 @@ class Engine:
         # between baskets, so a trade never waits to replay earlier ones.
         self._recorder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recorder")
         self._status_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="status")
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+        revision = subprocess.check_output([GIT, "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
         self.broker.start(self.strategy, revision, asdict(cfg))
         self.store = self.venue.store = OrderBookStore(on_update=self._on_book, refill_seconds=cfg.refill_seconds)
         self.approvals = load_approvals()
@@ -677,7 +677,8 @@ class Engine:
                     log.info("survival table loaded: %d series, %d aged gaps", len(self.survival.data["series"]), a["reached"])
                 self.universe = uni
                 self.ticker_event = {t: ev for ev, u in uni.items() for t in u["tickers"]}
-                assert self.feed is not None
+                if self.feed is None:
+                    raise RuntimeError("self.feed not set")
                 self.feed.set_tickers(list(self.ticker_event))
                 self.near = {ev for ev in uni if self._possible(ev)}
                 self.dirty.update(self.near, self.episodes)
@@ -737,15 +738,13 @@ class Engine:
     async def allocate_loop(self):
         checked_kill = 0.0
         while True:
-            try:
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), self.cfg.watchdog_seconds)
-            except TimeoutError:
-                pass
             self.wake.clear()
             started = time.monotonic()
             if started - checked_kill >= self.cfg.watchdog_seconds:
                 checked_kill = started
-                if os.path.exists(os.path.join(WS_RUNS, "KILL")):
+                if await asyncio.to_thread(os.path.exists, os.path.join(WS_RUNS, "KILL")):
                     self.halt("kill switch file present")
             await self._allocate()
             await asyncio.sleep(max(0.0, self.cfg.min_scan_seconds - (time.monotonic() - started)))
@@ -817,7 +816,7 @@ class Engine:
         """Track one gap from the first book that shows it to the first that doesn't."""
         ep = self.episodes.get(q.event)
         if ep is None:
-            self.episodes[q.event] = {"start": time.monotonic(), "first_at": datetime.now(timezone.utc).isoformat(),
+            self.episodes[q.event] = {"start": time.monotonic(), "first_at": datetime.now(UTC).isoformat(),
                                       "side": q.side, "best_net": q.net, "best_apr": q.apr, "sets": q.sets, "evals": 1}
         else:
             ep["evals"] += 1
@@ -874,7 +873,8 @@ class Engine:
         return True
 
     async def execute(self, q: Quote):
-        assert self.feed is not None
+        if self.feed is None:
+            raise RuntimeError("self.feed not set")
         streamed = self.feed.mode != "rest_poll"
         received, stamped, detected = self.detected.get(q.event) or (None, None, time.time())
         # Milliseconds from the evaluation that found the gap; negative is before it.
@@ -899,6 +899,7 @@ class Engine:
             try:
                 fresh = await asyncio.to_thread(self.fill_client.orderbooks, tickers)
             except Exception as e:
+                log.warning("recheck refetch failed", exc_info=True)
                 self._reject(q.event, "recheck_failed", apr=q.apr, why=f"refetch failed: {str(e)[:80]}")
                 return
             for t in tickers:
@@ -1065,7 +1066,8 @@ class Engine:
             self._resume()
 
     async def heartbeat_loop(self):
-        assert self.feed is not None
+        if self.feed is None:
+            raise RuntimeError("self.feed not set")
         last_msgs, last_t = 0, time.monotonic()
         while True:
             await asyncio.sleep(self.cfg.heartbeat_seconds)
@@ -1094,8 +1096,8 @@ class Engine:
         c = self.cfg
         use_ws = c.feed == "ws" or (c.feed == "auto" and load_credentials()[1] is not None)
         self.feed = KalshiWSFeed(self.store) if use_ws else RestPollFeed(self.store, KalshiClient(max_rps=8))
-        with open(os.path.join(self.run_dir, "run.json"), "w", encoding="utf-8") as f:
-            json.dump({"run_id": self.run_id, "started": datetime.now(timezone.utc).isoformat(),
+        with open(os.path.join(self.run_dir, "run.json"), "w", encoding="utf-8") as f:  # noqa: ASYNC230 -- once, at startup
+            json.dump({"run_id": self.run_id, "started": datetime.now(UTC).isoformat(),
                        "feed": self.feed.mode, "config": asdict(c), "paper": True}, f, indent=2)
         self.ledger.write("run_start", feed=self.feed.mode, config=asdict(c), cash=self.cash,
                           resumed_positions=len(self.positions), realized=self.realized)
@@ -1204,10 +1206,8 @@ def main(argv=None, engine_cls=None, add_arguments=None):
     eng = engine_cls(cfg)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         handlers=[logging.StreamHandler(), logging.FileHandler(os.path.join(eng.run_dir, "run.log"))])
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(eng.run())
-    except KeyboardInterrupt:
-        pass
 
 
 if __name__ == "__main__":

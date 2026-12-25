@@ -107,7 +107,7 @@ class Book:
     received: float = 0.0
 
     @classmethod
-    def from_kalshi(cls, raw: dict, received: float | None = None) -> "Book":
+    def from_kalshi(cls, raw: dict, received: float | None = None) -> Book:
         """Kalshi publishes bids only: a NO bid at p is a YES ask at 1 - p."""
         from .book import levels
         lv = levels(raw)
@@ -177,7 +177,7 @@ def fill_levels(levels: list[tuple[float, float]], qty: float) -> list[tuple[flo
 
 
 def depth_sets(opp: Opportunity) -> int:
-    return int(math.floor(min(sum(q for _, q in leg.levels) for leg in opp.legs) + 1e-9))
+    return math.floor(min(sum(q for _, q in leg.levels) for leg in opp.legs) + 1e-9)
 
 
 def quote(opp: Opportunity, sets: int, risk_free: float) -> Quote | None:
@@ -219,10 +219,10 @@ def unwind_orders(orders: list, results: list, slippage: float) -> list[dict]:
     leg buys YES back no higher than its break-even YES price plus `slippage`.
     """
     filled = [(Decimal(str(result.get("filled") or 0)), leg_cost(order, result)[1])
-              for order, result in zip(orders, results)]
+              for order, result in zip(orders, results, strict=True)]
     keep = min(qty for qty, _ in filled)
     out = []
-    for order, (qty, paid) in zip(orders, filled):
+    for order, (qty, paid) in zip(orders, filled, strict=True):
         excess = qty - keep
         if excess <= 0:
             continue
@@ -329,10 +329,11 @@ def classify(orders: list, results: list) -> tuple[list, list, BaseException | N
     Returns (results with refusals normalized, outcomes, first failure)."""
     results = list(results)
     outcomes, failure = [], None
-    for i, (order, result) in enumerate(zip(orders, results)):
+    for i, (order, result) in enumerate(zip(orders, results, strict=True)):
         if definitely_rejected(result):
-            results[i] = result = {"client_order_id": order["client_order_id"], "status": "rejected", "filled": "0",
-                                   "error": f"{type(result).__name__}: {result}"[:200]}
+            results[i] = result = {  # noqa: PLW2901 -- the refused leg becomes a zero fill
+                "client_order_id": order["client_order_id"], "status": "rejected", "filled": "0",
+                "error": f"{type(result).__name__}: {result}"[:200]}
         if isinstance(result, BaseException):
             failure = failure or result
             outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "error",
@@ -374,7 +375,7 @@ async def unwind(orders: list, results: list, context: dict, *, slippage: float,
         outcomes = await asyncio.gather(
             *(submit([o], {**context, "repair": "unwind", "attempt": attempt + 1}) for o in pending),
             return_exceptions=True)
-        for order, outcome in zip(pending, outcomes):
+        for order, outcome in zip(pending, outcomes, strict=True):
             if isinstance(outcome, Exception):
                 logger.warning("UNWIND %s attempt %d refused: %s", order["ticker"], attempt + 1, outcome)
             elif isinstance(outcome, BaseException):
@@ -392,7 +393,7 @@ async def reconcile_lots(lots: dict, hold: set, *, slippage: float, held: Callab
     Each attempt is recorded as `basket_reconcile`; a refusal is logged, never raised."""
     done = []
     items = list(stranded(lots, hold))
-    for it, order in zip(items, stranded_orders(items, slippage)):
+    for it, order in zip(items, stranded_orders(items, slippage), strict=True):
         n = min(Decimal(order["count"]), Decimal(held(order)))
         if n <= 0:
             continue
@@ -403,7 +404,7 @@ async def reconcile_lots(lots: dict, hold: set, *, slippage: float, held: Callab
             result = (await submit([{**order, "count": count_str(n), "client_order_id": str(uuid.uuid4())}], context))[0]
             sold = result.get("filled", "0")
         except Exception as exc:
-            logger.warning("RECONCILE %s refused: %s", it["ticker"], exc)
+            logger.warning("RECONCILE %s refused: %s", it["ticker"], exc, exc_info=True)
             sold = "0"
         record = {**context, "ticker": it["ticker"], "excess": str(n), "sold": str(sold), "price": order["price"]}
         observe("basket_reconcile", record)
@@ -665,6 +666,7 @@ class BasketEngine:
             try:
                 out.append(f.result())
             except Exception as exc:  # returned, not raised: one leg must not hide the others
+                log.warning("leg call failed", exc_info=True)
                 out.append(exc)
         return out
 
@@ -765,4 +767,4 @@ class BasketEngine:
 
 def _jsonable(cfg: Any) -> dict:
     from dataclasses import asdict
-    return {k: v for k, v in asdict(cfg).items()}
+    return dict(asdict(cfg))

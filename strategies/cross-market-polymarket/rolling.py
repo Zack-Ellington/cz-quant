@@ -17,8 +17,7 @@ import argparse
 import logging
 import os
 import time
-from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -26,9 +25,9 @@ from czquant import Broker, Store
 from czquant.config import load_config
 from czquant.kalshi import Kalshi
 from czquant.polymarket_us import PolymarketUS
+from trader import Config, Engine
 
 from experiments import Experiment, Outcome, SelectedPair
-from trader import Config, Engine
 
 log = logging.getLogger("cross_market_polymarket.rolling")
 MIN_RUN_SECONDS = 60
@@ -86,6 +85,7 @@ def current_window(kalshi: Any, us: Any, spec: dict[str, Any], now: datetime) ->
                 try:
                     us_market = us.market_raw(slug)
                 except Exception as exc:
+                    log.debug("Polymarket US market %s unavailable", slug, exc_info=True)
                     return None, f"polymarket_market_unavailable:{type(exc).__name__}"
                 return window_pair(market, us_market, spec)
     return None, "no_open_window"
@@ -133,8 +133,9 @@ def main(argv: list[str] | None = None) -> None:
             log.info("Run length reached; stopping")
             return
         try:
-            pair, reason = current_window(kalshi, us, spec, datetime.now(timezone.utc))
+            pair, reason = current_window(kalshi, us, spec, datetime.now(UTC))
         except Exception as exc:
+            log.debug("Window discovery failed", exc_info=True)
             pair, reason = None, f"discovery_failed:{type(exc).__name__}"
         if pair is None:
             if reason != last_reason:

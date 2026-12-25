@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -20,13 +21,12 @@ import uuid
 from collections import deque
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
-
 from czquant import Broker, Store
 from czquant.accounting import active_events, combine_states, venue_of
 from czquant.book import levels as book_levels
@@ -35,16 +35,18 @@ from czquant.live import KalshiLive
 from czquant.paper import Paper
 from czquant.polymarket import Polymarket, PolymarketPaper, kalshi_layout, normalize_market
 from czquant.polymarket_us import DEFAULT_THETA, PolymarketUS, PolymarketUSLive, PolymarketUSPaper
+from czquant.polymarket_us import normalize_market as normalize_us_market
 from czquant.store import decimal
+from kalshi_stream import KalshiStreamBook
+from metadata import Metadata
+from scan_capture import measure, top_gap
+from slippage import cost, second_limit, split_limits
+from stream_book import QuoteUnavailable, StreamBook, rest_snapshot
+from sum_check import Basket, best, kalshi_offer, polymarket_offer, polymarket_us_offer
 
 from experiments import Experiment
-from kalshi_stream import KalshiStreamBook
-from scan_capture import measure, top_gap
-from stream_book import StreamBook, QuoteUnavailable, rest_snapshot
-from metadata import Metadata
-from czquant.polymarket_us import normalize_market as normalize_us_market
-from slippage import split_limits, second_limit, cost
-from sum_check import Basket, best, kalshi_offer, polymarket_offer, polymarket_us_offer
+
+GIT = shutil.which("git") or "git"  # absolute path when available (ruff S607)
 
 STRATEGY = "cross-market-polymarket"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -91,7 +93,7 @@ class ConnectionWarmer:
                 try:
                     client.warm()
                 except Exception as exc:  # never affects trading; the next order reconnects
-                    log.debug("Connection warm-up failed (%s: %s)", type(exc).__name__, exc)
+                    log.debug("Connection warm-up failed (%s: %s)", type(exc).__name__, exc, exc_info=True)
 
     def start(self) -> None:
         self.thread.start()
@@ -178,7 +180,7 @@ class Engine:
         self.theta_override = None if cfg.pmus_theta is None else Decimal(str(cfg.pmus_theta))
         kalshi_pool = self.experiment.portfolio["kalshi"]
         poly_pool = self.experiment.portfolio[self.pair.venue]
-        self.run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+        self.run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
         self.store = Store()
         self.diagnostics = os.path.join(str(self.store.root), "diagnostics", STRATEGY, kalshi_pool, poly_pool)
         self.kalshi = kalshi or Kalshi(authenticated=False)
@@ -203,7 +205,7 @@ class Engine:
         if self.live and not self.poly.authenticated:
             raise ValueError("live trading needs POLYMARKET_US_KEY_ID and POLYMARKET_US_SECRET_KEY_PATH")
         self.validate_inventory()
-        revision = revision or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+        revision = revision or subprocess.check_output([GIT, "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
         for broker in self.brokers.values():
             broker.start(STRATEGY, revision, asdict(cfg))
         self.changed = QuoteUpdates()
@@ -351,7 +353,7 @@ class Engine:
         since the last full recovery (scans alone change nothing here)."""
         seen = getattr(self, "_resumed_through", None)
         # Amends change an order's reservation, and so the cash available.
-        changes = self.RESUME_OBSERVATIONS + ("amend_intent", "amend_acknowledged")
+        changes = (*self.RESUME_OBSERVATIONS, "amend_intent", "amend_acknowledged")
         if seen is not None and not any(self.store.events(pool, kinds=self.RESUME_KINDS,
                 observations=changes, after_sequence=sequence) for pool, sequence in seen.items()):
             return
@@ -492,7 +494,7 @@ class Engine:
         busy = any(b.orders(("acknowledged",)) for b in self.brokers.values())
         if not self.live or self.cfg.dry_run:
             return "awaiting_reconciliation" if busy else None
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         for component in ("account", "polymarket_us"):
             last = self.store.latest_health(component)
             if last is None:
@@ -528,7 +530,7 @@ class Engine:
         self.scan_quote = {"experiment_id": self.experiment.id, "status": "error",
                            "legs": [], "routes": [], "books": {},
                            "interval": self.cfg.interval_seconds,
-                           "started_at": datetime.now(timezone.utc).isoformat()}
+                           "started_at": datetime.now(UTC).isoformat()}
         self.scan_offers = {}
         try:
             markets, schedule, us_market = self.references()
@@ -553,8 +555,12 @@ class Engine:
         self.scan_quote["books"] = {"kalshi": kbooks}
         move = self.kalshi_move(kbooks) if recheck is None else self._kalshi_move
         self.scan_quote["kalshi_move"] = move
-        self.scan_quote["kalshi_read_at"] = datetime.now(timezone.utc).isoformat()
+        self.scan_quote["kalshi_read_at"] = datetime.now(UTC).isoformat()
         offers: dict[str, list] = {}
+        # Each venue branch below sets its own books; declared here so both paths are typed.
+        pbook: dict[str, Any] = {}
+        pbooks: dict[str, Any] = {}
+        theta = Decimal(0)
         if self.us:
             market = us_market
             if market["slug"] != pair.polymarket_market:
@@ -636,7 +642,7 @@ class Engine:
         history.append((now, tops))
         while history and now - history[0][0] > window:
             history.popleft()
-        moves = [abs(a - b) for _, old in history for a, b in zip(old, tops)
+        moves = [abs(a - b) for _, old in history for a, b in zip(old, tops, strict=True)
                  if a is not None and b is not None]
         self._kalshi_move = round(max(moves), 4) if moves else None
         return self._kalshi_move
@@ -758,12 +764,13 @@ class Engine:
                     break
                 if self.us and self.cfg.profit_slippage and index == 1:
                     revised = second_limit(leg, int(target), edge, first_price, first_fees / first_quantity,
-                                           lambda p: fundable(leg, p, int(target))
+                                           lambda p, leg=leg, target=target, first_cost=first_cost:
+                                           fundable(leg, p, int(target))
                                            and first_cost + cost(leg, p, int(target)) <= capital_limit)
                     if revised is None:
                         outcomes.append({"status": "profit_floor", "filled": "0", "ticker": leg["ticker"]})
                         break
-                    leg = {**leg, "limit": str(revised)}
+                    leg = {**leg, "limit": str(revised)}  # noqa: PLW2901 -- the repriced leg is sent
                     diagnostics.append(("slippage_reprice", {"trade_id": trade_id, "leg": leg,
                         "first_price_bound": str(first_price), "first_fees": str(first_fees), "sets": int(target)}))
                 quotes = []
@@ -804,6 +811,7 @@ class Engine:
                         failure = ValueError("matched fill bounds fall below the profit floor; repairing both legs")
                         break
         except Exception as exc:
+            log.warning("Basket submission failed", exc_info=True)
             failure = exc
             outcomes.append({"status": "error", "error": f"{type(exc).__name__}: {exc}"[:200]})
             if attempted is not None:
@@ -827,6 +835,7 @@ class Engine:
                     self.halt("incomplete basket repair; waiting for automatic sell recovery", recoverable=True)
                     break
             except Exception as exc:
+                log.warning("Basket repair failed", exc_info=True)
                 outcomes.append({"status": "repair_error", "ticker": leg["ticker"], "error": str(exc)[:200]})
                 self.halt("basket repair failed; waiting for automatic sell recovery", recoverable=True)
                 failure = failure or exc
@@ -929,7 +938,7 @@ class Engine:
             except Exception as exc:
                 self.kalshi_broker.observe("recovery_attempt", {"context": context,
                     "outcome": {"ticker": leg["ticker"], "status": "error", "error": str(exc)[:200]}})
-                log.error("automatic sell recovery failed: %s", exc)
+                log.exception("automatic sell recovery failed")
             self.resume()
         if not self.repairs and not self.live_block() and all(h["recoverable"] for h in self._halts.values()):
             for h in self._halts.values():

@@ -26,9 +26,10 @@ import os
 import sqlite3
 import statistics
 import time
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from czquant.config import load_config
 
@@ -55,7 +56,7 @@ def read(db: sqlite3.Connection, portfolios: Iterable[str], after: int = 0) -> l
     """Orders, scans, rejects and basket results of these pools, in sequence order."""
     pools = list(portfolios)
     rows = db.execute(
-        "SELECT sequence, portfolio_id, type, effective_at, data FROM events WHERE sequence > ? AND portfolio_id IN ("
+        "SELECT sequence, portfolio_id, type, effective_at, data FROM events WHERE sequence > ? AND portfolio_id IN ("  # noqa: S608 -- only ? placeholders
         + ",".join("?" for _ in pools) + ") AND (type = 'order' OR (type = 'observation' AND "
         "json_extract(data, '$.kind') IN ('scan_complete', 'reject', 'basket_execution'))) ORDER BY sequence",
         [after, *pools]).fetchall()
@@ -100,7 +101,7 @@ def row(scan: dict[str, Any], gone: dict[str, Any], pending: list[dict[str, Any]
     read_at = ts(quote["kalshi_read_at"]) if quote.get("kalshi_read_at") else scan["at"]
     gone_quote = gone["data"].get("quote") or {}
     gone_at = ts(gone_quote["kalshi_read_at"]) if gone_quote.get("kalshi_read_at") else gone["at"]
-    out: dict[str, Any] = {k: None for k in FIELDS}
+    out: dict[str, Any] = dict.fromkeys(FIELDS)
     out.update(detected_at=datetime.fromtimestamp(read_at).astimezone().isoformat(timespec="milliseconds"),
                edge_visible_ms=ms(read_at, gone_at), expected_net=(scan["data"].get("basket") or {}).get("net"))
     books = quote.get("books") or {}

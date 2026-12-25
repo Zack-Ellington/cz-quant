@@ -3,7 +3,6 @@ from decimal import Decimal
 
 import httpx
 import pytest
-
 from czquant import basket
 from czquant.basket import BasketEngine, EngineConfig, Leg, Opportunity, quote
 from czquant.replay import CASES, Harness, http_error
@@ -59,8 +58,7 @@ def simple_size(opp, limits, cfg):
 
 def make_engine(store, pool, adapter, books, universe, **config):
     from czquant.replay import always_detector
-    engine = BasketEngine(EngineConfig(**config), store, pool, adapter, books, universe, always_detector, simple_size)
-    return engine
+    return BasketEngine(EngineConfig(**config), store, pool, adapter, books, universe, always_detector, simple_size)
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c.name for c in CASES])
@@ -73,7 +71,7 @@ def test_dry_run_needs_live_and_pool_mode_must_match(tmp_path):
     from czquant.replay import always_detector
     with pytest.raises(ValueError, match="dry_run requires live"):
         h.setup("paper", dry_run=True)
-    engine, fake, store = h.setup("live")
+    _, fake, store = h.setup("live")
     with pytest.raises(ValueError, match="paper runs need a paper pool"):
         BasketEngine(EngineConfig(), store, "replay-live", fake, h.books, h.universe,
                      always_detector, simple_size)

@@ -1,6 +1,22 @@
 name: Broker and strategy validation
 on: [push, pull_request]
 jobs:
+  czlint:
+    # Repository rules (tools/czlint). Exceptions live only in tools/czlint/allowlist.toml.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+      - run: uv run --locked --project tools/czlint czlint
+  ruff:
+    # One repo-wide config (ruff.toml). Inactive projects are listed there in extend-exclude.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uvx ruff@0.17.8 check .
   tests:
     runs-on: ubuntu-latest
     strategy:
@@ -14,6 +30,7 @@ jobs:
           - strategies/kalshi-sum-check-unwind
           - strategies/kalshi-sum-check-retry
           - research/draftkings
+          - tools/czlint
           - strategies/cross-market-polymarket
           - strategies/2026-midterm-prediction-arbitrage
           - strategies/2026-midterm-dependence-arbitrage
@@ -28,3 +45,9 @@ jobs:
       - run: uv sync --locked
       - run: uv run pytest -q
       - run: uv run basedpyright
+      - name: deptry (active projects)
+        if: contains(fromJSON('["packages/czquant", "strategies/kalshi-sum-check-unwind", "strategies/cross-market-polymarket"]'), matrix.project)
+        run: uv run deptry .
+      - name: import-linter (czquant)
+        if: matrix.project == 'packages/czquant'
+        run: uv run lint-imports

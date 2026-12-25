@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from matching import kalshi_game, match, poly_game
 
@@ -28,7 +28,7 @@ def test_poly_game_maps_each_team_abbreviation_to_its_outcome_token():
     game = poly_game(CELTICS_KINGS)
     assert game is not None and str(game.day) == "2026-11-21"
     assert game.tokens == {"bos": "tok-bos", "sac": "tok-sac"}
-    assert game.start == datetime(2026, 11, 22, 3, tzinfo=timezone.utc)
+    assert game.start == datetime(2026, 11, 22, 3, tzinfo=UTC)
     # The outcome order doesn't matter: tokens follow the outcome names.
     swapped = poly_game(poly_event("x", [("Celtics", "bos"), ("Kings", "sac")], "2026-11-21",
                                    "2026-11-22T03:00:00Z", outcomes=["Kings", "Celtics"]))

@@ -116,6 +116,3 @@ def maker_sell_price(book: Book, price_ranges) -> float:
     if bid is None or ask - t > bid + 1e-9:
         return round(ask - t, 6)
     return ask
-
-
-from czquant.basket import price_str  # noqa: E402,F401  (Kalshi's 2-4 decimals; shared)

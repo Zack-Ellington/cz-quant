@@ -6,14 +6,13 @@ import json
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from decimal import Decimal, ROUND_CEILING
+from decimal import ROUND_CEILING, Decimal
 from typing import Any
 
 import httpx
 
 from .accounting import State, portfolio_state, venue_of
 from .store import Store, decimal, encode
-
 
 PRIMARY = 0  # the account itself; Kalshi's default when no subaccount is named
 # Fee allowance reserved per contract until the exact fee is known: Kalshi's taker fee
@@ -120,18 +119,14 @@ class Broker:
                 {'id': identifier, 'request': order, 'status': status, 'filled': filled})
         return result
 
-    def _closing_quantity(self, order: dict[str, Any]) -> Decimal:
+    def closing_quantity(self, order: dict[str, Any]) -> Decimal:
+        """Contracts this pool holds that the order would close, net of resting closes."""
         net, bids, asks = self._inventory(order['ticker'], order.get('client_order_id'))
         return max(Decimal(0), net - asks if order['side'] == 'ask' else -net - bids)
 
-    def closing_quantity(self, order: dict[str, Any]) -> Decimal:
-        """Contracts this pool holds that `order` would close, net of pending closes:
-        the most a reduce-only order may ask for."""
-        return self._closing_quantity(order)
-
     def _netting_conflict(self, order: dict[str, Any]) -> str | None:
         from .accounts import netting_conflict
-        if decimal(order['count']) <= self._closing_quantity(order):
+        if decimal(order['count']) <= self.closing_quantity(order):
             return None
         pool = {'id': self.pool_id, 'venue': self.venue, 'mode': self.mode, 'metadata': self.metadata}
         side = 'yes' if order['side'] == 'bid' else 'no'
@@ -154,7 +149,7 @@ class Broker:
     def _reservation(self, order: dict[str, Any]) -> Decimal:
         """Reserve opening cost and fees, allowing closes of confirmed inventory."""
         quantity, price = decimal(order['count']), decimal(order['price'])
-        held = self._closing_quantity(order)
+        held = self.closing_quantity(order)
         if order.get('reduce_only') and quantity > held:
             raise ValueError('reduce-only quantity exceeds unreserved holdings in this cash pool')
         opening = max(Decimal(0), quantity - held)
@@ -286,7 +281,8 @@ class Broker:
 
         try:
             with self.store.transaction(), self.frozen():
-                assert self._frozen is not None
+                if self._frozen is None:
+                    raise RuntimeError("self._frozen not set")
                 for order in orders:
                     self._validate_order(order)
                     checked = self._check_budget(order)

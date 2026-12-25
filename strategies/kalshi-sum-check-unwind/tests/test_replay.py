@@ -9,15 +9,14 @@ exchange_ts, stream_since); the websocket feed itself is not run.
 import asyncio
 import time
 from types import SimpleNamespace
+from typing import Any, cast
 
+import paper_ws
 import pytest
-
+from classifier import EXHAUSTIVE
 from czquant import Broker
 from czquant.basket import Quote as SharedQuote
 from czquant.replay import CASES, Harness
-
-import paper_ws
-from classifier import EXHAUSTIVE
 from paper_ws import Quote
 from unwind import UnwindConfig, UnwindEngine
 
@@ -31,7 +30,7 @@ class SumCheckTarget:
         e = self.engine
         e.broker = Broker(e.account, pool, adapter, e.run_id)  # the harness venue, not Kalshi
         e.venue.prefetch = lambda tickers: None
-        e.feed = SimpleNamespace(mode="websocket", status=lambda: {})
+        e.feed = cast(Any, SimpleNamespace(mode="websocket", status=dict))
         self.books = books
         now = time.time()
         e.universe = {ev: {"title": ev, "series": "KXFAKE", "category": "test", "class": EXHAUSTIVE,

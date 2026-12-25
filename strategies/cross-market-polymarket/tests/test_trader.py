@@ -1,18 +1,18 @@
 """One scan end to end against fake venues: discover, pair, price, execute, unwind."""
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 
 import pytest
 from czquant import Store
 from czquant.accounting import combine_states
 from czquant.polymarket import Polymarket
-
 from trader import Config, Engine
+
 from experiments import Experiment, Outcome, SelectedPair
 
-DAY = (datetime.now(timezone.utc) + timedelta(days=3)).date()
-START = datetime(DAY.year, DAY.month, DAY.day, 23, 0, tzinfo=timezone.utc)  # 7 pm Eastern, same date
+DAY = (datetime.now(UTC) + timedelta(days=3)).date()
+START = datetime(DAY.year, DAY.month, DAY.day, 23, 0, tzinfo=UTC)  # 7 pm Eastern, same date
 EVENT = f"KXNBAGAME-{DAY:%y}{DAY:%b}{DAY:%d}BOSSAC".upper()
 LEAGUES = {"nba": {"enabled": True, "kalshi_series": "KXNBAGAME", "polymarket_tag": "nba", "abbr_aliases": {}}}
 
@@ -44,7 +44,7 @@ class FakeKalshi:
         if path.startswith("/series/"):
             return {"series": {"fee_type": "quadratic", "fee_multiplier": 1}}
         if path == "/markets/orderbooks":
-            return {"orderbooks": [{"ticker": t, **self.raw(t)} for _, t in params]}
+            return {"orderbooks": [{"ticker": t, **self.raw(t)} for _, t in params or []]}
         raise AssertionError(path)
 
     def pages(self, path, key, **params):
@@ -163,7 +163,7 @@ def test_a_short_later_leg_has_the_extras_sold_back(engine_for, monkeypatch):
     held = {lot["market"]: lot["quantity"] for lot in state.lots.values()}
     assert held == {f"{EVENT}-BOS": 10, "PM:tok-sac": 10}  # 30 Sacramento tokens sold back at 0.36
     record = [e["data"] for e in engine.store.events() if e["data"].get("kind") == "basket_execution"][-1]
-    unwind = [o for o in record["outcomes"] if "unwind" in o][0]
+    unwind = next(o for o in record["outcomes"] if "unwind" in o)
     assert (unwind["ticker"], unwind["unwind"], unwind["sold"], unwind["floor"]) == ("PM:tok-sac", "30", "30", "0.36")
 
 
