@@ -48,6 +48,10 @@ RULES = {
     "CZ010": "allowlist entries match exactly what is in the code",
     "CZ011": "ruff has one config, ruff.toml at the root, and CI runs it",
     "CZ012": "active projects keep the strict settings: basedpyright standard on tests too, deptry in CI",
+    "CZ013": "only czquant records fills, settlements, corrections and order outcomes",
+    "CZ014": "orders reach a venue only through a broker: no order calls or mutating HTTP outside czquant",
+    "CZ015": "the ledger is czquant's: no sqlite3 or accounting.sqlite3 outside czquant",
+    "CZ016": "money in orders is a decimal string: no floats in broker calls or order fields",
 }
 
 
@@ -269,6 +273,67 @@ def check_code(repo: Repo) -> list[Problem]:
     return problems
 
 
+# -- CZ013 - CZ016: the broker owns orders, bookkeeping and the ledger --------------------
+# Static tripwires: they catch the direct, named forms. czquant's venue clients also refuse
+# order calls at runtime unless a live adapter makes them.
+
+BOOKKEEPING = {"fill", "settle", "correct", "acknowledge", "finish"}
+ORDER_CALLS = {"create_order", "cancel_order", "amend_order", "batch_create_orders", "batch_cancel_orders"}
+HTTP_WRITES = {"post", "put", "patch", "delete"}
+REQUEST_CALLS = {"request", "_request", "private", "send"}
+MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
+BROKER_ORDER_CALLS = {"submit", "check", "record_basket", "amend"}
+ORDER_FIELDS = re.compile(r"^(yes_|no_)?(price|limit_price|fee|fees|count)$")
+
+
+def is_test(path: str) -> bool:
+    return "/tests/" in path or PurePosixPath(path).name.startswith(("test_", "conftest"))
+
+
+def has_float(node: ast.AST) -> bool:
+    return any((isinstance(n, ast.Constant) and isinstance(n.value, float))
+               or (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "float")
+               for n in ast.walk(node))
+
+
+def check_broker_rules(repo: Repo) -> list[Problem]:
+    problems: list[Problem] = []
+    for path in repo.python_files():
+        if path.startswith((CZQUANT + "/", "tools/czlint/")) or is_test(path):
+            continue
+        tree = parse(repo, path)
+        if tree is None:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                mods = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+                if any(m.split(".")[0] == "sqlite3" for m in mods):
+                    problems.append(Problem("CZ015", path, node.lineno, "imports sqlite3"))
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "accounting.sqlite3" in node.value:
+                problems.append(Problem("CZ015", path, node.lineno, "names the ledger file"))
+            elif isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values, strict=True):
+                    if (isinstance(key, ast.Constant) and isinstance(key.value, str)
+                            and ORDER_FIELDS.match(key.value) and has_float(value)):
+                        problems.append(Problem("CZ016", path, value.lineno, f"order field {key.value!r} is a float"))
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            name, receiver = node.func.attr, node.func.value
+            if name in BOOKKEEPING and is_broker(receiver):
+                problems.append(Problem("CZ013", path, node.lineno, f"calls broker.{name}; only czquant records that"))
+            elif name in ORDER_CALLS:
+                problems.append(Problem("CZ014", path, node.lineno, f"calls {name}; submit through a broker"))
+            elif name in HTTP_WRITES and not isinstance(receiver, ast.Constant):
+                problems.append(Problem("CZ014", path, node.lineno, f"sends an HTTP {name.upper()}"))
+            elif (name in REQUEST_CALLS and node.args and isinstance(node.args[0], ast.Constant)
+                    and str(node.args[0].value).upper() in MUTATING):
+                problems.append(Problem("CZ014", path, node.lineno, f"sends an HTTP {str(node.args[0].value).upper()}"))
+            elif name in BROKER_ORDER_CALLS and is_broker(receiver):
+                if any(has_float(a) for a in [*node.args, *(k.value for k in node.keywords)]):
+                    problems.append(Problem("CZ016", path, node.lineno, f"passes a float to broker.{name}"))
+    return problems
+
+
 # -- CZ011 / CZ012: ruff and the strict bar for active projects --------------------------
 
 def ruff_excludes(repo: Repo) -> list[str]:
@@ -388,7 +453,7 @@ def apply_allowlist(found: list[Problem], entries: list[dict[str, Any]]) -> list
 def run(root: Path, files: list[str] | None = None) -> list[Problem]:
     repo = Repo(root, files)
     found = (check_ci(repo) + check_projects(repo) + check_code(repo)
-             + check_line_endings(repo) + check_suppressions(repo) + check_ruff_and_strict(repo))
+             + check_line_endings(repo) + check_suppressions(repo) + check_ruff_and_strict(repo) + check_broker_rules(repo))
     entries, bad = load_allowlist(repo)
     return sorted(set(bad + apply_allowlist(found, entries)))
 

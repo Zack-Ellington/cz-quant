@@ -23,6 +23,15 @@ uv run --project tools/czlint czlint --rules  # list the rules
 | CZ011 | ruff has one config, the root `ruff.toml`; no project adds `[tool.ruff]` or its own ruff file; CI runs `uvx ruff@<version> check .`. |
 | CZ012 | Active projects (strategies and packages that `ruff.toml` doesn't exclude) keep basedpyright at `standard` or stricter with tests checked, the unused-code reports as errors, deptry as a dev dependency, and deptry in CI. |
 
+| CZ013 | Outside czquant, nothing calls `fill`, `settle`, `correct`, `acknowledge` or `finish` on a broker. |
+| CZ014 | Outside czquant, no `create_order`/`cancel_order`/`amend_order` calls and no mutating HTTP (`.post/.put/.patch/.delete`, or `request("POST", ...)` and the like). |
+| CZ015 | Outside czquant, no `import sqlite3` and no `accounting.sqlite3` path. Studies and dashboards that read the ledger read-only are allowlisted by name. |
+| CZ016 | No float literal or `float(...)` in a broker `submit`/`check`/`record_basket`/`amend` call, or under an order field (`price`, `yes_price`, `limit_price`, `fee`, `count`). |
+
+CZ013 to CZ016 skip tests and czquant itself. They are tripwires: they catch direct, named
+calls, not `getattr` or computed URLs. czquant's venue clients refuse order calls at runtime
+unless a live adapter makes them, which covers what a static check can't see.
+
 A project becomes inactive only by being listed in `ruff.toml`'s `extend-exclude`, which
 shows in the diff. Removing it from that list makes CZ012 apply in full.
 

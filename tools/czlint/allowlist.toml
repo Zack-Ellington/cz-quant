@@ -363,3 +363,35 @@ count = 2
 reason = "The import follows a sys.path insert or other module-level setup."
 owner = "Zack-Ellington"
 added = "2026-12-24"
+
+[[allow]]
+rule = "CZ015"
+path = "deploy/sum-unwind/ledger_export.py"
+count = 2
+reason = "Ops tool: exports old scan and book rows from the VM ledger and prunes them after the export is verified. Writes the ledger by design; reviewed with the deploy kit."
+owner = "Zack-Ellington"
+added = "2026-12-25"
+
+[[allow]]
+rule = "CZ015"
+path = "scripts/cross-market-monitor/cross_market_dashboard.py"
+count = 3
+reason = "Dashboard reads the ledger read-only (mode=ro)."
+owner = "Zack-Ellington"
+added = "2026-12-25"
+
+[[allow]]
+rule = "CZ015"
+path = "strategies/cross-market-polymarket/gap_study.py"
+count = 2
+reason = "Study: reads run observations read-only (mode=ro)."
+owner = "Zack-Ellington"
+added = "2026-12-25"
+
+[[allow]]
+rule = "CZ015"
+path = "strategies/cross-market-polymarket/latency.py"
+count = 2
+reason = "Study: reads run observations read-only (mode=ro)."
+owner = "Zack-Ellington"
+added = "2026-12-25"
