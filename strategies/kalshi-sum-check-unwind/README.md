@@ -23,10 +23,10 @@ excess contracts and how many were sold. The selling legs are fills on the same
 
 ## Replay one recorded event
 
-The [Kalshi market monitor](../../docs/services/market-monitor.md) writes a JSONL
-file of full-depth polls. Stop recording before replay. Keep the capture and
-both configurations together outside the checkout. Each trial creates a new
-isolated paper pool and accounting ledger. Paths resolve relative to the YAML.
+Use a sealed [Kalshi market recording](../../docs/services/market-monitor.md).
+Keep the recording directory or JSONL file and its manifest together outside
+the checkout. Each trial creates a new isolated paper pool and accounting
+ledger. Paths resolve relative to the YAML.
 
 ```yaml
 market:
@@ -52,16 +52,31 @@ uv run --locked python runner.py --config "$TRIAL_DIR/100.yaml"
 uv run --locked python runner.py --config "$TRIAL_DIR/1000.yaml"
 ```
 
-The trial rechecks eligibility on each poll. A gap can mature between polls.
-All legs arrive after the configured delay and consume the last observed depth.
-The model assumes books persist between polls. A partial basket uses the same
-sell-back policy, with latency on each attempt. A truncated repair leaves an
-incomplete trial. Settlement needs a final payout in the capture.
+Optional `market.start` and `market.stop` accept ISO timestamps with a UTC
+offset. Start is inclusive. Stop is exclusive. Use boundaries inside the
+recording with at least two observations. A trial starts flat with only the
+books available at that instant. The trial clock advances through gap timers,
+order arrivals, repair attempts and reconciliation. Settlement requires a
+recorded final payout. An unresolved position remains open. A truncated
+repair prevents trial completion.
 
-Use this for controlled comparisons on sampled depth. It cannot measure
-sub-poll survival or market impact. The trial disables stream confirmation,
-candidate approvals, historical survival estimates and background reconciliation.
-It uses the paper broker's fee model. An unresolved position remains open.
+- REST trials assume displayed depth persists between polls. They measure
+  behavior on samples and cannot resolve brief gaps between them.
+- WebSocket trials make decisions in local receipt order. A separate
+  execution reader applies exchange-timed changes through each simulated
+  arrival, including changes received later. The manifest must supply
+  `offset_ms` (local minus exchange time) and `uncertainty_ms`. A missing or
+  decreasing exchange timestamp, a future timestamp beyond that bound, or an
+  update within the bound plus 1 ms of an order arrival invalidates the trial.
+  Each arrival also requires a later exchange update beyond that bound.
+
+The ledger records the execution model, source checksums, environment,
+clock evidence and effective settings. All basket legs share one configured
+latency. These single-event trials use paper fees and assume no impact on
+other traders. Candidate approval lists are empty and extra stream confirmation
+is off. To enable expected miss losses, set `strategy.survival_table` to a
+frozen table built before the trial with matching `min_gap_age`. Its content
+hash is logged. With that table, `strategy.miss_loss_frac` defaults to 0.024.
 
 ## Run the service
 
@@ -78,6 +93,12 @@ uv run python unwind.py --preset low --feed rest
 Every flag of the base trader works here (`--help` lists them). The engine is a
 local copy of the base strategy's modules, presets and `approvals.json`; edit
 them here without affecting the base strategy.
+
+Paper and live services accept optional `--start` and `--stop` timestamps with
+UTC offsets. The process waits until start before opening the service. At stop
+it blocks new baskets and lets active orders and their repairs finish. Use
+either `--stop` or `--duration`. Independent monitors must continue while
+orders or positions remain open.
 
 | Flag | Default | Meaning |
 |---|---|---|

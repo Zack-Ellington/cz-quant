@@ -29,6 +29,7 @@ from czquant.accounting import active_events
 from czquant.basket import classify as classify_legs
 from czquant.basket import ledger_verdicts, price_str
 from czquant.kalshi import Kalshi
+from czquant.kalshi_market import window
 from czquant.live import KalshiLive
 from czquant.paper import Paper
 from feeds import KalshiWSFeed, OrderBookStore, RestPollFeed
@@ -116,6 +117,8 @@ class Config:
     # On the REST feed the legs are re-fetched in one call just before filling.
     max_leg_skew: float = 2.0
     duration_minutes: float | None = None
+    start: float | None = None
+    stop: float | None = None
     # Streamed books: a trade that sweeps several legs reaches us one message at a time, so a
     # gap can be half of someone else's sweep. Before ordering, wait for every message Kalshi
     # stamped up to this long after detection; give up if the feed is further behind than that.
@@ -382,6 +385,7 @@ class Engine:
         self._init_state(cfg)
 
     def _init_state(self, cfg: Config):
+        self._closing = asyncio.Event()
         self.universe: dict[str, dict] = {}
         self.ticker_event: dict[str, str] = {}
         self.dirty: set[str] = set()
@@ -649,10 +653,12 @@ class Engine:
 
     async def allocate_loop(self):
         checked_kill = 0.0
-        while True:
+        while not self._closing.is_set():
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), self.cfg.watchdog_seconds)
             self.wake.clear()
+            if self._closing.is_set():
+                return
             started = time.monotonic()
             if started - checked_kill >= self.cfg.watchdog_seconds:
                 checked_kill = started
@@ -755,6 +761,8 @@ class Engine:
 
     def _risk_block(self, event):
         c = self.cfg
+        if self._outside_window():
+            return "outside_window"
         if self._now() < self.cooldown_until.get(event, 0):
             return "cooldown"
         if event not in self.open_events() and len(self.open_events()) >= c.max_open_events:
@@ -843,9 +851,17 @@ class Engine:
             return
         await self.send_basket(r, timing, detected)
 
+    def _outside_window(self) -> bool:
+        return (self._closing.is_set()
+                or (self.cfg.start is not None and self._now() < self.cfg.start)
+                or (self.cfg.stop is not None and self._now() >= self.cfg.stop))
+
     async def send_basket(self, r: Quote, timing: dict, detected: float) -> dict:
         """Send a re-checked basket, classify its legs, repair uneven fills (czquant.basket
         steps). Returns {"trade_id", "outcomes"} or {"trade_id", "refused"}."""
+        if self._outside_window():
+            self._reject(r.event, "outside_window")
+            return {"refused": {"reason": "outside_window"}}
         context, orders = self._basket(r)
         trade_id = context["trade_id"]
         return await self._dispatch(r, timing, detected, trade_id, context, orders)
@@ -1031,14 +1047,19 @@ class Engine:
                           resumed_positions=len(self.positions), realized=self.realized)
         self._resume()
         await asyncio.to_thread(self._warm_legs)
-        tasks = [asyncio.create_task(t) for t in (self.feed.run(), self.discover_loop(), self.allocate_loop(),
-                                                    self.settle_loop(), self.heartbeat_loop(), *self._extra_tasks())]
+        orders = [asyncio.create_task(t) for t in (self.allocate_loop(), *self._extra_tasks())]
+        tasks = [*orders, *(asyncio.create_task(t) for t in (self.feed.run(), self.discover_loop(),
+                                                             self.settle_loop(), self.heartbeat_loop()))]
         try:
-            if c.duration_minutes:
-                done, _ = await asyncio.wait(tasks, timeout=c.duration_minutes * 60, return_when=asyncio.FIRST_COMPLETED)
+            if c.stop is not None or c.duration_minutes:
+                timeout = max(0.0, c.stop - self._now()) if c.stop is not None else (c.duration_minutes or 0) * 60
+                done, _ = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     task.result()
                     raise RuntimeError("strategy task stopped unexpectedly")
+                self._closing.set()
+                self.wake.set()
+                await asyncio.gather(*orders)
             else:
                 await asyncio.gather(*tasks)
         finally:
@@ -1118,9 +1139,21 @@ def main(argv=None, engine_cls=None, add_arguments=None):
     p.add_argument("--discover", type=float, default=d.discover_minutes, help="minutes between universe refreshes (10)")
     p.add_argument("--settle", type=float, default=d.settle_minutes, help="minutes between settlement checks (5)")
     p.add_argument("--duration", type=_duration, default=None, help="run for H:MM, then stop")
+    p.add_argument("--start", help="earliest service start (ISO 8601 with UTC offset)")
+    p.add_argument("--stop", help="exclusive cutoff for new baskets (ISO 8601 with UTC offset)")
     if add_arguments:
         add_arguments(p, d)
     a = p.parse_args(argv)
+    try:
+        start, stop = window(a.start, a.stop)
+    except ValueError as exc:
+        p.error(str(exc))
+    if stop is not None and a.duration is not None:
+        p.error("--stop and --duration cannot be combined")
+    if start is not None:
+        time.sleep(max(0.0, start - time.time()))
+    if stop is not None and time.time() >= stop:
+        p.error("--stop must be in the future")
     extra = {f: getattr(a, f) for f in engine_cls.config_cls.__dataclass_fields__
              if f not in Config.__dataclass_fields__ and hasattr(a, f)}
     cfg = engine_cls.config_cls(feed=a.feed, bankroll=a.bankroll, max_event_frac=a.max_event_frac, max_total_frac=a.max_total_frac,
@@ -1130,7 +1163,7 @@ def main(argv=None, engine_cls=None, add_arguments=None):
                  refill_seconds=a.refill_seconds, reserve_frac=a.reserve_frac, max_leg_skew=a.max_leg_skew,
                  reserve_max_days=a.reserve_max_days, reserve_min_apr=a.reserve_min_apr, require_candidate_approval=not a.allow_unapproved_candidates,
                  stale_seconds=a.stale_seconds, discover_minutes=a.discover, settle_minutes=a.settle,
-                 duration_minutes=a.duration, confirm_seconds=a.confirm, **extra)
+                 duration_minutes=a.duration, start=start, stop=stop, confirm_seconds=a.confirm, **extra)
     eng = engine_cls(cfg)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         handlers=[logging.StreamHandler(), logging.FileHandler(os.path.join(eng.run_dir, "run.log"))])
