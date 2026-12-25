@@ -1,7 +1,6 @@
 import asyncio
 import json
 from decimal import Decimal
-from typing import Any
 
 import paper_ws
 import unwind
@@ -104,28 +103,6 @@ def test_each_gap_records_how_long_it_lasted(tmp_path, monkeypatch):
     assert 1.5 <= r["seconds"] < 3 and r["ended_by"] == "no_edge" and r["traded"] is False
 
 
-def test_quiet_streamed_books_stay_current_until_the_stream_drops(monkeypatch):
-    # Dec 15 websocket smoke run: books_fresh fell from 4,581 to 1,715 within two minutes
-    # because quiet markets send no messages, so their legs were refused as stale.
-    import feeds
-    from feeds import OrderBookStore
-    now = [1000.0]
-    monkeypatch.setattr(feeds.time, "time", lambda: now[0])
-    store = OrderBookStore()
-    store.stream_since = 990.0
-    store.snapshot("A", [(0.40, 5)], [(0.55, 5)])
-    now[0] = 1100.0
-    store.snapshot("B", [(0.40, 5)], [(0.55, 5)])
-    now[0] = 1500.0
-    assert store.age("A") == 0 and store.skew(["A", "B"]) == 0
-    store.stream_since = None  # disconnected: books age from their last message
-    assert store.age("A") == 500 and store.skew(["A", "B"]) == 100
-    store.stream_since = 1400.0  # reconnected: only books snapshotted since then are live
-    assert store.age("A") == 500
-    store.snapshot("A", [(0.40, 5)], [(0.55, 5)])
-    assert store.age("A") == 0 and store.age("B") == 400
-
-
 def _repair(engine, monkeypatch, held, fill, results, prices):
     """Run repair() against a venue that fills `fill(ticker, nth_try, count)`; returns the orders sent."""
     sent = []
@@ -197,7 +174,7 @@ class _Socket:
 
 
 def _feed(wanted):
-    from feeds import KalshiWSFeed, OrderBookStore
+    from czquant.kalshi_feed import KalshiWSFeed, OrderBookStore
     feed = KalshiWSFeed(OrderBookStore(), credentials=("id", "key"))
     feed._ws, feed.store.stream_since = _Socket(), 0.0  # pyright: ignore[reportAttributeAccessIssue]
     feed.set_tickers(wanted)
@@ -206,50 +183,6 @@ def _feed(wanted):
 
 def _book(kind, seq, ticker, sid=1, **msg):
     return json.dumps({"type": kind, "sid": sid, "seq": seq, "msg": {"market_ticker": ticker, **msg}})
-
-
-def _snap(seq, ticker, sid=1):
-    return _book("orderbook_snapshot", seq, ticker, sid, yes_dollars_fp=[["0.4000", "5.00"]], no_dollars_fp=[["0.5000", "5.00"]])
-
-
-def test_adding_markets_is_not_a_gap_and_a_real_gap_renews_every_market():
-    # Message shapes recorded from Kalshi on Dec 16. Each 10-minute refresh added markets; the
-    # numbered `ok` reply was not counted, so the next message looked like a gap. The sid was
-    # then cancelled but only its first markets renewed, and the rest kept frozen prices.
-    feed = _feed(["A", "B"])
-    asyncio.run(feed._subscribe(["A"]))
-    assert feed.handle(json.dumps({"type": "subscribed", "id": 1, "msg": {"channel": "orderbook_delta", "sid": 1}})) is None
-    assert feed.handle(_snap(1, "A")) is None
-    asyncio.run(feed._subscribe(["B"]))
-    assert feed.handle(json.dumps({"type": "ok", "id": 2, "sid": 1, "seq": 2, "msg": {"market_tickers": ["A", "B"]}})) is None
-    assert feed.handle(_snap(3, "B")) is None and feed.gaps == 0
-
-    assert feed.handle(_book("orderbook_delta", 5, "A", side="yes", price_dollars="0.4000", delta_fp="1.00")) == 1
-    asyncio.run(feed._resubscribe(1))
-    ws: Any = feed._ws
-    assert ws.sent[-2]["params"] == {"sids": [1]}
-    assert ws.sent[-1]["params"]["market_tickers"] == ["A", "B"]
-    assert feed.store.age("A") == feed.store.age("B") == float("inf")  # not tradable until renewed
-    # Late messages from the cancelled sid do not bring back a partial book.
-    assert feed.handle(_book("orderbook_delta", 6, "A", side="yes", price_dollars="0.4000", delta_fp="1.00")) is None
-    assert feed.handle(json.dumps({"type": "unsubscribed", "id": 3, "sid": 1, "seq": 7})) is None
-    assert feed.store.age("A") == float("inf")
-    feed.handle(json.dumps({"type": "subscribed", "id": 4, "msg": {"channel": "orderbook_delta", "sid": 2}}))
-    feed.handle(_snap(1, "A", 2))
-    feed.handle(_snap(2, "B", 2))
-    assert feed.store.age("A") == feed.store.age("B") == 0 and feed.gaps == 1
-
-
-def test_markets_added_to_a_cancelled_subscription_or_refused_are_subscribed_again():
-    feed = _feed(["A", "B", "C"])
-    asyncio.run(feed._subscribe(["A"]))
-    feed.handle(json.dumps({"type": "subscribed", "id": 1, "msg": {"channel": "orderbook_delta", "sid": 1}}))
-    asyncio.run(feed._subscribe(["B"]))
-    asyncio.run(feed._resubscribe(1))  # B's request was still in flight
-    feed.handle(json.dumps({"type": "ok", "id": 2, "sid": 1, "seq": 9, "msg": {"market_tickers": ["A", "B"]}}))
-    asyncio.run(feed._subscribe(["C"]))
-    feed.handle(json.dumps({"type": "error", "id": 5, "msg": {"code": 7, "msg": "Unknown subscription ID"}}))
-    assert feed.wanted - feed.subscribed == {"B", "C"}
 
 
 # -- price change to order ---------------------------------------------------
@@ -281,23 +214,6 @@ def _two_legs(tmp_path, monkeypatch, **cfg):
 def _delta(feed, ticker, side, price, delta, at, seq):
     feed._seq[1] = seq - 1
     feed.handle(_book("orderbook_delta", seq, ticker, side=side, price_dollars=str(price), delta_fp=str(delta), ts_ms=at * 1000))
-
-
-def test_tops_follow_every_change_and_only_moves_are_flagged():
-    from feeds import LocalBook
-    b = LocalBook()
-    b.snapshot([(0.40, 5), (0.39, 5)], [(0.50, 5)])
-    b.moved = False
-    b.apply_delta("yes", 0.39, 5)
-    b.apply_delta("yes", 0.40, -1)
-    b.apply_delta("no", 0.45, 5)
-    assert (b.top_yes, b.top_no, b.moved) == (0.40, 0.50, False)
-    b.apply_delta("yes", 0.40, -4)
-    assert (b.top_yes, b.moved) == (0.39, True)
-    b.apply_delta("no", 0.55, 1)
-    assert b.top_no == 0.55
-    b.apply_delta("yes", 0.39, -10)
-    assert b.top_yes == 0.0
 
 
 def test_the_first_check_never_hides_a_basket_the_full_evaluation_would_take(tmp_path, monkeypatch):
@@ -465,7 +381,7 @@ def test_fills_use_rest_whenever_the_stream_cannot_be_trusted(monkeypatch):
     import time
 
     import stream_venue
-    from feeds import OrderBookStore
+    from czquant.kalshi_feed import OrderBookStore
     monkeypatch.setattr(stream_venue, "CATCH_UP_SECONDS", 0.01)
     venue = stream_venue.StreamVenue(_Rest())
     assert venue.book("A")["source"] == "rest"  # no stream yet

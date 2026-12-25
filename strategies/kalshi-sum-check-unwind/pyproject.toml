@@ -6,7 +6,6 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "czquant",
-    "websockets>=13",
     "cryptography>=42",
     "httpx>=0.28.1",
 ]
