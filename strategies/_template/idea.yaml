@@ -1,0 +1,5 @@
+# Where this strategy came from, so results can be traced back to the claim they test.
+# idea: path or link to the idea write-up (research/<topic>/README.md, an issue, a doc).
+idea: TODO
+claim: TODO one sentence, the same as the README's Claim
+status: template  # idea | backtest | paper | live | retired

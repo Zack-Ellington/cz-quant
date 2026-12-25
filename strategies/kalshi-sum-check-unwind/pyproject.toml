@@ -7,7 +7,6 @@ requires-python = ">=3.12"
 dependencies = [
     "czquant",
     "cryptography>=42",
-    "httpx>=0.28.1",
 ]
 
 [tool.uv]
