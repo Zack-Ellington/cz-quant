@@ -27,6 +27,45 @@ market collects Kalshi public metadata and books. It writes market records,
 paper snapshots, and health. Confirmed outcomes settle paper lots through
 the broker. With no exposure to collect, it records a market-list probe.
 
+### Record and replay a Kalshi event
+
+To capture five full-depth polls, select an event and a new file outside
+the checkout. Each poll records the event, its current market membership,
+the series fee schedule, and the books used for marks and paper settlement.
+The collector continues to follow unrelated positions in the ledger.
+Only the selected event goes into the recording.
+
+```bash
+uv run --locked czquant monitor market --event "$EVENT" \
+  --record "$STRATEGY_RUNS_DIR/event.jsonl" --samples 5 --interval 1
+```
+
+Use a new path on each start. Omitting `--samples` records until stopped.
+An incomplete poll writes an error record and degrades health. Replaying
+through an error raises an exception so unavailable depth cannot be reused.
+The [public REST books](https://docs.kalshi.com/api-reference/market/get-multiple-market-orderbooks)
+arrive in batches of up to 100 markets. The requested interval is a target.
+Polling can miss changes between observations. These books cannot establish
+millisecond execution probability or queue priority.
+
+```python
+from czquant.kalshi_market import KalshiMarket
+
+market = KalshiMarket.replay(path)
+while market.advance():
+    books = market.snapshot(list(market.tickers))
+    print(market.now(), market.event["event_ticker"], books)
+```
+
+Use `KalshiMarket.current(event_ticker)` for the same reads with a new
+public poll per advance. `market(ticker)` and `book(ticker)` return raw
+metadata and depth for the paper broker. The event and series are available
+on the same observation. `received(ticker)` gives the local UTC epoch
+seconds for that book. The poll becomes available at the last batch receipt.
+During replay, `next_at()` returns the next poll time or `None`.
+`advance_to(epoch_seconds)` includes all polls through that instant.
+It raises `EOFError` for a deadline beyond the recording.
+
 For international Polymarket tokens, use:
 
 ```bash
