@@ -1,14 +1,13 @@
 # Operator CLI
 
 The shared czquant CLI manages accounts, portfolios, monitoring and reporting
-independently of strategy execution. These operations live in packages/czquant;
-no strategy environment is required. All shell examples in this guide run from
+independently of strategy execution. It can also start a configured strategy
+in that strategy's own environment. All shell examples in this guide run from
 the repository root with STRATEGY_RUNS_DIR exported as described under
 [State directory](#state-directory).
 
 ```bash
-uv sync --locked --project packages/czquant
-uv run --project packages/czquant czquant --help
+uv run --locked czquant --help
 ```
 
 Portfolio commands use the portfolios create/list/inspect/delete subcommands.
@@ -20,6 +19,37 @@ uv run --project packages/czquant czquant portfolios create --config experiments
 uv run --project packages/czquant czquant portfolios list
 uv run --project packages/czquant czquant portfolios inspect game-a --events 20
 ```
+
+## Strategy runners
+
+List the configured strategies in this checkout, then select one by directory
+name. This example runs a [reviewed cross-market pair](../strategies/cross-market-polymarket/README.md)
+on an existing portfolio. Check the config first. Live mode can place orders.
+
+```bash
+uv run --locked czquant strategy --help
+uv run --locked czquant strategy cross-market-polymarket --config experiments/my-run/config.yaml
+```
+
+The launcher passes the absolute config path to the selected strategy. A relative
+`--runs-dir` or `STRATEGY_RUNS_DIR` is resolved from the caller's directory.
+The launcher opens no ledger. The runner owns config validation, input paths,
+mode selection and execution. The cross-market runner resolves `pair_file`
+relative to its config.
+
+To expose a configured run, put `runner.py` beside the strategy's
+`pyproject.toml` and `uv.lock` under `strategies/<id>/`. The launcher runs
+`uv run --locked python runner.py --config FILE` from that directory. No
+shared strategy registry is needed.
+
+Local entry points have separate purposes. Run these from their own directories.
+
+| Owner | Command | Purpose |
+|---|---|---|
+| [Kalshi unwind](../strategies/kalshi-sum-check-unwind/) | `uv run python unwind.py --help` | Paper and live service options |
+| Kalshi unwind research | `uv run python sum_history.py --help` | Download and study historical candles |
+| [Election prediction](../strategies/2026-midterm-prediction-arbitrage/) and [dependence](../strategies/2026-midterm-dependence-arbitrage/) | `uv run strategy --help` | Model options, quote snapshots and trading controls |
+| [Basket template](../strategies/_template/) | `uv run python strategy.py --help` | Configure a new basket detector |
 
 ## Accounts and credentials
 

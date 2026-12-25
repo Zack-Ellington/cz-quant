@@ -31,7 +31,7 @@ The default is one paper scan. No qualifying basket is a valid result. Creation
 refuses reused IDs; to resume the same portfolio, run only the strategy:
 
 ```bash
-uv run --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/runner.py \
+uv run --locked czquant strategy cross-market-polymarket \
   --config experiments/my-paper-run/config.example.yaml
 ```
 

@@ -10,6 +10,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: uv run --locked --project tools/czlint czlint
+      - run: uv run --locked czquant strategy --help
   ruff:
     # One repo-wide config (ruff.toml). Inactive projects are listed there in extend-exclude.
     runs-on: ubuntu-latest
