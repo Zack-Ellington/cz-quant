@@ -134,6 +134,17 @@ def test_capture_includes_all_eligible_events_before_strategy_filters(monitor):
     assert records[-1]["kind"] == "ready"
 
 
+def test_cli_can_pin_sealed_market_data_during_collection(monitor, tmp_path, monkeypatch, capsys):
+    run, path, _, _ = monitor
+    run("--once")
+    target = tmp_path / "pinned"
+    monkeypatch.setattr(sys, "argv", ["czquant", "archive", str(path), "--freeze", str(target)])
+    cli.main()
+    assert json.loads(capsys.readouterr().out) == archive_info(target)
+    with pytest.raises(SystemExit):
+        cli.main()
+
+
 def test_wait_for_all_batches_before_ready(monitor):
     run, path, venue, sockets = monitor
     socket = sockets[0]
