@@ -10,6 +10,7 @@ from czquant.accounting import State
 from czquant.kalshi_universe import KalshiUniverse
 from czquant.report import timestamp
 from czquant.store import decimal
+from market_evidence import consistent
 from unwind_baskets import project
 
 Row = dict[str, Any]
@@ -58,23 +59,23 @@ class ClosingUniverse:
         flows, residual = project(list(state.lots.values()), self.catalog, end)
         for ticker, payout in row['settled_yes_payouts'].items():
             evidence = market.market(ticker)
-            if (evidence['status'] not in ('settled', 'finalized')
+            if (not consistent(evidence, end) or evidence['status'] not in ('settled', 'finalized')
                     or decimal(evidence['settlement_value_dollars']) != payout):
                 raise ValueError('trial settlement contradicts the cutoff archive')
         remainder = State(lots={str(i): lot for i, lot in enumerate(residual)})
         marks = {}
         for ticker in {lot['market'] for lot in residual}:
             book = market.book(ticker)
-            if book:
+            evidence = market.market(ticker)
+            if book and consistent(evidence, end):
                 marks[ticker] = {'effective_at': datetime.fromtimestamp(market.received(ticker), UTC).isoformat(),
-                                 'data': {'market': market.market(ticker), 'book': book}}
+                                 'data': {'market': evidence, 'book': book}}
         mark, low, high, missing = report.value(remainder, marks, end)
         blocked = bool(row['pending_orders'] or state.prepaid or state.reservations)
-        valid = not blocked and mark is not None
         cashflows = [(timestamp(flow['payment_at']), flow['amount']) for flow in flows]
         proceeds = sum((amount for _, amount in cashflows), Decimal(0))
         projected = discounted = None
-        if valid and mark is not None:
+        if not blocked and mark is not None:
             projected = state.cash - row['capital'] + proceeds + mark
             discounted = sum((cash / factor(rate, start, at) for at, cash in
                               [*trading, *cashflows, (end, mark)]), Decimal(0))

@@ -394,7 +394,7 @@ def test_same_outcome_for_opposite_holdings_stays_comparable(tmp_path):
     assert mixed['marked_comparable'] and [row['marked_rank'] for row in mixed['trials']] == [2, 1, 2]
 
 
-def universe(path, *, extra_at=0, fresh=False):
+def universe(path, *, extra_at=0, fresh=False, evidence=None):
     start = 1735689600
     end = start + 3 * 86400
 
@@ -403,6 +403,8 @@ def universe(path, *, extra_at=0, fresh=False):
                     'market_type': 'binary', 'settlement_bounds_type': 'default',
                     'expected_expiration_time': '2025-12-31T23:00:00Z', 'settlement_timer_seconds': 3600}
                    for t in tickers]
+        if evidence and at > start:
+            markets[0].update(evidence)
         return {'at': at, 'kind': 'catalog', 'series': {'S': {'ticker': 'S'}}, 'events': [
             {'event_ticker': 'E', 'series_ticker': 'S', 'mutually_exclusive': True, 'markets': markets}]}
 
@@ -419,6 +421,8 @@ def universe(path, *, extra_at=0, fresh=False):
             archive.write({'at': end - 10, 'kind': 'frame', 'frame': {
                 'type': 'orderbook_delta', 'sid': 1, 'seq': 3, 'msg': {
                     'market_ticker': 'A', 'price_dollars': '0.40', 'side': 'yes', 'delta_fp': '1'}}})
+        if evidence:
+            archive.write(catalog('AB', end - 5))
         archive.write(catalog('ABC', end + extra_at))
         archive.write({'at': end + 1, 'kind': 'heartbeat'})
     info = archive_info(path)
@@ -494,3 +498,34 @@ def test_unwind_rejects_mismatched_input_or_pending_trades(tmp_path):
         wrong = candidate(tmp_path / str(i), outcomes=(), **{**cfg, **change})
         with pytest.raises(ValueError, match=r'archive|matching explicit'):
             compare([a, wrong], Decimal(0), rank=True, unwind_settlement=dataset)
+
+
+@pytest.mark.parametrize('evidence', [
+    {'result': 'yes'}, {'settlement_value_dollars': '1'}, {'settlement_ts': '2025-01-02T00:00:00Z'},
+    {'close_time': '2025-01-03T00:00:00Z'}, {'updated_time': '2025-01-05T00:00:00Z'},
+])
+def test_residual_cannot_use_contradictory_active_quotes(tmp_path, evidence):
+    dataset = tmp_path / 'archive'
+    cfg = universe(dataset, fresh=True, evidence=evidence)
+    a = candidate(tmp_path / 'residual', outcomes=(None,), **cfg)
+    b = candidate(tmp_path / 'idle', outcomes=(), **cfg)
+    result = compare([a, b], Decimal(0), rank=True, unwind_settlement=dataset)
+    assert result['projected_diagnostic'] == 'incomplete_residual_marks'
+    assert result['trials'][0]['missing_residual_marks'] == ['A']
+    assert all(row['projected_rank'] is None for row in result['trials'])
+
+
+@pytest.mark.parametrize('change', [{}, {'result': 'no'}, {'settlement_ts': '2025-01-05T00:00:00Z'}])
+def test_booked_settlement_requires_consistent_cutoff_evidence(tmp_path, change):
+    dataset = tmp_path / 'archive'
+    evidence = {'status': 'finalized', 'result': 'yes', 'settlement_value_dollars': '1', **change}
+    cfg = universe(dataset, evidence=evidence)
+    a = candidate(tmp_path / 'settled', **cfg)
+    b = candidate(tmp_path / 'idle', outcomes=(), **cfg)
+    if change:
+        with pytest.raises(ValueError, match='contradicts'):
+            compare([a, b], Decimal(0), rank=True, unwind_settlement=dataset)
+    else:
+        first = compare([a, b], Decimal('0.05'), rank=True, unwind_settlement=dataset)['trials'][0]
+        assert not first['projected_payments']
+        assert first['discounted_pnl'] == first['projected_discounted_pnl']

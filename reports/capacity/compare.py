@@ -13,6 +13,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any
 
+import market_evidence
 import settlement
 import unwind_baskets
 from czquant import accounting, kalshi_universe, report
@@ -173,14 +174,9 @@ def _mark(data: Row, end: datetime) -> Row | None:
     received = datetime.fromtimestamp(data['received'], UTC)
     if not 0 <= (end - received).total_seconds() <= 120:
         return None
-    payout, result = market.get('settlement_value_dollars'), market.get('result')
-    if market.get('status') in ('settled', 'finalized'):
-        if payout is None or result not in (None, '', 'yes', 'no', 'scalar'):
-            return None
-        if result in ('yes', 'no') and decimal(payout) != int(result == 'yes'):
-            return None
-    elif market.get('status') not in ('active', 'open') or payout is not None or result:
+    if not market_evidence.consistent(market, end):
         return None
+    payout = market.get('settlement_value_dollars')
     return {'data': data, 'effective_at': received.isoformat(), 'yes_payout': decimal(payout) if payout is not None else None}
 
 
@@ -331,7 +327,7 @@ def compare(roots: list[Path], rate: Decimal, *, rank: bool = False, unwind_sett
         if not comparable and not inconsistent:
             diagnostic = 'unresolved'
         _rank(rows, 'net_usd_per_day', 'rank', diagnostic)
-    sources = [__file__, accounting.__file__, report.__file__]
+    sources = [__file__, accounting.__file__, report.__file__, market_evidence.__file__]
     if universe is not None:
         sources.extend([settlement.__file__, unwind_baskets.__file__, kalshi_universe.__file__])
         marked.update(_projected(rows, rank, inconsistent))

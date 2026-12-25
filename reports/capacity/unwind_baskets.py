@@ -7,6 +7,7 @@ from typing import Any
 
 from czquant.report import timestamp
 from czquant.store import decimal
+from market_evidence import consistent
 
 Row = dict[str, Any]
 ZERO = Decimal(0)
@@ -25,24 +26,20 @@ def _basket(event: Row, key: str, counts: Counter[str], held: set[str], end: dat
                 or market['market_type'] != 'binary' or decimal(market['notional_value_dollars']) != 1
                 or market['settlement_bounds_type'] != 'default'):
             return None
-        if any(timestamp(market[field]) > end for field in ('created_time', 'updated_time', 'open_time', 'settlement_ts')
-               if market.get(field) is not None):
+        if not consistent(market, end):
             return None
         if market['status'] != 'active':
             if (ticker in held or market['status'] not in ('settled', 'finalized') or market.get('result') != 'no'
                     or decimal(market['settlement_value_dollars']) != 0):
                 return None
             continue
-        if (ticker not in held or market.get('result') or market.get('settlement_value_dollars') is not None
-                or market.get('settlement_ts') is not None):
+        if ticker not in held:
             return None
         expected = timestamp(market['expected_expiration_time']).astimezone(UTC)
         timer = market['settlement_timer_seconds']
         if expected <= end or type(timer) is not int or timer < 0:
             return None
         if market.get('latest_expiration_time') is not None and timestamp(market['latest_expiration_time']) < expected:
-            return None
-        if market.get('close_time') is not None and timestamp(market['close_time']) <= end:
             return None
         dates.add((expected, timer))
         active.append(ticker)
