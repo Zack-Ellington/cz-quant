@@ -667,6 +667,9 @@ class Engine:
             await self._allocate()
             await asyncio.sleep(max(0.0, self.cfg.min_scan_seconds - (time.monotonic() - started)))
 
+    def _ranked(self) -> list[Quote]:
+        return sorted(self.opps.values(), key=lambda q: (-q.apr, q.event))
+
     async def _allocate(self):
         """Evaluate every changed event, then trade what is allowed, best APR first."""
         dirty, self.dirty = self.dirty, set()
@@ -690,7 +693,7 @@ class Engine:
                 self._opp_gone(ev, why)
             await asyncio.sleep(0)  # let the feed apply waiting messages between evaluations
         if not self.halted:
-            for q in sorted(self.opps.values(), key=lambda q: q.apr, reverse=True):  # highest APR first
+            for q in self._ranked():
                 block = self._risk_block(q.event) or self._gate(q)
                 if block == "too_young":
                     continue  # woken when it is old enough; not a reject
