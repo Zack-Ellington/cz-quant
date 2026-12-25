@@ -15,9 +15,9 @@ class _Socket:
         self.sent.append(json.loads(raw))
 
 
-def _feed(wanted):
+def _feed(wanted) -> Any:
     feed = KalshiWSFeed(OrderBookStore(), credentials=("id", "key"))
-    feed._ws, feed.store.stream_since = _Socket(), 0.0  # pyright: ignore[reportAttributeAccessIssue]
+    feed._ws, feed.store.stream_since = _Socket(), 0.0
     feed.set_tickers(wanted)
     return feed
 
