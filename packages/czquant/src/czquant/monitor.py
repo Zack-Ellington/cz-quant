@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import time
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -16,6 +18,7 @@ from .accounting import portfolio_state, replay, venue_of
 from .book import levels
 from .broker import PRIMARY, Broker, scope
 from .kalshi import Kalshi
+from .kalshi_market import KalshiMarket
 from .operator import account_of, active_live, kalshi_cash, kalshi_positions
 from .paper import update_consumed
 from .polymarket import Polymarket, is_polymarket
@@ -25,7 +28,10 @@ from .store import Store, decimal, utc
 log = logging.getLogger(__name__)
 
 
-def market_pass(store: Store, api: Any) -> dict[str, Any]:
+def market_pass(store: Store, api: Any, *, captured: KalshiMarket | None = None,
+                capture_error: str | None = None) -> dict[str, Any]:
+    if isinstance(api, KalshiMarket):
+        captured = api
     portfolios = store.pools("kalshi")
     paper = {p["id"] for p in portfolios if p["mode"] == "paper"}
     states = {p["id"]: replay(store.events(p["id"], kinds=("transaction", "correction"))) for p in portfolios}
@@ -36,21 +42,29 @@ def market_pass(store: Store, api: Any) -> dict[str, Any]:
         tickers.update(p["metadata"].get("watch", []))
     # Collect only this venue; other or retired namespaces are never sent to Kalshi.
     tickers = {t for t in tickers if venue_of(t) == "kalshi"}
-    if not tickers:
+    if captured is not None:
+        tickers.update(captured.tickers)
+    if not tickers and not isinstance(api, KalshiMarket):
         # A real public-data probe, even for no-trade portfolios.
         probe = api.get("/markets", {"limit": 1, "status": "open"}).get("markets", [])
         # Listing may include short-lived generated markets that disappear before
         # their detail request. With no exposure, the listing itself is the probe.
         store.append("market_probe", {"returned": len(probe)})
-    errors = []
+    errors = [{"reason": capture_error}] if capture_error else []
     for ticker in sorted(tickers):
         try:
-            market = api.market(ticker)
-            raw = api.book(ticker) if market.get("status") not in ("settled", "finalized") else {}
-            observed = utc()
+            if captured is not None and ticker in captured.tickers:
+                market, raw = captured.market(ticker), captured.book(ticker)
+                observed = datetime.fromtimestamp(captured.received(ticker), UTC).isoformat(timespec="microseconds")
+                now = captured.now()
+            else:
+                market = api.market(ticker)
+                raw = api.book(ticker) if market.get("status") not in ("settled", "finalized") else {}
+                observed = utc()
+                now = time.time()
             store.append("market", {"ticker": ticker, "market": market, "book": raw}, at=observed)
             with store.transaction():
-                update_consumed(store, ticker, levels(raw), time.time())
+                update_consumed(store, ticker, levels(raw), now)
             final = market.get("status") in ("settled", "finalized")
             payout = market.get("settlement_value_dollars")
             if final and payout is not None:
@@ -63,7 +77,8 @@ def market_pass(store: Store, api: Any) -> dict[str, Any]:
                             broker.settle(lot_id, str(payout), {"market": market, "observed_at": observed})
             elif final:
                 errors.append({"market": ticker, "reason": "missing_final_payout"})
-            time.sleep(0.1)
+            if captured is None or ticker not in captured.tickers:
+                time.sleep(0.1)
         except Exception as exc:
             errors.append({"market": ticker, "reason": type(exc).__name__})
             log.exception("market observation failed for %s", ticker)
@@ -598,22 +613,40 @@ def polymarket_us_pass(store: Store, client: PolymarketUS) -> dict[str, Any]:
     return status
 
 
-def run_monitor(root: str, component: str, interval: float = 60, once: bool = False) -> None:
+def run_monitor(root: str, component: str, interval: float = 60, once: bool = False, *,
+                event: str | None = None, record: Path | None = None, samples: int | None = None) -> None:
     store = Store(root)
     api: Any = (Polymarket.from_env() if component == "polymarket" else
                 PolymarketUS.from_env() if component == "polymarket-us" else
                 Kalshi(authenticated=component == "account"))
     passes = {"market": market_pass, "account": account_pass,
               "polymarket": polymarket_pass, "polymarket-us": polymarket_us_pass}
-    while True:
-        start = time.monotonic()
-        try:
-            status = passes[component](store, api)
-            log.info("%s", json.dumps(status))
-        except Exception as exc:
-            store.append("health", {"component": component, "status": "failed", "error": type(exc).__name__})
-            raise  # The service manager restarts it; never conceal dead collector tasks.
-        if once:
-            store.close()
-            return
-        time.sleep(max(1, interval - (time.monotonic() - start)))
+    source = KalshiMarket.current(event, api=api) if event else None
+    try:
+        with record.open("x", encoding="utf-8") if record else nullcontext() as stream:
+            count = 0
+            while True:
+                start = time.monotonic()
+                if source is not None and stream is not None:
+                    try:
+                        source.advance()
+                    except Exception as exc:
+                        log.exception("Kalshi capture failed for %s", event)
+                        error = type(exc).__name__
+                        print(json.dumps({"v": 1, "at": time.time(), "error": error}), file=stream, flush=True)
+                        status = market_pass(store, api, capture_error=error)
+                    else:
+                        source.write(stream)
+                        status = market_pass(store, api, captured=source)
+                else:
+                    status = passes[component](store, api)
+                log.info("%s", json.dumps(status))
+                count += 1
+                if once or count == samples:
+                    return
+                time.sleep(max(1, interval - (time.monotonic() - start)))
+    except Exception as exc:
+        store.append("health", {"component": component, "status": "failed", "error": type(exc).__name__})
+        raise
+    finally:
+        store.close()
