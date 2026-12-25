@@ -174,3 +174,35 @@ def test_rest_rotates_at_full_observation_without_extra_seed(tmp_path):
     assert tape_info(path)["count"] == 2
     assert replay(path) == [(100, 10), (103, 13)]
     assert replay(path / "000002.jsonl.gz") == [(103, 13)]
+
+
+def test_manifest_binds_source_and_all_seals(tmp_path):
+    path = tmp_path / "run"
+    record(path)
+    info = tape_info(path)
+    expected = [tape_info(path / name)["manifest_sha256"] for name in info["segments"]]
+    assert info["segment_sha256"] == expected
+    payload = dict(info)
+    expected_digest = payload.pop("manifest_sha256")
+    canonical = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    assert hashlib.sha256(canonical).hexdigest() == expected_digest
+
+
+def test_visible_chunks_without_completed_session_are_recoverable_individually(tmp_path):
+    path = tmp_path / "run"
+    record(path)
+    (path / "manifest.json").rename(path / "unpublished")
+    with pytest.raises(ValueError, match="manifest"):
+        tape_info(path)
+    assert replay(path / "000002.jsonl.gz") == [(100, 10), (102, 13), (103, 13)]
+
+
+def test_bounded_replay_checks_later_segment_corruption(tmp_path):
+    path = tmp_path / "run"
+    record(path)
+    chunk = path / "000003.jsonl.gz"
+    chunk.write_bytes(chunk.read_bytes()[:-4])
+    market = KalshiMarket.replay(path, stop="1970-01-01T00:01:42+00:00")
+    with pytest.raises(ValueError, match="damaged"):
+        while market.advance():
+            pass

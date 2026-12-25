@@ -12,6 +12,7 @@ import time
 import uuid
 import zlib
 from collections.abc import Iterator
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -21,17 +22,18 @@ DEFAULT_MIN_FREE_BYTES = 1 << 30
 DEFAULT_MAX_BYTES = 10 << 30
 
 
-def _encode(row: Row) -> bytes:
-    return (json.dumps(row, allow_nan=False, separators=(",", ":"), sort_keys=True) + "\n").encode()
+def _encode(row: Row, *, canonical: bool = False) -> bytes:
+    return (json.dumps(row, allow_nan=False, separators=(",", ":"), sort_keys=canonical) + "\n").encode()
 
 
 def _manifest(path: Path) -> Path:
     return path / "manifest.json" if path.is_dir() else path.with_name(path.name + ".manifest.json")
 
 
-def _publish(path: Path, data: Row) -> None:
+def _publish(path: Path, data: Row) -> str:
     target = _manifest(path)
-    payload = {**data, "manifest_sha256": hashlib.sha256(_encode(data)).hexdigest()}
+    digest = hashlib.sha256(_encode(data, canonical=True)).hexdigest()
+    payload = {**data, "manifest_sha256": digest}
     tmp = target.with_name(target.name + ".tmp")
     with tmp.open("xb") as f:
         f.write(_encode(payload))
@@ -44,6 +46,7 @@ def _publish(path: Path, data: Row) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
+    return digest
 
 
 def _metadata(path: Path) -> Row:
@@ -51,11 +54,14 @@ def _metadata(path: Path) -> Row:
     if not manifest.is_file():
         raise ValueError("missing Kalshi recording manifest")
     meta = json.loads(manifest.read_bytes())
-    if not isinstance(meta, dict) or meta.pop("manifest_sha256", None) != hashlib.sha256(_encode(meta)).hexdigest():
+    if not isinstance(meta, dict):
+        raise ValueError("invalid Kalshi manifest")
+    digest = meta.pop("manifest_sha256", None)
+    if digest != hashlib.sha256(_encode(meta, canonical=True)).hexdigest():
         raise ValueError("invalid Kalshi manifest checksum")
     if meta.get("version") != 1 or meta.get("complete") is not True:
         raise ValueError("interrupted or unsealed Kalshi recording")
-    return meta
+    return {**meta, "manifest_sha256": digest}
 
 
 class _Coverage:
@@ -115,12 +121,14 @@ class Tape:
                  chunk_seconds: float = DEFAULT_CHUNK_SECONDS, min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
                  max_bytes: int = DEFAULT_MAX_BYTES):
         if (not event or not environment or policy not in {"rest", "websocket"} or not isinstance(clock, dict)
-                or not math.isfinite(chunk_seconds) or chunk_seconds <= 0 or min_free_bytes < 0 or max_bytes <= 0):
+                or not math.isfinite(chunk_seconds) or chunk_seconds <= 0
+                or type(min_free_bytes) is not int or min_free_bytes < 0 or type(max_bytes) is not int or max_bytes <= 0):
             raise ValueError("invalid Kalshi capture policy or disk limits")
         self.path = Path(path)
         self.segmented = self.path.suffix != ".jsonl"
         self.meta = {"version": 1, "session": uuid.uuid4().hex, "event": event, "environment": environment,
-                     "policy": policy, "clock": clock, "chunk_seconds": chunk_seconds}
+                     "policy": policy, "clock": deepcopy(clock), "chunk_seconds": chunk_seconds}
+        _encode(self.meta, canonical=True)
         self.chunk_seconds = chunk_seconds
         self.min_free_bytes = min_free_bytes
         self.max_bytes = max_bytes
@@ -128,6 +136,7 @@ class Tape:
         self._free = 0
         self._checked = -math.inf
         self._parts: list[str] = []
+        self._seals: list[str] = []
         self._all = _Coverage(event, policy)
         self._segment = _Coverage(event, policy)
         self._closed = False
@@ -182,17 +191,17 @@ class Tape:
             self._raw.close()
             self._raw = None
         meta = {**self.meta, **self._segment.fields(), "seed": self._seed, "complete": complete}
-        _publish(self._current, meta)
+        self._seals.append(_publish(self._current, meta))
         self._parts.append(self._current.name)
 
     def write(self, row: Row) -> None:
         """Write a complete checkpoint or subsequent ordered frame. Never bridge a disconnect."""
-        from .kalshi_market import KalshiDepth
+        from .kalshi_market import KalshiDepth, KalshiMarket
 
         if self._closed or self._failed:
             raise ValueError("Kalshi tape is closed or interrupted")
-        at = row["at"]
         self._failed = True
+        at = row["at"]
         if self.segmented and (self._raw is None or at - self._start >= self.chunk_seconds):
             self._seal(True)
             self._open(self.path / f"{len(self._parts) + 1:06d}.jsonl.gz")
@@ -201,6 +210,8 @@ class Tape:
             self._seed = self._depth is not None and "frame" in row
             if self._seed and self._depth is not None:
                 self._append(self._depth.poll(self._event, self._series, self._all.end), seed=True)
+        if "frame" not in row:
+            KalshiMarket.from_poll(row)
         if "frame" in row and self._depth is not None:
             self._depth.apply(row["frame"])
         elif "stream" in row:
@@ -222,7 +233,8 @@ class Tape:
             self._out.write(_encode({"v": 1, "at": time.time(), "error": reason}))
         self._seal(self.segmented and not self._failed and self._segment.count > 0)
         if self.segmented:
-            _publish(self.path, {**self.meta, "complete": False, "error": reason, "segments": self._parts})
+            _publish(self.path, {**self.meta, "complete": False, "error": reason, "segments": self._parts,
+                                 "segment_sha256": self._seals})
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         if self._closed:
@@ -233,7 +245,8 @@ class Tape:
         self._closed = True
         self._seal(True)
         if self.segmented:
-            _publish(self.path, {**self.meta, **self._all.fields(), "complete": True, "segments": self._parts})
+            _publish(self.path, {**self.meta, **self._all.fields(), "complete": True, "segments": self._parts,
+                                 "segment_sha256": self._seals})
 
 
 def _verified(path: Path, meta: Row) -> Iterator[Row]:
@@ -241,11 +254,15 @@ def _verified(path: Path, meta: Row) -> Iterator[Row]:
     files = meta.get("segments") if path.is_dir() else [path.name]
     if not isinstance(files, list) or not files:
         raise ValueError("missing Kalshi segments")
+    if path.is_dir() and len(meta["segment_sha256"]) != len(files):
+        raise ValueError("missing Kalshi segment seal")
     for i, name in enumerate(files, 1):
         if path.is_dir() and name != f"{i:06d}.jsonl.gz":
             raise ValueError("missing or unordered Kalshi segments")
         part = path / name if path.is_dir() else path
         info = _metadata(part) if path.is_dir() else meta
+        if path.is_dir() and info["manifest_sha256"] != meta["segment_sha256"][i - 1]:
+            raise ValueError("Kalshi segment seal mismatch")
         if any(info[k] != meta[k] for k in ("session", "event", "environment", "policy", "clock")):
             raise ValueError("mixed recording sessions")
         piece = _Coverage(meta["event"], meta["policy"])
@@ -283,9 +300,15 @@ def read_rows(path: str | Path) -> Iterator[Row]:
 
 
 def tape_info(path: str | Path) -> Row:
-    """Validate all sealed rows and return source, clock, SHA-256, time, sequence and count evidence."""
+    """Validate the entire recording. SHA-256 covers uncompressed rows, excluding rotation seeds for a directory.
+
+    manifest_sha256 binds the source, clock, coverage and ordered segment seals.
+    """
     source = Path(path)
-    meta = _metadata(source)
-    for _ in read_rows(source):
-        pass
+    try:
+        meta = _metadata(source)
+        for _ in _verified(source, meta):
+            pass
+    except (OSError, EOFError, KeyError, TypeError, zlib.error) as exc:
+        raise ValueError("damaged or incomplete Kalshi recording") from exc
     return meta
