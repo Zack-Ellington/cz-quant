@@ -58,6 +58,7 @@ def test_repair_retries_the_unsold_remainder_and_records_it(tmp_path, monkeypatc
     store = Store(tmp_path)
     store.create_pool("unwind", "kalshi")
     engine = UnwindEngine(UnwindConfig(unwind_delay=0))
+    engine.universe = {"E": {"eligible": False, "tickers": ["MIL", "TB"]}}
     sent = []
 
     async def submit(pending, context):
@@ -273,7 +274,7 @@ def _two_legs(tmp_path, monkeypatch, **cfg):
     engine.venue.rest = _Rest()
     for k, v in {"latency": 0.0, "min_net": 0.1, "max_apr": None, "min_gap_age": 0.0, "max_feed_lag": 1e12, **cfg}.items():
         setattr(engine.cfg, k, v)
-    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "tickers": ["A", "B"],
+    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "eligible": True, "tickers": ["A", "B"],
                              "settle_ts": time.time() + 86400, "fee_type": "quadratic", "fee_mult": 1.0}}
     engine.ticker_event = {"A": "E", "B": "E"}
     feed = _feed(["A", "B"])
@@ -799,7 +800,7 @@ def test_a_live_basket_sends_every_leg_to_kalshi(tmp_path, monkeypatch):
     for k, v in {"latency": 0.0, "min_net": 0.1, "max_apr": None, "min_gap_age": 0.0, "max_feed_lag": 1e12,
                  "confirm_seconds": 0, "bankroll": 100.0}.items():
         setattr(engine.cfg, k, v)
-    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "tickers": ["A", "B"],
+    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "eligible": True, "tickers": ["A", "B"],
                              "settle_ts": time.time() + 86400, "fee_type": "quadratic", "fee_mult": 1.0}}
     engine.ticker_event = {"A": "E", "B": "E"}
     feed = _feed(["A", "B"])
@@ -841,7 +842,7 @@ def test_a_refused_live_leg_sells_back_the_filled_one(tmp_path, monkeypatch):
     for k, v in {"latency": 0.0, "min_net": 0.1, "max_apr": None, "min_gap_age": 0.0, "max_feed_lag": 1e12,
                  "confirm_seconds": 0, "bankroll": 100.0}.items():
         setattr(engine.cfg, k, v)
-    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "tickers": ["A", "B"],
+    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "eligible": True, "tickers": ["A", "B"],
                              "settle_ts": time.time() + 86400, "fee_type": "quadratic", "fee_mult": 1.0}}
     engine.ticker_event = {"A": "E", "B": "E"}
     feed = _feed(["A", "B"])
@@ -890,6 +891,7 @@ def test_reconcile_sells_back_stranded_legs_but_not_held_or_recent_trades(tmp_pa
     from types import SimpleNamespace
     api = _LiveApi()
     store, engine = _live_engine(tmp_path, monkeypatch, api)
+    engine.universe = {"E": {"eligible": False, "tickers": ["A", "B"]}}
     lots = {"1": _lot("A", 20, 15.648, trade="old"), "2": _lot("C", 5, 3, trade="held", legs=("C", "D")),
             "3": _lot("E1", 2, 1, trade="new", legs=("E1", "E2"))}
     engine.cfg.hold_trades = ["held"]
@@ -953,6 +955,79 @@ def test_service_rejects_basket_if_stop_passes_during_final_check(tmp_path, monk
     outcome = asyncio.run(engine.send_basket(q, {}, engine._now()))
     assert outcome["refused"]["reason"] == "outside_window"
     assert not sent and not store.events(kinds=("order",))
+
+
+def test_service_refuses_previously_quoted_legs_after_membership_change(tmp_path, monkeypatch):
+    store, engine, sent = _two_legs(tmp_path, monkeypatch)
+    engine.store.delta("A", "no", 0.65, 100)
+    q, _ = engine.evaluate("E")
+    assert q
+    engine.universe["E"]["tickers"].append("C")
+    result = asyncio.run(engine.send_basket(q, {}, engine._now()))
+    assert result["refused"]["reason"] == "membership_changed"
+    assert not sent and not store.events(kinds=("order",))
+
+
+@pytest.mark.parametrize("change", ["approval", "excluded", "class", "missing_expiry", "too_late", "removed"])
+def test_live_held_event_loses_eligibility_during_confirmation(tmp_path, monkeypatch, change):
+    api = _LiveApi()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    monkeypatch.setattr(engine, "_now", lambda: 1704067200.0)
+    engine.cfg.min_gap_age = 0
+    engine.positions = {"existing": {"event": "E", "capital": 1}}
+    engine.approvals = {"events": {"E"}, "series": set()}
+    engine.store.exchange_ts = 1e12
+    engine.store.stream_since = 0
+    engine.feed = _feed(["A", "B"])
+    legs = [{"ticker": t, "status": "active", "expected_expiration_time": "2024-01-31T00:00:00Z"}
+            for t in ("A", "B")]
+    event = {"event_ticker": "E", "series_ticker": "S", "title": "Who wins the election?",
+             "mutually_exclusive": True, "markets": legs}
+    for t in ("A", "B"):
+        engine.store.snapshot(t, [(0.47, 100)], [(0.52, 100)])
+
+    def discover():
+        engine.universe, _ = engine._select_events([event], {"S": {"fee_multiplier": 0.5}})
+
+    discover()
+    quote, _ = engine.evaluate("E")
+    assert quote
+
+    async def disqualify(_):
+        if change == "approval":
+            engine.approvals["events"].clear()
+        elif change == "excluded":
+            engine.cfg.exclude_series = "^S$"
+        elif change == "class":
+            event["title"] = "First to reach ten"
+        elif change == "missing_expiry":
+            for leg in legs:
+                leg.pop("expected_expiration_time")
+        elif change == "too_late":
+            engine.cfg.max_days = 7
+        elif change == "removed":
+            engine.universe.clear()
+            return True
+        discover()
+        return True
+
+    monkeypatch.setattr(engine, "_caught_up", disqualify)
+    asyncio.run(engine.execute(quote))
+    reason = "not_in_universe" if change == "removed" else "held_event_ineligible"
+    assert engine.evaluate("E") == (None, reason)
+    assert engine._risk_block("E") == reason
+    assert asyncio.run(engine.send_basket(quote, {}, engine._now()))["refused"]["reason"] == reason
+    assert not api.sent and not store.events(kinds=("order",))
+    assert engine.exposure("E") == 1
+    if change != "removed":
+        assert engine.universe["E"]["tickers"] == ["A", "B"]
+    if change == "approval":
+        engine.approvals["events"].add("E")
+        discover()
+        engine.cfg.confirm_seconds = 0
+        engine.dirty.add("E")
+        asyncio.run(engine._allocate())
+        assert sorted(o["ticker"] for o in api.sent) == ["A", "B"]
 
 
 @pytest.mark.parametrize("args", [

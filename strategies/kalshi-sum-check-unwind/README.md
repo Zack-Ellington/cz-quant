@@ -21,6 +21,11 @@ Every unwind is recorded as a `basket_unwind` observation that lists, per leg, t
 excess contracts and how many were sold. The selling legs are fills on the same
 `trade_id`, so the shared report and dashboard show the unwind's cost in realized P&L.
 
+Discovery checks eligibility again for held events. If an event loses approval,
+fails the event filters or lacks a qualifying payout date, the service and
+replay block new baskets until it qualifies again. They continue to track
+existing positions and allow reduce-only repairs and settlement.
+
 ## Replay a recording
 
 Use a sealed [Kalshi market recording](../../docs/services/market-monitor.md).

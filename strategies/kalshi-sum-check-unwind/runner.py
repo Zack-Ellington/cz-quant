@@ -86,7 +86,7 @@ class Trial(UnwindEngine):
                 self.store.books.pop(ticker, None)
             if ev in self.opps:
                 self.dirty.add(ev)
-                if ev not in selected or old["tickers"] != selected[ev]["tickers"]:
+                if ev not in selected or not selected[ev]["eligible"] or old["tickers"] != selected[ev]["tickers"]:
                     self.episodes.pop(ev, None)
         self.universe.update(selected)
         members = {t: ev for ev, u in selected.items() for t in u["tickers"]}

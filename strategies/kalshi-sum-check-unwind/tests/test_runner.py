@@ -273,7 +273,7 @@ def test_send_inside_clock_error_uses_conservative_lag(tmp_path):
     assert not any(e["type"] == "order" for e in facts)
 
 
-def universe_config(tmp_path, *, fees=(1, 0.5), reverse=False, settle=False, cancel=None, candidate=False,
+def universe_config(tmp_path, *, fees=(1, 0.5), reverse=False, settle=False, cancel=None, candidate=False, reclassify=False,
                     depth=500, window=None, lifecycle=False, quiet=False, receipt=0.06, interrupted=False, **settings):
     destination = tmp_path / "universe"
     path = config(tmp_path, [], window={"dataset": destination.name, **(window or {})}, **settings)
@@ -316,6 +316,16 @@ def universe_config(tmp_path, *, fees=(1, 0.5), reverse=False, settle=False, can
             archive.write({"at": START + 0.02, "kind": "lifecycle",
                            "msg": {"market_ticker": "B-1-A", "event_type": "deactivated"}})
         archive.write({"at": START + 0.1, "kind": "heartbeat"})
+        if reclassify:
+            changed = catalog(0.1)
+            b = next(e for e in changed["events"] if e["event_ticker"] == "B-1")
+            b["title"] = "Who wins the election?"
+            for m in b["markets"]:
+                m.pop("strike_type")
+            archive.write(changed)
+            if not settle:
+                archive.write(catalog(0.2))
+                archive.write(catalog(0.3, "AB"))
         if settle:
             archive.write(catalog(0.2, "B"))
             archive.write(catalog(0.3, "AB"))
@@ -445,3 +455,16 @@ def test_universe_interrupted_prefix_requires_declared_window(tmp_path):
     doc["market"]["stop"] = "2024-01-01T00:00:00.3Z"
     path.write_text(json.dumps(doc))
     assert baskets(events(path)) == ["B-1", "A-1"]
+
+
+@pytest.mark.parametrize("settle", [False, True])
+def test_universe_disqualified_position_can_settle_but_only_reenters_after_requalification(tmp_path, settle):
+    facts = events(universe_config(tmp_path, reclassify=True, settle=settle, max_sets=10, cooldown=0.05))
+    expected = ["B-1"] if settle else ["B-1", "B-1"]
+    assert baskets(facts) == expected
+    assert any(e["data"].get("reason") == "held_event_ineligible" for e in facts)
+    intents = [e for e in facts if e["type"] == "order" and e["data"]["status"] == "intent"]
+    if not settle:
+        assert intents[2]["effective_at"] == "2024-01-01T00:00:00.250000+00:00"
+    state = replay(facts)
+    assert not state.lots and not state.reserved and state.cash == 100 + len(expected) * Decimal("0.22")

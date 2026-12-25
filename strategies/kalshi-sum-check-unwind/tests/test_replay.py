@@ -33,7 +33,7 @@ class SumCheckTarget:
         e.feed = cast(Any, SimpleNamespace(mode="websocket", status=dict))
         self.books = books
         now = time.time()
-        e.universe = {ev: {"title": ev, "series": "KXFAKE", "category": "test", "class": EXHAUSTIVE,
+        e.universe = {ev: {"title": ev, "series": "KXFAKE", "category": "test", "class": EXHAUSTIVE, "eligible": True,
                            "class_reason": "numeric strikes", "numeric": True, "settle_source": "test",
                            "settle_ts": now + u["days"] * 86400, "fee_type": "quadratic",
                            "fee_mult": u["fee_mult"], "tickers": list(u["tickers"]),
