@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import logging
+import math
 import sqlite3
 from decimal import InvalidOperation
 from pathlib import Path
@@ -38,6 +39,7 @@ def main() -> None:
     monitor.add_argument('--event', help='Kalshi event ticker to include in each market poll')
     monitor.add_argument('--record', type=Path, help='new JSONL file for the selected Kalshi event')
     monitor.add_argument('--samples', type=int, help='stop after this many market polls')
+    monitor.add_argument('--stream', action='store_true', help='record Kalshi WebSocket depth between monitor passes')
     dashboard = commands.add_parser('dashboard', help='live portfolio comparison in the browser (read-only)')
     dashboard.add_argument('--host', default='127.0.0.1')
     dashboard.add_argument('--port', type=int, default=8790)
@@ -148,14 +150,16 @@ def main() -> None:
         return
     elif args.command == 'monitor':
         from .monitor import run_monitor
-        if args.event is not None or args.record is not None or args.samples is not None:
+        if args.event is not None or args.record is not None or args.samples is not None or args.stream:
             if args.component != 'market' or not args.event or args.record is None:
                 parser.error('recording requires monitor market --event TICKER --record PATH')
             if args.samples is not None and (args.once or args.samples < 1):
                 parser.error('--samples must be positive and cannot be combined with --once')
+            if not math.isfinite(args.interval) or args.interval <= 0:
+                parser.error('recording requires a positive finite --interval')
         try:
             run_monitor(str(store.root), args.component, args.interval, args.once,
-                        event=args.event, record=args.record, samples=args.samples)
+                        event=args.event, record=args.record, samples=args.samples, websocket=args.stream)
         except FileExistsError as exc:
             parser.error(str(exc))
     elif args.command == 'dashboard':

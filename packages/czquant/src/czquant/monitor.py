@@ -614,16 +614,25 @@ def polymarket_us_pass(store: Store, client: PolymarketUS) -> dict[str, Any]:
 
 
 def run_monitor(root: str, component: str, interval: float = 60, once: bool = False, *,
-                event: str | None = None, record: Path | None = None, samples: int | None = None) -> None:
+                event: str | None = None, record: Path | None = None, samples: int | None = None,
+                websocket: bool = False) -> None:
+    if websocket and (component != "market" or not event or record is None):
+        raise ValueError("streaming requires a Kalshi market recording")
     store = Store(root)
     api: Any = (Polymarket.from_env() if component == "polymarket" else
                 PolymarketUS.from_env() if component == "polymarket-us" else
                 Kalshi(authenticated=component == "account"))
     passes = {"market": market_pass, "account": account_pass,
               "polymarket": polymarket_pass, "polymarket-us": polymarket_us_pass}
-    source = KalshiMarket.current(event, api=api) if event else None
     try:
         with record.open("x", encoding="utf-8") if record else nullcontext() as stream:
+            if websocket and event and stream is not None:
+                from .kalshi_stream import record_depth
+                for captured in record_depth(api, event, stream, interval, 1 if once else samples):
+                    status = market_pass(store, api, captured=captured)
+                    log.info("%s", json.dumps(status))
+                return
+            source = KalshiMarket.current(event, api=api) if event else None
             count = 0
             while True:
                 start = time.monotonic()
