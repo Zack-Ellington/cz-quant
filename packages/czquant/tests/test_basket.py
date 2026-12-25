@@ -1,4 +1,5 @@
 """czquant.basket helpers, and every replay incident against the plain BasketEngine."""
+import random
 from decimal import Decimal
 
 import httpx
@@ -45,6 +46,49 @@ def test_quote_charges_fees_and_hurdle():
     assert q and q.cost == 9.0 and q.fees == 0.35 and q.net == pytest.approx(0.65)
     assert q.excess == pytest.approx(0.65 - 9.35 * 0.05)
     assert quote(opp, 101, 0.05) is None
+
+
+def test_best_quote_checks_sizes_inside_a_price_level():
+    opp = Opportunity("E", [Leg("A", "bid", [(0.12, 28)]), Leg("B", "bid", [(0.86, 28)])], 1, 30)
+    selected, why = basket.best_quote(opp, max_sets=500, max_capital=200, min_net=0.10,
+                                      risk_free=0.05, min_apr=None, max_apr=20)
+    assert why == "ok" and selected is not None and selected.sets == 27
+    assert selected == quote(opp, 27, 0.05)
+
+
+def test_fractional_depth_at_exact_annual_return_limit():
+    opp = Opportunity("E", [Leg("A", "bid", [(0.19, 0.2), (0.26, 0.1), (0.28, 1)]),
+                            Leg("B", "bid", [(0.20, 1)])], 1, 365)
+    selected, _ = basket.best_quote(opp, max_sets=1, max_capital=1, min_net=0.1,
+                                    risk_free=0.05, min_apr=1, max_apr=1)
+    assert selected is not None and selected.capital == 0.5 and selected.apr == 1
+
+
+def test_best_quote_matches_exhaustive_pricing_across_books_and_limits():
+    rng = random.Random(521)
+    selected_sides = set()
+    for _ in range(200):
+        side = rng.choice(["bid", "ask"])
+        legs = []
+        for ticker in ("A", "B"):
+            prices = sorted(rng.sample(range(25, 76), 3), reverse=side == "ask")
+            levels = [(p / 100, rng.randint(1, 60) / 10) for p in prices]
+            legs.append(Leg(ticker, side, levels))
+        opp = Opportunity("E", legs, 1, rng.choice([0.25, 30, 365]), rng.choice([0.5, 1, 2]))
+        cap, limit = rng.randint(0, 15), rng.randint(1, 18)
+        floor, ceiling = rng.choice([None, 0.5]), rng.choice([None, 20])
+        net = rng.choice([0, 0.10])
+        choices = [q for size in range(1, limit + 1) if (q := quote(opp, size, 0.05)) is not None
+                   and q.capital <= cap and q.net >= net and q.excess > 0
+                   and (floor is None or q.apr >= floor) and (ceiling is None or q.apr <= ceiling)]
+        expected = max(choices, key=lambda q: q.excess, default=None)
+        selected, why = basket.best_quote(opp, max_sets=limit, max_capital=cap, min_net=net,
+                                          risk_free=0.05, min_apr=floor, max_apr=ceiling)
+        assert selected == expected
+        assert (why == "ok") == (expected is not None)
+        if selected:
+            selected_sides.add(side)
+    assert selected_sides == {"bid", "ask"}
 
 
 def simple_size(opp, limits, cfg):
