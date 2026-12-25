@@ -19,7 +19,7 @@ from czquant.config import load_config
 from czquant.kalshi_market import KalshiMarket
 from czquant.kalshi_tape import tape_info
 from czquant.kalshi_universe import KalshiUniverse
-from czquant.monitor import market_pass, universe_pass
+from czquant.monitor import market_pass, record_trial_marks, universe_pass
 from czquant.paper import Paper
 from czquant.store import encode
 from feeds import OrderBookStore
@@ -392,6 +392,7 @@ def run(path: Path) -> Path:
         asyncio.run(trial.replay())
         if isinstance(source, KalshiMarket) and tape_info(dataset) != info:
             raise ValueError("capture changed during replay")
+        record_trial_marks(execution, source)
         execution.observe("trial_complete", {"samples": trial.samples})
     finally:
         account.close()

@@ -39,6 +39,8 @@ All events in one trial compete for the same cash. The strategy ranks
 visible opportunities by descending APR, with event ticker as the tie
 breaker. After each basket it rechecks depth, risk limits, open slots
 and the remaining balance. Recorded payouts release capital for reuse.
+At the cutoff the ledger retains available active books for open holdings
+with their original receipt times. Only actual payouts and fills change cash.
 
 ```yaml
 market:
@@ -59,7 +61,8 @@ strategy:
 From the repository root, run two trials on the same recording and window.
 Use capital 1000 and a new output directory in the second config. Each
 command prints the ledger path. Keep other settings identical for the
-[allocation comparison](../../reports/capacity/README.md).
+[allocation comparison](../../reports/capacity/README.md). To compare strategy
+settings, hold capital constant and add `--rank` to the report command.
 
 ```sh
 uv run --locked czquant strategy kalshi-sum-check-unwind --config "$TRIAL_DIR/100.yaml"

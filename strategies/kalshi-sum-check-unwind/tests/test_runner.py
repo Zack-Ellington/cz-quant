@@ -1,5 +1,5 @@
 import json
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -339,6 +339,15 @@ def universe_config(tmp_path, *, fees=(1, 0.5), reverse=False, settle=False, can
                            "sid": 1, "seq": 5, "sending_ts_ms": stamp + 61_000, "msg": msg}})
             archive.write({"at": START + 62, "kind": "heartbeat"})
     return path
+
+
+def test_trial_retains_only_held_books_at_original_receipt(tmp_path):
+    with closing(Store(run(universe_config(tmp_path, max_open_events=1)))) as store:
+        facts = store.events()
+    marks = [e for e in facts if e["data"].get("source") == "trial_close"]
+    assert [e["data"]["ticker"] for e in marks] == ["B-1-A", "B-1-B"]
+    assert all(e["data"]["received"] == START for e in marks)
+    assert facts[-1]["data"]["kind"] == "trial_complete"
 
 
 def baskets(facts):
