@@ -19,7 +19,10 @@ dev = ["pytest>=8", "basedpyright>=1.30"]
 pythonpath = ["."]
 
 [tool.basedpyright]
-typeCheckingMode = "basic"
+typeCheckingMode = "standard"
+reportUnusedVariable = "error"
+reportUnusedImport = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
 venvPath = "."
 venv = ".venv"
-exclude = ["tests", ".venv"]
+exclude = [".venv"]

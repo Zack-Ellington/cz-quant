@@ -11,7 +11,7 @@ selecting the pair. Matching names alone does not establish equivalent payouts.
 
 ## Separation of responsibilities
 
-[Pair preprocessing](../../scripts/cross-market-pairs/) discovers markets, matches
+[Pair preprocessing](preparation/) discovers markets, matches
 teams or questions, applies aliases and reviewed overrides, and exports outcome
 mappings. It does not open cash pools or execute orders. The runtime does not
 import these tools, enumerate markets or refresh its selection. It reads metadata
@@ -84,7 +84,7 @@ Use runner.py --config for both YAML and JSON; once in the config requests a sin
 For YAML inline pairs, quote resolves_at so it remains a string.
 
 Scan diagnostics retain the books used for a selected basket. The independent
-[experiment companion](../../scripts/cross-market-monitor/) reads them without
+[cross-market dashboard](../../reports/cross-market/) reads them without
 making exchange requests. See [Streaming execution quotes](#streaming-execution-quotes)
 for capture timing, freshness evidence and diagnostic limitations.
 
@@ -367,7 +367,7 @@ are written after the execution attempt, including failed scans. A crash can los
 that diagnostic capture, but order intent and its execution quote context are
 persisted before submission. Full input depth is retained for reproducibility.
 
-The experiment companion reads these scan captures and the existing broker and
+The cross-market dashboard reads these scan captures and the existing broker and
 account-monitor records. It makes no exchange connections and does not recompute
 gaps from reference marks. Generic market collectors remain independent sources
 for valuation and settlement; their marks are not substituted for decision data.

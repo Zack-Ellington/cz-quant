@@ -22,7 +22,7 @@ Run `uv run --locked czquant strategy --help` to list configured runners.
 
 - [2026-midterm-dependence-arbitrage](strategies/2026-midterm-dependence-arbitrage/): 2026 Congress control (DD/DR/RD/RR) from Kalshi's House and Senate race markets with a calibrated latent-swing model, nine-state model-free checks, and paper trading into `runs/`, against the `KXBALANCEPOWERCOMBO` combo market.
 
-- [cross-market-polymarket](strategies/cross-market-polymarket/): the sum check across Kalshi and Polymarket. A separate [preprocessing bundle](scripts/cross-market-pairs/) discovers and prepares pairs. Each run prices one selected pair and operates on its funded venue cash pools through separate brokers. Polymarket US supports paper and live execution; international Polymarket supports paper execution.
+- [cross-market-polymarket](strategies/cross-market-polymarket/): the sum check across Kalshi and Polymarket. A separate [preprocessing bundle](strategies/cross-market-polymarket/preparation/) discovers and prepares pairs. Each run prices one selected pair and operates on its funded venue cash pools through separate brokers. Polymarket US supports paper and live execution; international Polymarket supports paper execution.
 
 - [kalshi-sum-check-unwind](strategies/kalshi-sum-check-unwind/): the Kalshi sum check, but when a basket fills only some legs it keeps the complete sets and sells the extra contracts back within a slippage limit.
 
@@ -179,7 +179,7 @@ Install this strategy's environment and discover candidate pairs:
 
 ```bash
 uv sync --locked --project strategies/cross-market-polymarket
-uv run --project strategies/cross-market-polymarket python scripts/cross-market-pairs/prepare.py \
+uv run --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/prepare.py \
   --venue polymarket-us --leagues nba --out "$EXPERIMENT_DIR/candidates.json"
 cp experiments/example/config.example.yaml "$EXPERIMENT_DIR/config.yaml"
 ```
@@ -187,7 +187,7 @@ cp experiments/example/config.example.yaml "$EXPERIMENT_DIR/config.yaml"
 Discovery reads public data and does not trade. Review the pairs array, including
 outcome mappings, deadlines, ties and postponement rules at both venues. Matching
 names alone do not establish equivalent payouts. Use another supported league
-if no suitable pair is returned; see the [discovery guide](scripts/cross-market-pairs/README.md).
+if no suitable pair is returned; see the [discovery guide](strategies/cross-market-polymarket/preparation/README.md).
 
 In config.yaml, set portfolio to the ID created above and pair_index to the
 reviewed pair's zero-based index. pair_file resolves relative to the config;
@@ -322,7 +322,7 @@ records remain readable with a deprecation label.
 1. From the repo root, run the script with a new strategy id. Use lowercase letters, digits, and hyphens, for example `2026-midterm-prediction-arbitrage`. The script copies `strategies/_template/` to `strategies/<strategy-id>/` and sets the project name.
 
    ```bash
-   scripts/new-strategy.sh my-new-strategy
+   strategies/new-strategy.sh my-new-strategy
    ```
 
 2. Install and test the copy. It is a working example (the Kalshi sum check) on czquant's shared basket engine, and its tests include every incident in `czquant.replay`.
@@ -350,9 +350,9 @@ records remain readable with a deprecation label.
 ```
 cz-quant/
 ├── README.md
-├── scripts/
-│   ├── new-strategy.sh          # creates a strategy from the template
-│   └── cross-market-pairs/      # discovery, matching and prepared pair export
+├── deploy/                      # deployment kits and scheduled trial jobs
+├── reports/                     # independent dashboards and exports
+│   └── cross-market/            # reads scans, fills and account evidence
 ├── experiments/                 # tracked example; private experiment folders are ignored
 │   └── example/                 # configs and a shell example calling the CLI and runner
 ├── packages/czquant/            # broker, accounting, monitors, reports
@@ -365,6 +365,8 @@ cz-quant/
 │       ├── run.json             # run metadata
 │       └── run.log              # what the run printed
 └── strategies/
+    ├── new-strategy.sh          # creates a strategy from the template
+    ├── cross-market-polymarket/preparation/  # discovery and pair export
     ├── _template/               # starting point: detector, sizing, shared basket engine
     └── <strategy-id>/
         ├── pyproject.toml       # standalone install
@@ -372,9 +374,7 @@ cz-quant/
         ├── .env.example         # every variable the strategy reads, committed
         ├── .env                 # real secrets, gitignored, exported by the user
         ├── README.md            # the market, the edge, the risks, how to run
-        └── src/strategy/
-            ├── cli.py           # the single entry point, the `strategy` command
-            └── runner.py        # run(), the strategy itself
+        └── tests/               # offline regression checks
 ```
 
 ## How a strategy runs

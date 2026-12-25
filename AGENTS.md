@@ -136,7 +136,7 @@ Active projects are type-checked at basedpyright `standard`, tests included.
 
 Run the same three commands locally, from each project directory your change
 touches, before every push. A project is any directory with its own
-`pyproject.toml` (`packages/czquant`, each `strategies/*`, `scripts/cross-market-monitor`,
+`pyproject.toml` (`packages/czquant`, each `strategies/*`, `reports/cross-market`,
 `research/draftkings`). If you change czquant, also run the strategies that use it.
 
 - **New behavior needs a test.** New modules get a `tests/test_<module>.py`;

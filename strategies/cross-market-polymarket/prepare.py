@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from czquant.kalshi import Kalshi
 from czquant.polymarket import Polymarket
 from czquant.polymarket_us import PolymarketUS
+from preparation.markets import Listing, load_markets, resolve
+from preparation.matching import Pair, PolyGame, kalshi_game, load_pairs, match, poly_game, us_game
 
-from markets import Listing, load_markets, resolve
-from matching import Pair, PolyGame, kalshi_game, load_pairs, match, poly_game, us_game
-
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent / "preparation"
 
 
 def load_leagues(names: tuple[str, ...]) -> dict[str, dict[str, Any]]:
@@ -27,7 +26,7 @@ def load_leagues(names: tuple[str, ...]) -> dict[str, dict[str, Any]]:
 
 
 def us_games(client: Any, leagues: dict[str, dict[str, Any]]) -> dict[str, list[PolyGame]]:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     prefixes = {spec.get("polymarket_us_prefix", name) + "-": name for name, spec in leagues.items()}
     events: dict[str, tuple[str, dict[str, Any]]] = {}
     for event in client.events(active="true", closed="false",
@@ -127,7 +126,7 @@ def main(argv: list[str] | None = None) -> None:
         result = sports(kalshi, poly, venue, load_leagues(tuple(filter(None, args.leagues.split(",")))), pins, args.resolution_hours)
     else:
         result = questions(kalshi, poly, load_markets(args.listings, auto=None))
-    args.out.write_text(json.dumps({"prepared_at": datetime.now(timezone.utc).isoformat(), **result}, indent=2) + "\n")
+    args.out.write_text(json.dumps({"prepared_at": datetime.now(UTC).isoformat(), **result}, indent=2) + "\n")
     print(f"{len(result['pairs'])} pairs -> {args.out}; {result['counts']}")
 
 

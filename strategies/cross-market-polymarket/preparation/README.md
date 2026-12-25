@@ -1,10 +1,10 @@
 # Cross-market pair preprocessing
 
-These tools prepare inputs for the [cross-market strategy](../../strategies/cross-market-polymarket/).
+These tools prepare inputs for the [cross-market strategy](../).
 They discover and match markets without opening a cash pool, starting a strategy
 run or placing orders. Run them from the repository root using the strategy's uv
 environment. Write outputs to an ignored experiment folder under experiments/, alongside its
-portfolio and runner configs. See the [example](../../experiments/example/).
+portfolio and runner configs. See the [example](../../../experiments/example/).
 
 ## Sports pairs
 
@@ -13,7 +13,7 @@ explicit outcome mappings. It preserves matching evidence and estimates payout
 time from the game start plus --resolution-hours (default 6).
 
 ```bash
-uv run --project strategies/cross-market-polymarket python scripts/cross-market-pairs/prepare.py \
+uv run --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/prepare.py \
   --venue polymarket-us --leagues nba,nhl --out /path/to/sports-pairs.json
 ```
 
@@ -39,7 +39,7 @@ numbers and resolution dates. It supports Oddpool series search when ODDPOOL_API
 is exported, or a public scan of both venues:
 
 ```bash
-uv run --project strategies/cross-market-polymarket python scripts/cross-market-pairs/find_pairs.py \
+uv run --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/find_pairs.py \
   --source scan --out /path/to/question-candidates.json
 ```
 
@@ -48,7 +48,7 @@ file with the markets.json schema. Set invert when Polymarket Yes means Kalshi N
 Then resolve those reviewed listings into explicit outcome mappings:
 
 ```bash
-uv run --project strategies/cross-market-polymarket python scripts/cross-market-pairs/prepare.py \
+uv run --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/prepare.py \
   --source questions --venue polymarket --listings /path/to/reviewed-questions.json \
   --out /path/to/question-pairs.json
 ```
