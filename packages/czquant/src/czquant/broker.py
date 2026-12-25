@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from .accounting import State, portfolio_state, venue_of
+from .order_guard import _sending
 from .store import Store, decimal, encode
 
 PRIMARY = 0  # the account itself; Kalshi's default when no subaccount is named
@@ -311,10 +312,11 @@ class Broker:
         try:
             if self.mode == "paper":
                 return self.adapter.create_order(order, self)
-            if getattr(self.adapter, "takes_broker", False):
-                # The adapter records the venue ID, fills and status itself.
-                return self.adapter.create_order(order, self)
-            response = self.adapter.create_order(order)
+            with _sending():
+                if getattr(self.adapter, "takes_broker", False):
+                    # The adapter records the venue ID, fills and status itself.
+                    return self.adapter.create_order(order, self)
+                response = self.adapter.create_order(order)
         except httpx.HTTPStatusError as exc:
             if self.mode == "paper":
                 self.finish(identifier, "failed")
@@ -363,7 +365,8 @@ class Broker:
         self._require_venue_id(row)
         if not callable(getattr(self.adapter, "cancel_order", None)):
             raise NotImplementedError(f"{self.venue} adapter does not support cancel")
-        response = self.adapter.cancel_order(row["venue_id"], scope(self.metadata) if self.venue == "kalshi" else {})
+        with _sending():
+            response = self.adapter.cancel_order(row["venue_id"], scope(self.metadata) if self.venue == "kalshi" else {})
         self.observe("cancel_acknowledged", {"client_order_id": identifier, "response": response})
         # Account monitor releases reservations after fills and terminal status reconcile.
         return response
@@ -414,7 +417,8 @@ class Broker:
                                   (encode(pending), str(held), identifier))
             self.observe("amend_intent", {"client_order_id": identifier, "changes": request,
                                           "reserved_before": str(old), "reserved_during": str(held)})
-        result = self.adapter.amend_order(row["venue_id"], request)
+        with _sending():
+            result = self.adapter.amend_order(row["venue_id"], request)
         with self.store.transaction():
             self.store.db.execute("UPDATE orders SET request=?,reserved=? WHERE id=?",
                                   (encode(amended), str(new), identifier))
