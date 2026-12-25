@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import uuid
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -62,7 +62,8 @@ LOCK_TIMEOUT_SECONDS = 300
 
 
 class Store:
-    def __init__(self, root: str | Path | None = None):
+    def __init__(self, root: str | Path | None = None, *, effective_time: Callable[[], float] | None = None):
+        self._effective_time = effective_time
         self.root = Path(root or os.environ.get("STRATEGY_RUNS_DIR", "runs")).expanduser()
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "accounting.sqlite3"
@@ -105,6 +106,12 @@ class Store:
                 metadata TEXT NOT NULL);
         """)
 
+    def timestamp(self) -> str:
+        """Return the current economic timestamp. Replay retains physical recording time separately."""
+        if self._effective_time is None:
+            return utc()
+        return datetime.fromtimestamp(self._effective_time(), UTC).isoformat(timespec="microseconds")
+
     @contextmanager
     def transaction(self) -> Iterator[None]:
         if self.db.in_transaction:
@@ -139,8 +146,9 @@ class Store:
                     raise ValueError(f"conflicting evidence for source {source}")
                 return prior["record_id"]
         identifier, now = uuid.uuid4().hex, utc()
+        effective = canonical_time(at) if at else self.timestamp() if self._effective_time else now
         self.db.execute("INSERT INTO events(record_id,source_key,portfolio_id,run_id,type,effective_at,recorded_at,data) VALUES(?,?,?,?,?,?,?,?)",
-                        (identifier, source, portfolio, run, kind, canonical_time(at) if at else now, now, payload))
+                        (identifier, source, portfolio, run, kind, effective, now, payload))
         return identifier
 
     def create(self, identifier: str, cash: str = "1000", mode: str = "paper", **metadata: Any) -> None:
@@ -164,7 +172,7 @@ class Store:
             if self.db.execute("SELECT 1 FROM portfolios WHERE id=?", (identifier,)).fetchone() or self.db.execute(
                     'SELECT 1 FROM reporting_portfolios WHERE id=?', (identifier,)).fetchone():
                 raise ValueError(f"cash pool or portfolio already exists: {identifier}; reopen it instead")
-            self.db.execute("INSERT INTO portfolios VALUES(?,?,?,?)", (identifier, mode, utc(), encode(metadata)))
+            self.db.execute("INSERT INTO portfolios VALUES(?,?,?,?)", (identifier, mode, self.timestamp(), encode(metadata)))
             self.db.execute('INSERT INTO cash_pools VALUES(?,?)', (identifier, venue))
             if mode == "paper" and fund:
                 self.append("transaction", {"reason": "funding", "cash_delta": str(decimal(cash)),
@@ -188,7 +196,7 @@ class Store:
             if self.db.execute('SELECT 1 FROM portfolios WHERE id=?', (identifier,)).fetchone():
                 raise ValueError('portfolio ID conflicts with a cash pool or legacy portfolio')
             self.db.execute('INSERT INTO reporting_portfolios VALUES(?,?,?,?)',
-                            (identifier, utc(), encode(pools), label))
+                            (identifier, self.timestamp(), encode(pools), label))
 
     def add_to_portfolio(self, identifier: str, pools: list[str]) -> None:
         """Add pools to a reporting portfolio, e.g. a virtual subaccount opened mid-run.

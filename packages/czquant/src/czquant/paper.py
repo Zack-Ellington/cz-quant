@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from datetime import datetime
 from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 from typing import Any
 
 from .book import levels
 from .broker import Broker, execution_summary
-from .store import decimal, utc
+from .store import decimal
 
 
 class Paper:
@@ -49,7 +50,7 @@ class Paper:
         time.sleep(self.latency)
         ticker, identifier = order["ticker"], order["client_order_id"]
         raw, market = self.client.book(ticker), self.client.market(ticker)
-        observed = utc()
+        observed = broker.store.timestamp()
         if market.get("status") not in ("active", "open"):
             broker.finish(identifier, "canceled")
             return {"client_order_id": identifier, "status": "canceled", "filled": "0"}
@@ -57,7 +58,7 @@ class Paper:
         book = levels(raw)
         source_side = "no" if order["side"] == "bid" else "yes"
         limit, requested = decimal(order["price"]), decimal(order["count"])
-        now = time.time()
+        now = datetime.fromisoformat(observed).timestamp()
         store = broker.store
         with store.transaction():
             store.db.execute("""CREATE TABLE IF NOT EXISTS consumed (

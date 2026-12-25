@@ -942,3 +942,98 @@ def test_a_reported_loss_does_not_halt_again_after_its_halt_is_cleared(tmp_path,
     monkeypatch.setattr(paper_ws, "active_events", lambda events: rows)
     engine._resume()
     assert engine.halted is None
+
+
+def test_service_rejects_basket_if_stop_passes_during_final_check(tmp_path, monkeypatch):
+    store, engine, sent = _two_legs(tmp_path, monkeypatch)
+    engine.store.delta("A", "no", 0.65, 100)
+    q, _ = engine.evaluate("E")
+    assert q
+    engine.cfg.stop = engine._now()
+    outcome = asyncio.run(engine.send_basket(q, {}, engine._now()))
+    assert outcome["refused"]["reason"] == "outside_window"
+    assert not sent and not store.events(kinds=("order",))
+
+
+@pytest.mark.parametrize("args", [
+    ["--start", "2030-01-01T00:00:00"],
+    ["--stop", "2020-01-01T00:00:00Z"],
+    ["--start", "2030-01-01T00:00:00Z", "--stop", "2030-01-01T00:00:00Z"],
+    ["--stop", "2030-01-01T00:00:00Z", "--duration", "0:20"],
+])
+def test_service_refuses_invalid_window_before_engine_setup(monkeypatch, args):
+    monkeypatch.setattr(UnwindEngine, "__init__", lambda *_: pytest.fail("unexpected engine creation"))
+    with pytest.raises(SystemExit):
+        paper_ws.main(args, UnwindEngine, unwind.add_arguments)
+
+
+def test_service_and_replay_issue_the_same_basket_on_identical_books(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from czquant.kalshi_tape import Tape
+    from runner import run
+
+    service, engine = _stream_engine(tmp_path, monkeypatch, latency=0)
+    engine.cfg.max_apr = 20
+    engine.cfg.confirm_seconds = 0
+    start = 1704067200.0
+    monkeypatch.setattr(engine, "_now", lambda: start)
+    engine.universe["E"]["settle_ts"] = start + 30 * 86400
+    expiry = datetime.fromtimestamp(engine.universe["E"]["settle_ts"], UTC).isoformat()
+    members = {}
+    for ticker, strike in [("A", "less"), ("B", "greater")]:
+        engine.store.snapshot(ticker, [(0.47, 500)], [(0.52, 500)])
+        members[ticker] = {"received": start,
+                           "market": {"ticker": ticker, "event_ticker": "E", "status": "active",
+                                      "strike_type": strike, "cap_strike": 10, "floor_strike": 10,
+                                      "expected_expiration_time": expiry, "yes_ask_dollars": "0.48"},
+                           "book": {"orderbook_fp": {"yes_dollars": [["0.47", "500"]],
+                                                     "no_dollars": [["0.52", "500"]]}}}
+    asyncio.run(engine._allocate())
+    with Tape(tmp_path / "event.jsonl", event="E", environment="production", policy="websocket",
+              clock={"offset_ms": 0, "uncertainty_ms": 0}, min_free_bytes=0) as tape:
+        tape.write({"v": 1, "at": start, "markets": members, "series": {"ticker": "S", "fee_multiplier": 1},
+                    "event": {"event_ticker": "E", "series_ticker": "S", "mutually_exclusive": True},
+                    "stream": {"sid": 1, "seq": 2, "sent_ms": int(start * 1000)}})
+        tape.write({"v": 1, "at": start + 0.6, "frame": {
+            "type": "orderbook_delta", "seq": 3, "sid": 1, "msg": {
+                "market_ticker": "B", "side": "yes", "price_dollars": "0.47", "delta_fp": "1",
+                "ts_ms": int(start * 1000) + 500}}})
+    path = tmp_path / "config.yaml"
+    path.write_text(json.dumps({"market": {"source": "replay", "dataset": "event.jsonl"},
+                               "broker": {"mode": "paper", "capital": 1000, "latency_ms": 0, "output": "trial"},
+                               "strategy": {"min_gap_age": 0}}))
+    trial = Store(run(path))
+
+    def submitted(store):
+        return sorted((o["ticker"], o["side"], o["count"], o["price"])
+                      for e in store.events(kinds=("order",)) if e["data"]["status"] == "intent"
+                      for o in [e["data"]["order"]])
+
+    assert len(submitted(service)) == 2
+    assert submitted(service) == submitted(trial)
+    trial.close()
+
+
+def test_stop_keeps_the_service_running_until_active_orders_finish(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    _, engine = _engine(tmp_path, monkeypatch)
+    engine.cfg.feed = "ws"
+    engine.cfg.stop = engine._now()
+    closed = []
+
+    async def drain():
+        await engine._closing.wait()
+        await asyncio.sleep(0)
+        closed.append(True)
+
+    async def background():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(engine, "_warm_legs", lambda: None)
+    monkeypatch.setattr(engine, "allocate_loop", drain)
+    monkeypatch.setattr(engine, "discover_loop", background)
+    monkeypatch.setattr(paper_ws, "KalshiWSFeed", lambda _: SimpleNamespace(mode="websocket", run=background))
+    asyncio.run(engine.run())
+    assert closed == [True]

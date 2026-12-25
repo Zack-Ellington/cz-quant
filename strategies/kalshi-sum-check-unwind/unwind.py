@@ -7,7 +7,7 @@ order requests on a live pool without sending them.
 from __future__ import annotations
 
 import asyncio
-import time
+import contextlib
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -42,24 +42,35 @@ class UnwindEngine(Engine):
     async def reconcile_loop(self):
         """Sell back one-sided legs the per-basket repair never saw: baskets held when the
         trader (re)started, or left open by an error that stopped it mid-basket."""
-        while True:
+        while not self._closing.is_set():
+            if self._outside_window():
+                await self._closing.wait()
+                return
             try:
                 await self.reconcile()
             except Exception:
                 log.exception("RECONCILE failed; next try in %ss", self.cfg.reconcile_every)
-            await asyncio.sleep(self.cfg.reconcile_every)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._closing.wait(), self.cfg.reconcile_every)
+
+    def _held_trades(self):
+        now = self._now()
+        recent = {t for t, at in self._sent_trades.items() if now - at < self.cfg.reconcile_after}
+        return set(self.cfg.hold_trades) | recent
 
     async def reconcile(self):
-        now = time.time()
-        recent = {t for t, at in self._sent_trades.items() if now - at < self.cfg.reconcile_after}
-        return await reconcile_lots(self.broker.state().lots, set(self.cfg.hold_trades) | recent,
+        return await reconcile_lots(self.broker.state().lots, self._held_trades(),
                              slippage=self.cfg.unwind_slippage, held=self._held, submit=self.submit_legs,
                              observe=self.broker.observe, logger=log)
+
+    async def _wait(self, seconds: float):
+        if seconds:
+            await asyncio.sleep(seconds)
 
     async def repair(self, q: Quote, context: dict, orders: list, results: list):
         record = await unwind(orders, results, context, slippage=self.cfg.unwind_slippage,
                               attempts=self.cfg.unwind_attempts, delay=self.cfg.unwind_delay,
-                              held=self._held, submit=self.submit_legs, logger=log)
+                              held=self._held, submit=self.submit_legs, logger=log, wait=self._wait)
         self.broker.observe("basket_unwind", {"context": context, "complete": record["complete"], "legs": record["legs"]})
         log.info("UNWIND %s sold %s of %s", q.event,
                  {t: _count(n) for t, n in record["sold"].items()}, {t: _count(n) for t, n in record["planned"].items()})
