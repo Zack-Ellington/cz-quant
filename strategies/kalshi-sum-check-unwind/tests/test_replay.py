@@ -26,7 +26,10 @@ NAMES = {"max_book_age": "stale_seconds"}  # EngineConfig name -> sum check name
 class SumCheckTarget:
     def __init__(self, store, pool, adapter, books, universe, **config):
         cfg = {NAMES.get(k, k): v for k, v in config.items()}
-        self.engine = UnwindEngine(UnwindConfig(confirm_seconds=0.0, **cfg))
+        portfolio = f"test-{pool}"
+        if not any(g["id"] == portfolio for g in store.reporting_portfolios()):
+            store.create_portfolio(portfolio, [pool])
+        self.engine = UnwindEngine(UnwindConfig(confirm_seconds=0.0, **cfg), portfolio=portfolio)
         e = self.engine
         e.broker = Broker(e.account, pool, adapter, e.run_id)  # the harness venue, not Kalshi
         e.venue.prefetch = lambda tickers: None
@@ -82,10 +85,9 @@ class SumCheckTarget:
 def test_incident(case, tmp_path, monkeypatch):
     monkeypatch.setenv("STRATEGY_RUNS_DIR", str(tmp_path))
     monkeypatch.delenv("KALSHI_API_KEY_ID", raising=False)
-    monkeypatch.setattr(paper_ws, "WS_RUNS", str(tmp_path / "diagnostics"))
+    monkeypatch.setattr(paper_ws, "Kalshi", lambda **_: SimpleNamespace(key_id="fixture"))
 
     def make_engine(store, pool, adapter, books, universe, **config):
-        monkeypatch.setenv("CZQUANT_PORTFOLIO", pool)
         return SumCheckTarget(store, pool, adapter, books, universe, **config)
 
     case.run(Harness(tmp_path, make_engine))

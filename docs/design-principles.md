@@ -102,19 +102,25 @@ Several pools may share a real account, but their allocations cannot count the
 same cash twice. A broker binds to exactly one pool; its state and available
 cash exclude every other pool, including other pools at the same venue.
 
-A strategy operates on an explicitly selected portfolio of funded cash pools
-through their brokers. Portfolio and run lifetimes are independent. Creating or
-funding pools is an explicit allocation operation outside strategy startup.
-Starting a run or changing its configuration does not fund pools or reset their
-history. Pools are not permanently bound to a strategy, experiment ID or market
+A persistent strategy selects an existing portfolio by ID. It resolves active
+member pools for its venues, checks the requested execution mode and binds each
+broker to one unambiguous trading pool. Portfolio and run lifetimes are independent.
+Creating or funding persistent pools is an explicit allocation operation outside
+strategy startup. Starting a run or changing its configuration preserves balances
+and history. Pools are not permanently bound to a strategy, experiment ID or market
 pair. A later run may reuse them when their holdings, orders and allocation scope
 are compatible; otherwise reconcile the existing state before changing use.
+
+An isolated historical replay may create a new paper ledger and fund its own
+trial pool with explicit simulated capital. It must use a fresh output directory,
+reject persistent portfolio selection and live execution, and record the input
+and execution assumptions with its run.
 
 A reporting portfolio is a flat selection of cash pools. It owns no additional cash,
 executes no orders, and does not make its pools' balances interchangeable.
 For example, a cross-market experiment uses two venue pools and two brokers;
-a reporting portfolio can combine their performance. A strategy need not
-create or know about this reporting selection.
+a reporting portfolio can combine their performance. Additional reporting
+groups may span runs without affecting which pools a strategy selected.
 
 Pool identity persists across runs. Reopening a broker does not fund its pool
 again, erase losses, or discard outstanding orders and positions. A run records
