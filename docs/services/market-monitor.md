@@ -48,6 +48,29 @@ arrive in batches of up to 100 markets. The requested interval is a target.
 Polling can miss changes between observations. These books cannot establish
 millisecond execution probability or queue priority.
 
+For higher resolution, use the
+[Kalshi WebSocket subscription](https://docs.kalshi.com/getting_started/quick_start_websockets).
+Export `KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY_PATH` for the selected
+Kalshi environment. A market-data key suffices. The monitor subscribes
+only to `orderbook_delta`. It keeps account and order annotations out
+of the file.
+
+```bash
+uv run --locked czquant monitor market --event "$EVENT" --stream \
+  --record "$STRATEGY_RUNS_DIR/stream.jsonl" --samples 10 --interval 3
+```
+
+Here `--samples` counts complete monitor passes. The first pass waits up
+to 30 seconds for all opening books. Each pass writes a full checkpoint
+for the event. Between passes the recorder writes the individual depth
+messages in subscription order, with local read time and exchange timing
+when supplied. It refreshes event metadata and fees before each later
+checkpoint. A sequence gap, a disconnect, a subscription error or a change
+in membership stops capture with an error. Start a new recording after
+recovery. Replay rejects an interrupted file or inconsistent checkpoint.
+
+Read either file through the same market object.
+
 ```python
 from czquant.kalshi_market import KalshiMarket
 
@@ -61,9 +84,11 @@ Use `KalshiMarket.current(event_ticker)` for the same reads with a new
 public poll per advance. `market(ticker)` and `book(ticker)` return raw
 metadata and depth for the paper broker. The event and series are available
 on the same observation. `received(ticker)` gives the local UTC epoch
-seconds for that book. The poll becomes available at the last batch receipt.
-During replay, `next_at()` returns the next poll time or `None`.
-`advance_to(epoch_seconds)` includes all polls through that instant.
+seconds for that book. A REST poll becomes available at the last batch
+receipt. A stream observation represents all books at the current local
+read time, including levels unchanged since an earlier frame.
+During replay, `next_at()` returns the next observation time or `None`.
+`advance_to(epoch_seconds)` includes all observations through that instant.
 It raises `EOFError` for a deadline beyond the recording.
 
 For international Polymarket tokens, use:
