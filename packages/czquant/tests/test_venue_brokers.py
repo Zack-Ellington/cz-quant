@@ -178,7 +178,6 @@ def test_historical_pooled_capital_is_report_only_and_deprecated(tmp_path):
     assert not manifest['metrics'][0]['complete']
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Reports count fills against the group ID instead of member pools")
 def test_portfolio_counts_only_member_execution_receipts_in_the_window(tmp_path):
     store = Store(tmp_path)
     for name in ('a', 'b', 'outside'):
