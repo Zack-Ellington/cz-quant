@@ -3,12 +3,23 @@ import json
 from decimal import Decimal
 from typing import Any
 
+import httpx
 import paper_ws
+import pytest
 import unwind
 from czquant import Store
 from czquant.basket import leg_cost, trade_pnls, unwind_orders
 from paper_ws import Quote
+from pricing import Book
 from unwind import UnwindConfig, UnwindEngine
+
+
+@pytest.fixture(autouse=True)
+def prevent_real_http(monkeypatch):
+    def unexpected_request(self, request):
+        pytest.fail(f"Unexpected HTTP request to {request.url.host}")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", unexpected_request)
 
 
 def order(ticker, side, price):
@@ -45,7 +56,7 @@ def test_repair_retries_the_unsold_remainder_and_records_it(tmp_path, monkeypatc
     monkeypatch.setenv("CZQUANT_PORTFOLIO", "unwind")
     monkeypatch.setattr(paper_ws, "WS_RUNS", str(tmp_path / "diagnostics"))
     store = Store(tmp_path)
-    store.create("unwind")
+    store.create_pool("unwind", "kalshi")
     engine = UnwindEngine(UnwindConfig(unwind_delay=0))
     sent = []
 
@@ -69,7 +80,7 @@ def _engine(tmp_path, monkeypatch):
     monkeypatch.setenv("CZQUANT_PORTFOLIO", "unwind")
     monkeypatch.setattr(paper_ws, "WS_RUNS", str(tmp_path / "diagnostics"))
     store = Store(tmp_path)
-    store.create("unwind")
+    store.create_pool("unwind", "kalshi")
     return store, UnwindEngine(UnwindConfig(unwind_delay=0))
 
 
@@ -259,6 +270,7 @@ def _two_legs(tmp_path, monkeypatch, **cfg):
     """An engine on a fake stream watching one two-outcome event, with no gap: asks sum to 1.02."""
     import time
     store, engine = _engine(tmp_path, monkeypatch)
+    engine.venue.rest = _Rest()
     for k, v in {"latency": 0.0, "min_net": 0.1, "max_apr": None, "min_gap_age": 0.0, "max_feed_lag": 1e12, **cfg}.items():
         setattr(engine.cfg, k, v)
     engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "tickers": ["A", "B"],
@@ -552,27 +564,45 @@ def test_a_missed_leg_keeps_the_event_off_limits_far_longer(tmp_path, monkeypatc
     assert 0 < _trade_once(engine, fill_b=True) <= 30
 
 
-def test_legs_go_while_the_basket_is_recorded_and_arrive_after_the_latency(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("write_seconds", "remaining"), [(0.125, 0.125), (0.375, 0.0)])
+def test_legs_overlap_recording_and_wait_only_for_remaining_latency(tmp_path, monkeypatch, write_seconds, remaining):
+    import threading
     import time
-    store, engine = _stream_engine(tmp_path, monkeypatch, latency=0.2)
-    slow = engine._record_legs
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from czquant import paper
+
+    store, engine = _stream_engine(tmp_path, monkeypatch, latency=0.25)
+    now = time.time()
+    waits = []
+    clock = SimpleNamespace(time=lambda: now, monotonic=time.monotonic, sleep=waits.append)
+    monkeypatch.setattr(paper_ws, "time", clock)
+    monkeypatch.setattr(paper, "time", clock)
+    started = threading.Barrier(3, timeout=5)
+    record_legs, send_leg = engine._record_legs, engine._send_leg
 
     def record(orders, context):
-        time.sleep(0.15)  # a write shorter than the latency costs nothing
-        return slow(orders, context)
+        nonlocal now
+        started.wait()
+        now += write_seconds
+        return record_legs(orders, context)
 
-    engine._record_legs = record
+    def send(order, legs_at, recorded, context):
+        class Recording(Future):
+            def result(self, timeout=None):
+                started.wait()
+                return recorded.result(timeout)
+
+        return send_leg(order, legs_at, Recording(), context)
+
+    monkeypatch.setattr(engine, "_record_legs", record)
+    monkeypatch.setattr(engine, "_send_leg", send)
     _trade(engine)
-    done = [e["data"] for e in store.events() if e["data"].get("kind") == "basket_execution"][-1]
-    t = done["timing_ms"]
-    starts = [v[0] for v in t["legs"].values()]
-    assert all(s < t["recorded"] for s in starts)  # sent before the write finished
-    # The result arrives at the latency or when the write lands, whichever is later; never
-    # write + latency, which would be ~150 ms later. The 80 ms allowance leaves room for slow
-    # CI runners and Windows ledger writes (a 30 ms one flaked on both).
-    assert all(v[1] - v[0] >= 200 and v[1] - max(v[0] + 200, t["recorded"]) < 80 for v in t["legs"].values())
+    done = next(e["data"] for e in store.events() if e["data"].get("kind") == "basket_execution")
+    assert waits == [remaining, remaining]
     assert [o["status"] for o in done["outcomes"]] == ["filled", "filled"]
-    assert engine.broker.adapter.latency == 0.2  # other orders keep the fixed delay
+    assert engine.broker.adapter.latency == 0.25
 
 
 def test_a_refused_basket_sends_nothing(tmp_path, monkeypatch):
@@ -638,6 +668,45 @@ def test_a_gap_that_dies_young_is_never_ordered(tmp_path, monkeypatch):
     assert sent == []
 
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Sizing skips profitable quantities inside a price level")
+def test_rounded_fees_can_make_a_smaller_basket_clear_the_hurdle():
+    books = [Book([], [(price, 28)]) for price in (0.12, 0.86)]
+    selected, _ = paper_ws.best_quote("E", ["A", "B"], books, "quadratic", 1, 30, 0.05, 500, 200, 0.10)
+    assert selected is not None and selected.sets == 27 and selected.net == 0.11
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The survival gate only checks the original quote")
+def test_repriced_basket_must_still_cover_expected_miss_losses(tmp_path, monkeypatch):
+    _, engine, sent = _two_legs(tmp_path, monkeypatch, confirm_seconds=0.01, miss_loss_frac=0.024)
+    engine.survival = paper_ws.gapgate.SurvivalTable({"all": {"reached": 100, "survived": 83}, "series": {}})
+    engine.store.snapshot("A", [(0.30, 100)], [(0.69, 100)])
+    engine.dirty.add("E")
+
+    async def reprice(since):
+        engine.store.snapshot("A", [(0.30, 100)], [(0.645, 100)])
+        return True
+
+    monkeypatch.setattr(engine, "_caught_up", reprice)
+    asyncio.run(engine._allocate())
+    assert not sent
+
+
+@pytest.mark.parametrize(("cash", "expected_orders"), [
+    (100, 2),
+    pytest.param(20, 0, marks=pytest.mark.xfail(
+        strict=True, raises=AssertionError, reason="The survival gate ignores the smaller cash-limited order")),
+])
+def test_expected_miss_losses_use_executable_size_without_confirmation(tmp_path, monkeypatch, cash, expected_orders):
+    _, engine, sent = _two_legs(tmp_path, monkeypatch, confirm_seconds=0, miss_loss_frac=0.024)
+    engine.survival = paper_ws.gapgate.SurvivalTable({"all": {"reached": 100, "survived": 82}, "series": {}})
+    engine.cash = cash
+    engine.store.snapshot("A", [(0.42, 100)], [(0.57, 100)])
+    engine.store.snapshot("B", [(0.52, 100)], [(0.47, 100)])
+    engine.dirty.add("E")
+    asyncio.run(engine._allocate())
+    assert len(sent) == expected_orders
+
+
 def test_series_with_poor_survival_are_refused(tmp_path, monkeypatch):
     import json
     path = tmp_path / "surv.json"
@@ -687,7 +756,6 @@ def _live_engine(tmp_path, monkeypatch, api, dry_run=False):
 
 
 def test_live_mode_needs_a_live_pool_and_paper_a_paper_pool(tmp_path, monkeypatch):
-    import pytest
     _store, _ = _engine(tmp_path / "p", monkeypatch)
     with pytest.raises(ValueError, match="live pool"):
         UnwindEngine(UnwindConfig(live=True))
@@ -753,8 +821,6 @@ def test_a_refused_live_leg_sells_back_the_filled_one(tmp_path, monkeypatch):
     """2026-12-21 04:18: Kalshi refused one leg (400) after the other filled; the trader
     crashed holding the filled leg. A definite refusal now counts as zero filled and unwinds."""
     import time
-
-    import httpx
 
     class Refuses(_LiveApi):
         def create_order(self, order):
