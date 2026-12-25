@@ -13,7 +13,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any
 
-from czquant import accounting
+from czquant import accounting, report
 from czquant.accounting import State, active_events
 from czquant.report import timestamp
 from czquant.store import decimal, encode
@@ -22,7 +22,7 @@ Row = dict[str, Any]
 DAY = 86400
 
 
-def _read(root: Path) -> tuple[str, datetime, list[Row], list[sqlite3.Row], Row]:
+def _read(root: Path, rank: bool) -> tuple[str, datetime, list[Row], list[sqlite3.Row], Row, list[Row]]:
     uri = (root.resolve() / 'accounting.sqlite3').as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
@@ -47,7 +47,14 @@ def _read(root: Path) -> tuple[str, datetime, list[Row], list[sqlite3.Row], Row]
             SELECT min(effective_at), max(effective_at), max(sequence) FROM events WHERE portfolio_id=?""", (pool['id'],)).fetchone()
         if events and (first < pool['created_at'] or last > events[-1]['effective_at'] or seq > events[-1]['sequence']):
             raise ValueError('events outside the trial window')
-        return pool['venue'], timestamp(pool['created_at']), events, orders, scans
+        marks = []
+        if rank and events:
+            end = events[-1]
+            marks = [json.loads(r[0]) for r in db.execute("""
+                SELECT data FROM events WHERE type='market' AND portfolio_id IS NULL
+                    AND run_id=? AND effective_at=? AND sequence<? AND json_extract(data,'$.source')='trial_close'
+                """, (end['run_id'], end['effective_at'], end['sequence']))]
+        return pool['venue'], timestamp(pool['created_at']), events, orders, scans, marks
 
 
 def _execution(config: Row, rank: bool) -> Row:
@@ -141,9 +148,64 @@ def _risk(events: list[Row], start: datetime, end: datetime) -> tuple[State, Row
     }
 
 
+def _mark(data: Row, end: datetime) -> Row | None:
+    market, ticker = data['market'], data['ticker']
+    if market.get('ticker', ticker) != ticker or data['book'].get('ticker', ticker) != ticker:
+        return None
+    if type(data['received']) not in (int, float):
+        return None
+    received = datetime.fromtimestamp(data['received'], UTC)
+    if not 0 <= (end - received).total_seconds() <= 120:
+        return None
+    payout, result = market.get('settlement_value_dollars'), market.get('result')
+    if market.get('status') in ('settled', 'finalized'):
+        if payout is None or result not in (None, '', 'yes', 'no', 'scalar'):
+            return None
+        if result in ('yes', 'no') and decimal(payout) != int(result == 'yes'):
+            return None
+    elif market.get('status') not in ('active', 'open') or payout is not None or result:
+        return None
+    return {'data': data, 'effective_at': received.isoformat()}
+
+
+def _marked(state: State, pending: int, refs: list[Row], end: datetime, capital: Decimal, days: Decimal) -> Row:
+    held = {lot['market'] for lot in state.lots.values()}
+    marks: dict[str, Row] = {}
+    hashes: dict[str, str] = {}
+    conflicts = set()
+    for data in refs:
+        ticker = data.get('ticker')
+        if not isinstance(ticker, str) or ticker not in held:
+            continue
+        try:
+            digest = hashlib.sha256(encode(data).encode()).hexdigest()
+            if hashes.setdefault(ticker, digest) != digest:
+                conflicts.add(ticker)
+            mark = _mark(data, end)
+            if mark:
+                marks[ticker] = mark
+        except (ValueError, ArithmeticError, KeyError, TypeError, OSError, AttributeError):
+            conflicts.add(ticker)
+    for ticker in conflicts:
+        marks.pop(ticker, None)
+    try:
+        equity, low, high, missing = report.value(state, marks, end)
+    except (ValueError, ArithmeticError, TypeError, AttributeError):
+        equity, low, high, missing = None, None, None, sorted(held)
+    if pending or state.prepaid or state.reservations:
+        equity = low = high = None
+    return {
+        'marked_pnl': equity - capital if equity is not None else None,
+        'marked_usd_per_day': (equity - capital) / days if equity is not None else None,
+        'marked_pnl_low': low - capital if low is not None else None,
+        'marked_pnl_high': high - capital if high is not None else None,
+        'missing_marks': missing, 'mark_sha256': hashes,
+    }
+
+
 def trial(root: Path, rate: Decimal, *, rank: bool = False) -> Row:
-    """Return period evidence. Withhold P&L until a completed run is flat."""
-    venue, start, events, orders, scans = _read(root)
+    """Return period evidence and withhold confirmed profit until a completed run is flat."""
+    venue, start, events, orders, scans, marks = _read(root, rank)
     starts = [e for e in events if e['type'] == 'run' and e['data']['status'] == 'started']
     ends = [e for e in events if e['type'] == 'observation' and e['data']['kind'] == 'trial_complete']
     if len(starts) != 1 or len(ends) != 1 or not starts[0]['run_id'] or starts[0]['run_id'] != ends[0]['run_id']:
@@ -186,6 +248,8 @@ def trial(root: Path, rate: Decimal, *, rank: bool = False) -> Row:
     trading = [(timestamp(e['effective_at']), decimal(e['data']['cash_delta']) - decimal(e['data'].get('external_delta', 0)))
                for e in transactions]
     days = decimal((end - start).total_seconds()) / DAY
+    if rank:
+        risk.update(_marked(state, pending, marks, end, capital, days))
     return {
         'dataset_sha256': config['dataset_sha256'], 'samples': samples, 'start': start.isoformat(), 'end': end.isoformat(),
         'seconds': (end - start).total_seconds(), 'strategy': run['strategy'], 'revision': run['revision'],
@@ -200,6 +264,14 @@ def trial(root: Path, rate: Decimal, *, rank: bool = False) -> Row:
         **({'sample_days': days, 'net_usd_per_day': (state.cash - capital) / days if flat else None,
             'orders': len(orders), 'fill_notional': state.notional, **risk} if rank else {}),
     }
+
+
+def _rank(rows: list[Row], metric: str, field: str, diagnostic: str | None) -> None:
+    if diagnostic is None:
+        rows.sort(key=lambda row: row[metric], reverse=True)
+    ranks: dict[Decimal, int] = {}
+    for position, row in enumerate(rows, start=1):
+        row[field] = None if diagnostic else ranks.setdefault(row[metric], position)
 
 
 def compare(roots: list[Path], rate: Decimal, *, rank: bool = False) -> Row:
@@ -221,17 +293,20 @@ def compare(roots: list[Path], rate: Decimal, *, rank: bool = False) -> Row:
         raise ValueError('trials differ in recorded fill policies')
     comparable = all(row['flat'] for row in rows)
     diagnostic = None if any(row['fills'] for row in rows) else 'no_fills'
+    marked = {}
     if rank:
+        hashes: dict[str, str] = {}
+        conflict = any(hashes.setdefault(t, digest) != digest for row in rows for t, digest in row['mark_sha256'].items())
+        complete = all(row['marked_pnl'] is not None for row in rows) and not conflict
+        reason = 'conflicting_marks' if conflict else diagnostic if complete else 'incomplete_marks'
+        marked = {'marked_comparable': complete, 'marked_diagnostic': reason}
+        _rank(rows.copy(), 'marked_usd_per_day', 'marked_rank', reason)
         if not comparable:
             diagnostic = 'unresolved'
-        if not diagnostic:
-            rows.sort(key=lambda row: row['net_usd_per_day'], reverse=True)
-        ranks: dict[Decimal, int] = {}
-        for position, row in enumerate(rows, start=1):
-            row['rank'] = None if diagnostic else ranks.setdefault(row['net_usd_per_day'], position)
-    return {'annual_rate': rate, 'trials': rows, 'comparable': comparable, 'diagnostic': diagnostic,
+        _rank(rows, 'net_usd_per_day', 'rank', diagnostic)
+    return {'annual_rate': rate, 'trials': rows, 'comparable': comparable, 'diagnostic': diagnostic, **marked,
             'implementation_sha256': {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                                      for p in (Path(__file__), Path(accounting.__file__))}}
+                                      for p in (Path(__file__), Path(accounting.__file__), Path(report.__file__))}}
 
 
 def main() -> None:

@@ -121,7 +121,7 @@ EXECUTION = {'execution_model': 'sampled-websocket-v1', 'environment': 'producti
 
 
 def candidate(root, *, name='basket', revision='rev', settings=None, execution=None, outcomes=('1',),
-              venue='kalshi', pending=False, days: float = 3, samples=12, run_id=None, **config):
+              venue='kalshi', pending=False, days: float = 3, samples=12, run_id=None, marks=(), **config):
     now = 1735689600
     with closing(Store(root, effective_time=lambda: now)) as db:
         db.create_pool('trial', venue, config.get('capital', '100'))
@@ -146,6 +146,8 @@ def candidate(root, *, name='basket', revision='rev', settings=None, execution=N
             if outcome is not None:
                 broker.settle(next(iter(broker.state().lots)), outcome, {})
         now = 1735689600 + days * 86400
+        for mark in marks:
+            db.append('market', mark, run=broker.run_id)
         broker.observe('trial_complete', {'samples': samples})
     return root
 
@@ -242,6 +244,8 @@ def test_no_fills_gives_zero_profit_without_rank(tmp_path):
     result = compare(roots, Decimal(0), rank=True)
     assert result['comparable'] and result['diagnostic'] == 'no_fills'
     assert all(row['rank'] is None and row['net_usd_per_day'] == 0 for row in result['trials'])
+    assert result['marked_diagnostic'] == 'no_fills'
+    assert all(row['marked_rank'] is None for row in result['trials'])
 
 
 @pytest.mark.parametrize('sql, message', [
@@ -258,3 +262,89 @@ def test_corrupt_trial_evidence_fails_closed(tmp_path, sql, message):
         db.db.execute(sql)
     with pytest.raises(ValueError, match=message):
         compare(roots, Decimal(0), rank=True)
+
+
+END = 1735689600 + 3 * 86400
+QUOTE = {'source': 'trial_close', 'ticker': 'A', 'market': {'ticker': 'A', 'status': 'active'},
+         'book': {'yes': [[70, 1]], 'no': [[20, 1]]}, 'received': END - 120}
+
+
+def test_marked_rank_is_separate_from_flat_cash_results(tmp_path):
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[QUOTE])
+    b = candidate(tmp_path / 'b', outcomes=('0',))
+    c = candidate(tmp_path / 'c', outcomes=())
+    result = compare([a, b, c], Decimal('0.05'), rank=True)
+    assert not result['comparable'] and result['diagnostic'] == 'unresolved'
+    assert result['marked_comparable'] and result['marked_diagnostic'] is None
+    assert [row['marked_rank'] for row in result['trials']] == [1, 3, 2]
+    assert all(row['rank'] is None for row in result['trials'])
+    held, flat, idle = result['trials']
+    assert held['net_pnl'] is held['discounted_pnl'] is None
+    assert held['marked_pnl'] == Decimal('0.25') and held['marked_usd_per_day'] == Decimal('0.25') / 3
+    assert (held['marked_pnl_low'], held['marked_pnl_high']) == (Decimal('0.20'), Decimal('0.30'))
+    assert idle['marked_pnl'] == 0 and flat['marked_pnl'] == flat['net_pnl']
+    assert 'marked_pnl' not in compare([a, candidate(tmp_path / 'd', capital='250')], Decimal(0))['trials'][0]
+
+
+@pytest.mark.parametrize('change', [
+    {'source': 'paper'}, {'ticker': 'B'}, {'market': {'ticker': 'B', 'status': 'active'}},
+    {'received': END + 0.001}, {'received': END - 120.001}, {'received': None},
+    {'book': {'yes': [[81, 1]], 'no': [[20, 1]]}}, {'book': {'yes': [['bad', 3]]}},
+    {'market': {'status': 'closed'}}, {'market': {'status': 'finalized'}},
+    {'market': {'status': 'finalized', 'result': 'yes', 'settlement_value_dollars': '0'}},
+    {'market': {'status': 'settled', 'settlement_value_dollars': '1'}, 'received': END - 121},
+])
+def test_bad_terminal_reference_excludes_whole_group(tmp_path, change):
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[{**QUOTE, **change}])
+    b = candidate(tmp_path / 'b')
+    result = compare([a, b], Decimal(0), rank=True)
+    assert result['marked_diagnostic'] == 'incomplete_marks'
+    assert all(row['marked_rank'] is None for row in result['trials'])
+    assert result['trials'][0]['missing_marks'] == ['A']
+    assert result['trials'][0]['marked_pnl_low'] is None
+
+
+@pytest.mark.parametrize('alteration', [
+    "UPDATE events SET effective_at='2025-01-03T23:59:59.000000+00:00' WHERE type='market'",
+    "UPDATE events SET run_id='other' WHERE type='market'",
+    "UPDATE events SET portfolio_id='trial' WHERE type='market'",
+    "UPDATE events SET sequence=999 WHERE type='market'",
+])
+def test_reference_must_match_end_run_scope_and_precede_completion(tmp_path, alteration):
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[QUOTE])
+    with closing(Store(a)) as db:
+        db.db.execute(alteration)
+    b = candidate(tmp_path / 'b')
+    assert not compare([a, b], Decimal(0), rank=True)['marked_comparable']
+
+
+def test_terminal_quote_conflict_within_or_between_trials(tmp_path):
+    other = {**QUOTE, 'book': {'yes': [[5, 1]], 'no': [[90, 1]]}}
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[QUOTE])
+    b = candidate(tmp_path / 'b', outcomes=(None,), marks=[other])
+    c = candidate(tmp_path / 'c', outcomes=(None,), marks=[QUOTE, other])
+    for roots in ([a, b], [a, c]):
+        result = compare(roots, Decimal(0), rank=True)
+        assert not result['marked_comparable']
+        assert all(row['marked_rank'] is None for row in result['trials'])
+
+
+def test_unpriced_envelope_and_pending_orders_have_no_marked_rank(tmp_path):
+    wide = {**QUOTE, 'book': {'yes': [[45, 1]]}}
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[wide])
+    b = candidate(tmp_path / 'b', pending=True, marks=[QUOTE])
+    unpriced, pending = compare([a, b], Decimal(0), rank=True)['trials']
+    assert unpriced['marked_pnl_low'] == Decimal('-0.05') and unpriced['marked_pnl_high'] == Decimal('0.5')
+    assert unpriced['marked_pnl'] is pending['marked_pnl'] is pending['marked_pnl_low'] is None
+    assert unpriced['marked_rank'] is pending['marked_rank'] is None
+
+
+def test_fresh_final_payout_gets_identical_mark_bounds_without_settlement_transaction(tmp_path):
+    final = {**QUOTE, 'market': {'status': 'finalized', 'result': 'yes', 'settlement_value_dollars': '1'},
+             'received': END + 0.0000002, 'book': {}}
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[final])
+    b = candidate(tmp_path / 'b')
+    result = compare([a, b], Decimal(0), rank=True)
+    held, flat = result['trials']
+    assert held['marked_pnl'] == held['marked_pnl_low'] == held['marked_pnl_high'] == flat['net_pnl']
+    assert held['marked_rank'] == flat['marked_rank'] == 1 and held['net_pnl'] is None
