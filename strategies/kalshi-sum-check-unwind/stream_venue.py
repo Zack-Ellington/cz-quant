@@ -80,7 +80,7 @@ class StreamVenue:
                 found = {m["ticker"]: m for m in self.rest.get(
                     "/markets", params={"tickers": ",".join(chunk), "limit": len(chunk)}).get("markets") or []}
             except Exception as exc:  # each leg then asks for itself
-                log.warning("market status read failed: %s", exc)
+                log.warning("market status read failed: %s", exc, exc_info=True)
             finally:
                 for t, f in answers.items():
                     f.set_result(found.get(t))

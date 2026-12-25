@@ -8,15 +8,15 @@ import sqlite3
 import threading
 import uuid
 import warnings
+from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Iterator
-
+from typing import Any
 
 _clock_lock = threading.Lock()
-_last_time = datetime.min.replace(tzinfo=timezone.utc)
+_last_time = datetime.min.replace(tzinfo=UTC)
 
 
 def utc() -> str:
@@ -26,9 +26,9 @@ def utc() -> str:
     events written back to back share a timestamp and fall on report-window edges.
     Each call is at least one microsecond after the previous one.
     """
-    global _last_time
+    global _last_time  # noqa: PLW0603 -- one process-wide monotonic clock
     with _clock_lock:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if now <= _last_time:
             now = _last_time + timedelta(microseconds=1)
         _last_time = now
@@ -39,7 +39,7 @@ def canonical_time(value: str) -> str:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         raise ValueError("timestamp requires a UTC offset")
-    return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    return parsed.astimezone(UTC).isoformat(timespec="microseconds")
 
 
 def encode(value: Any) -> str:
@@ -275,11 +275,10 @@ class Store:
                 args.extend(kinds)
         table = ("events INDEXED BY events_pool_type" if kinds is not None else
                  "events INDEXED BY events_portfolio") if portfolio is not None else "events"
-        sql = f"SELECT * FROM {table}" + (" WHERE " + " AND ".join(conditions) if conditions else "")
+        sql = f"SELECT * FROM {table}" + (" WHERE " + " AND ".join(conditions) if conditions else "")  # noqa: S608 -- fixed table names and ? placeholders
         if split and observations:
-            selected = common + ["type='observation'", "json_extract(data, '$.kind') IN ("
-                                 + ",".join("?" for _ in observations) + ")"]
-            sql += " UNION ALL SELECT * FROM events INDEXED BY events_pool_observation WHERE " + " AND ".join(selected)
+            selected = [*common, "type='observation'", "json_extract(data, '$.kind') IN (" + ",".join("?" for _ in observations) + ")"]
+            sql += " UNION ALL SELECT * FROM events INDEXED BY events_pool_observation WHERE " + " AND ".join(selected)  # noqa: S608 -- fixed columns and ? placeholders
             args.extend([*common_args, *observations])
         return [{**dict(r), "data": json.loads(r["data"])} for r in self.db.execute(sql + " ORDER BY effective_at,sequence", args)]
 

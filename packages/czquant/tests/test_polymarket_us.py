@@ -2,16 +2,22 @@
 import base64
 from decimal import Decimal as D
 
-import pytest
 import httpx
+import pytest
 from cryptography.hazmat.primitives.asymmetric import ed25519
-
 from czquant import Broker, Store
 from czquant.live import KalshiLive
 from czquant.monitor import polymarket_us_pass
 from czquant.operator import map_live_cross
-from czquant.polymarket_us import (PolymarketUS, PolymarketUSLive, fee, kalshi_layout, load_key,
-                                   normalize_market, order_body)
+from czquant.polymarket_us import (
+    PolymarketUS,
+    PolymarketUSLive,
+    fee,
+    kalshi_layout,
+    load_key,
+    normalize_market,
+    order_body,
+)
 
 SLUG = "aec-nba-bos-sac-2026-11-21"
 TICKER = "PMUS:" + SLUG
@@ -121,10 +127,11 @@ class FakeUS(PolymarketUS):
         super().__init__("key", ed25519.Ed25519PrivateKey.generate(), min_interval=0, dry_run=dry_run)
         self.sent, self.executions, self.state = [], executions, state
         self.cash, self.held, self.orders, self.market_status = D("500"), {}, {}, "MARKET_STATUS_OPEN"
-        self.settlement = None
+        self.settlement: str | None = None
 
     def private(self, method, path, params=None, body=None):
         if method == "POST" and path == "/v1/orders":
+            assert body is not None
             self.sent.append(body)
             execs = self.executions if self.executions is not None else [
                 {"id": f"e{len(self.sent)}", "lastShares": str(body["quantity"]), "lastPx": {"value": body["price"]["value"]},
@@ -227,6 +234,7 @@ def advancing(us, activity, balance):
 def test_an_advanced_deposit_is_cash_at_once_and_counted_once(live):
     store, us, _ = live
     pending = advancing(us, deposit("PENDING"), {"currentBalance": "551", "depositReservation": "51"})
+    status: dict = {}
     for _ in range(2):
         status = polymarket_us_pass(store, pending)
         assert status["status"] == "healthy", status["discrepancies"]
@@ -266,7 +274,7 @@ def test_two_live_brokers_share_a_portfolio_and_only_kalshi_gets_the_subaccount(
     assert p["status"] == "filled" and D(p["filled"]) == 4
     assert us.sent[0]["intent"] == "ORDER_INTENT_BUY_SHORT" and us.sent[0]["price"]["value"] == "0.86"
     state = poly_broker.state()
-    lot = [lot for lot in state.lots.values() if lot["market"] == TICKER][0]
+    lot = next(lot for lot in state.lots.values() if lot["market"] == TICKER)
     assert lot["side"] == "no" and lot["quantity"] == 4  # Sacramento (NO) at 1 - 0.86
     # 4 x 0.14 + 0.05 fee came out of Polymarket US cash only; Kalshi's waits for its monitor.
     assert state.venue_cash["polymarket_us"] == D("500") - D("0.56") - D("0.05")
@@ -290,8 +298,8 @@ def test_dry_run_signs_but_sends_nothing(live):
     us, kalshi = FakeUS(dry_run=True), FakeKalshi()
     broker = Broker(store, "x:kalshi", KalshiLive(kalshi, dry_run=True))
     poly_broker = Broker(store, "x:polymarket_us", PolymarketUSLive(us))
-    for broker, ticker in ((poly_broker, TICKER), (broker, "KXNBAGAME-26NOV21BOSSAC-BOS")):
-        result = broker.submit({"ticker": ticker, "side": "bid", "count": "4", "price": "0.5",
+    for b, ticker in ((poly_broker, TICKER), (broker, "KXNBAGAME-26NOV21BOSSAC-BOS")):
+        result = b.submit({"ticker": ticker, "side": "bid", "count": "4", "price": "0.5",
                                 "time_in_force": "immediate_or_cancel"})
         assert result["status"] == "dry_run" and result["filled"] == "0"
     assert us.sent == [] and kalshi.sent == []
@@ -336,7 +344,7 @@ def test_the_monitor_settles_paper_lots_without_credentials(tmp_path):
     broker.submit({"ticker": TICKER, "side": "ask", "count": "10", "price": "0.62", "time_in_force": "immediate_or_cancel"})
     assert [lot["side"] for lot in broker.state().lots.values()] == ["no"]  # Kings at 0.38
     unauthenticated = PolymarketUS(min_interval=0)
-    unauthenticated.public = us.public  # type: ignore[method-assign]
+    unauthenticated.public = us.public
     us.market_status, us.settlement = "MARKET_STATUS_RESOLVED", "0"  # Kings win: YES settles at 0
     status = polymarket_us_pass(store, unauthenticated)
     assert status["settled_lots"] == 1 and not broker.state().lots

@@ -44,7 +44,7 @@ def _levels(msg: dict, side: str):
 class LocalBook:
     """One market's bids, keyed by price, from Kalshi's YES and NO perspectives."""
 
-    __slots__ = ("yes", "no", "updated", "snapshot_at", "top_yes", "top_no", "moved")
+    __slots__ = ("moved", "no", "snapshot_at", "top_no", "top_yes", "updated", "yes")
 
     def __init__(self):
         self.yes: dict[float, float] = {}
@@ -215,7 +215,8 @@ class KalshiWSFeed:
         self.wanted = set(tickers)
 
     async def _subscribe(self, tickers):
-        assert self._ws is not None
+        if self._ws is None:
+            raise RuntimeError("self._ws not set")
         for i in range(0, len(tickers), SUBSCRIBE_CHUNK):
             chunk = tickers[i : i + SUBSCRIBE_CHUNK]
             cid = self._next_id
@@ -233,7 +234,8 @@ class KalshiWSFeed:
 
     async def _resubscribe(self, sid):
         """Messages were lost on `sid`: cancel it and subscribe every market it carried."""
-        assert self._ws is not None
+        if self._ws is None:
+            raise RuntimeError("self._ws not set")
         tickers = self._sid_tickers.pop(sid, [])
         self._seq.pop(sid, None)
         self._dead.add(sid)
@@ -318,7 +320,7 @@ class KalshiWSFeed:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # network drop, auth refusal, server close
-                log.warning("websocket disconnected: %s", e)
+                log.warning("websocket disconnected: %s", e, exc_info=True)
             self.connected = False
             self.store.stream_since = None  # books age from their last message until resubscribed
             self.reconnects += 1
@@ -361,7 +363,7 @@ class RestPollFeed:
                     books = await asyncio.to_thread(self.client.orderbooks, tickers[i : i + 100])
                 except Exception as e:
                     self.errors += 1
-                    log.warning("orderbook poll failed: %s", e)
+                    log.warning("orderbook poll failed: %s", e, exc_info=True)
                     continue
                 for t, raw in books.items():
                     b = parse_book(raw)
