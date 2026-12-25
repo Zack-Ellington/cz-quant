@@ -62,6 +62,14 @@ LOCK_TIMEOUT_SECONDS = 300
 
 
 class Store:
+    @classmethod
+    def open_existing(cls) -> Store:
+        """Open the ledger named by STRATEGY_RUNS_DIR only when it already exists."""
+        root = os.environ.get("STRATEGY_RUNS_DIR")
+        if not root or not (Path(root).expanduser() / "accounting.sqlite3").is_file():
+            raise ValueError("set STRATEGY_RUNS_DIR to an existing ledger with an active portfolio")
+        return cls(root)
+
     def __init__(self, root: str | Path | None = None, *, effective_time: Callable[[], float] | None = None):
         self._effective_time = effective_time
         self.root = Path(root or os.environ.get("STRATEGY_RUNS_DIR", "runs")).expanduser()
