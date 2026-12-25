@@ -7,6 +7,7 @@ import math
 import time
 from collections.abc import Iterator
 from copy import deepcopy
+from datetime import datetime
 from decimal import Decimal
 from itertools import batched
 from pathlib import Path
@@ -16,9 +17,28 @@ from urllib.parse import quote
 from .basket import Book
 from .book import levels
 from .kalshi import Kalshi
+from .kalshi_tape import read_rows
 from .store import decimal
 
 Poll = dict[str, Any]
+Boundary = datetime | str | None
+
+
+def _epoch(value: Boundary) -> float | None:
+    if value is None:
+        return None
+    stamp = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+        raise ValueError("Kalshi window requires timestamps with an explicit UTC offset")
+    return stamp.timestamp()
+
+
+def window(start: Boundary = None, stop: Boundary = None) -> tuple[float | None, float | None]:
+    """Convert offset-aware boundaries to epoch seconds for an inclusive start and exclusive stop."""
+    first, last = _epoch(start), _epoch(stop)
+    if first is not None and last is not None and first >= last:
+        raise ValueError("Kalshi start must precede stop")
+    return first, last
 
 
 def event_details(api: Kalshi, ticker: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -129,38 +149,91 @@ class KalshiDepth:
         return depth
 
 
-def _read(path: Path) -> Iterator[Poll]:
+def _validate(row: Poll, ticker: str, previous: float) -> None:
+    if row.get("v") != 1 or "error" in row:
+        raise ValueError("unsupported or interrupted Kalshi recording")
+    at, event = row["at"], row["event"]
+    if not math.isfinite(at) or at <= previous or not row["markets"]:
+        raise ValueError("invalid Kalshi observation time or empty poll")
+    if (ticker and ticker != event["event_ticker"]) or event["series_ticker"] != row["series"]["ticker"]:
+        raise ValueError("inconsistent Kalshi event or series")
+    for symbol, item in row["markets"].items():
+        market = item["market"]
+        if market["ticker"] != symbol or market["event_ticker"] != event["event_ticker"]:
+            raise ValueError("inconsistent Kalshi event member")
+        if item["book"].get("ticker", symbol) != symbol or not 0 < item["received"] <= at:
+            raise ValueError("inconsistent Kalshi depth observation")
+
+
+def recorded_polls(path: str | Path) -> Iterator[Poll]:
+    """Reconstruct complete observations in receipt order, validating each update once."""
     depth = None
     event, series = {}, {}
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            row = json.loads(line)
-            if row.get("v") != 1 or "error" in row:
-                raise ValueError("unsupported or interrupted Kalshi recording")
-            if "frame" in row:
-                if depth is None:
-                    raise ValueError("frame before checkpoint")
-                depth.apply(row["frame"])
-                row = depth.poll(event, series, row["at"])
-            elif "stream" in row:
-                checkpoint = KalshiDepth.restore(row)
-                if depth and (checkpoint.books, checkpoint.sid, checkpoint.seq) != (depth.books, depth.sid, depth.seq):
-                    raise ValueError("checkpoint differs from received depth")
-                depth = checkpoint
-                event = {**row["event"], "markets": [item["market"] for item in row["markets"].values()]}
-                series = row["series"]
-            elif depth:
+    previous, ticker = 0.0, ""
+    for record in read_rows(path):
+        row = record
+        if row.get("v") != 1 or "error" in row:
+            raise ValueError("unsupported or interrupted Kalshi recording")
+        if "frame" in row:
+            if depth is None:
+                raise ValueError("frame before checkpoint")
+            frame = row["frame"]
+            changed = depth.apply(frame)
+            row = depth.poll(event, series, row["at"])
+            row["stream"]["type"] = frame["type"]
+            if changed:
+                row["stream"].update(ticker=frame["msg"]["market_ticker"], ts_ms=frame["msg"].get("ts_ms"))
+        elif "stream" in row:
+            if previous and not depth:
                 raise ValueError("mixed streamed and polled books")
-            yield row
+            checkpoint = KalshiDepth.restore(row)
+            if depth and (checkpoint.books, checkpoint.sid, checkpoint.seq) != (depth.books, depth.sid, depth.seq):
+                raise ValueError("checkpoint differs from received depth")
+            depth = checkpoint
+            event = {**row["event"], "markets": [item["market"] for item in row["markets"].values()]}
+            series = row["series"]
+        elif depth:
+            raise ValueError("mixed streamed and polled books")
+        _validate(row, ticker, previous)
+        previous, ticker = row["at"], row["event"]["event_ticker"]
+        yield row
+
+
+def _bounded(rows: Iterator[Poll], start: float | None, stop: float | None) -> Iterator[Poll]:
+    prior = None
+    for row in rows:
+        if start is not None:
+            if row["at"] < start:
+                prior = row
+                continue
+            if row["at"] > start:
+                if prior is None:
+                    raise ValueError("start precedes Kalshi recording coverage")
+                yield prior
+            start = None
+        if stop is not None and row["at"] >= stop:
+            if prior is None:
+                raise ValueError("stop precedes Kalshi recording coverage")
+            for _ in rows:
+                pass
+            return
+        prior = row
+        yield row
+    if start is not None:
+        raise ValueError("start exceeds Kalshi recording coverage")
+    if stop is not None:
+        raise ValueError("stop exceeds Kalshi recording coverage")
 
 
 class KalshiMarket:
-    """A complete, point-in-time observation. Call advance before reading the first poll."""
+    """A point-in-time observation. Call advance before reading the first poll."""
 
-    def __init__(self, *, ticker: str = "", api: Kalshi | None = None, polls: Iterator[Poll] | None = None):
+    def __init__(self, *, ticker: str = "", api: Kalshi | None = None, polls: Iterator[Poll] | None = None,
+                 start: Boundary = None, stop: Boundary = None):
+        self.start, self.stop = window(start, stop)
         self._ticker = ticker
         self._api = api
-        self._polls = polls
+        self._polls = _bounded(polls, self.start, self.stop) if polls is not None else None
         self._next: Poll | None = None
         self._poll: Poll = {}
         self._now = 0.0
@@ -168,71 +241,84 @@ class KalshiMarket:
     @classmethod
     def from_poll(cls, row: Poll) -> KalshiMarket:
         """Open a single complete observation for immediate reading."""
+        _validate(row, "", 0.0)
         market = cls(polls=iter([row]))
         market.advance()
         return market
 
     @classmethod
-    def current(cls, event_ticker: str, *, api: Kalshi | None = None) -> KalshiMarket:
-        """Poll the public event, fee schedule and full books on each advance."""
-        return cls(ticker=event_ticker, api=api or Kalshi(authenticated=False))
+    def current(cls, event_ticker: str, *, api: Kalshi | None = None,
+                start: Boundary = None, stop: Boundary = None) -> KalshiMarket:
+        """Poll after the inclusive start and discard replies received at or after stop."""
+        market = cls(ticker=event_ticker, start=start, stop=stop)
+        market._api = api or Kalshi(authenticated=False)
+        return market
 
     @classmethod
-    def replay(cls, path: str | Path) -> KalshiMarket:
-        """Read successive captured polls offline, rejecting gaps or changes of event."""
-        return cls(polls=_read(Path(path)))
+    def replay(cls, path: str | Path, *, start: Boundary = None, stop: Boundary = None) -> KalshiMarket:
+        """Start with the latest known book. Require capture coverage through the exclusive stop."""
+        return cls(polls=recorded_polls(path), start=start, stop=stop)
+
+    def stopped(self, at: float | None = None) -> bool:
+        """Check an explicit epoch time or the current market clock against the exclusive stop."""
+        if at is None:
+            at = self._now if self._polls is not None else time.time()
+        return self.stop is not None and at >= self.stop
 
     def advance(self) -> bool:
-        """Load the next complete observation. Return False at end of capture."""
+        """Load the next complete observation. Return False at stop or end of capture."""
         if self._polls is not None:
             row = self._next or next(self._polls, None)
             self._next = None
             if row is None:
+                if self.stop is not None:
+                    self._now = self.stop
                 return False
         elif self._api is not None:
+            if self.start is not None and not self._poll:
+                time.sleep(max(0, self.start - time.time()))
+            if self.stopped():
+                return False
             row = _poll(self._api, self._ticker)
+            if self.stopped(row["at"]):
+                return False
+            _validate(row, self._ticker, self._now)
         else:
             raise ValueError("use KalshiMarket.current or KalshiMarket.replay")
-        if row.get("v") != 1 or "error" in row:
-            raise ValueError("unsupported or interrupted Kalshi recording")
-        at = row["at"]
-        event = row["event"]
-        if not math.isfinite(at) or at <= self._now or not row["markets"]:
-            raise ValueError("invalid Kalshi observation time or empty poll")
-        if (self._ticker and self._ticker != event["event_ticker"]) or event["series_ticker"] != row["series"]["ticker"]:
-            raise ValueError("inconsistent Kalshi event or series")
-        for ticker, item in row["markets"].items():
-            market = item["market"]
-            if market["ticker"] != ticker or market["event_ticker"] != event["event_ticker"]:
-                raise ValueError("inconsistent Kalshi event member")
-            if item["book"].get("ticker", ticker) != ticker or not 0 < item["received"] <= at:
-                raise ValueError("inconsistent Kalshi depth observation")
-        self._ticker = event["event_ticker"]
-        self._poll, self._now = row, at
+        self._ticker = row["event"]["event_ticker"]
+        self._poll, self._now = row, max(self.start or 0, row["at"])
         return True
 
     def next_at(self) -> float | None:
-        """Return the next recorded receipt time for scheduling without changing the observation."""
+        """Return the next decision time within the window without changing the observation."""
         if self._next is None and self._polls is not None:
             self._next = next(self._polls, None)
-        return self._next["at"] if self._next is not None else None
+        return max(self.start or 0, self._next["at"]) if self._next is not None else None
 
     def advance_to(self, at: float) -> None:
-        """Wait to a UTC deadline. Include polls through that instant and refuse extrapolation beyond the capture."""
+        """Advance through a deadline. Stop itself is available for accounting only."""
         if not math.isfinite(at) or at < self.now():
             raise ValueError("invalid or backwards deadline")
+        if self.stop is not None and at > self.stop:
+            raise EOFError("deadline beyond Kalshi stop")
         if self._polls is None:
             time.sleep(max(0, at - time.time()))
             self._now = time.time()
             return
         while self._now < at:
             upcoming = self.next_at()
-            if upcoming is None:
+            if upcoming is None and self.stop is None:
                 raise EOFError("deadline beyond last Kalshi observation")
-            if upcoming > at:
+            if upcoming is None or upcoming > at:
                 self._now = at
                 return
             self.advance()
+
+    def observation(self) -> Poll:
+        """Copy the current observation, including its original receipt time."""
+        if not self._poll:
+            raise ValueError("advance to the first observation before reading")
+        return deepcopy(self._poll)
 
     def write(self, stream: TextIO) -> None:
         """Append the original poll and receipt times to a JSONL stream."""
@@ -271,6 +357,6 @@ class KalshiMarket:
         return {t: Book.from_kalshi(self.book(t), self.received(t)) for t in tickers}
 
     def lag(self) -> float | None:
-        """Age of the latest exchange message in seconds, unavailable for REST polls."""
+        """Signed age relative to exchange send time, unavailable for untimed messages and REST polls."""
         sent = self._poll.get("stream", {}).get("sent_ms")
-        return max(0.0, self.now() - sent / 1000) if sent else None
+        return self.now() - sent / 1000 if sent is not None else None
