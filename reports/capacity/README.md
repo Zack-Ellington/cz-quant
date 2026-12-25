@@ -80,17 +80,20 @@ ticker already settled in another trial suppresses the indicative ranking with
 
 ## Project unwind settlement
 
-Pass the frozen Kalshi universe used by the paper trials. Use an explicit
-`market.stop` in each replay. The report verifies the archive and its manifest
-against the ledgers and reconstructs the catalog strictly before that cutoff.
-One invocation shares the archive replay across all trials, independent of strategy
-processes. Run from the repository root.
+For [date-range unwind trials](../../strategies/kalshi-sum-check-unwind/README.md#replay-a-recording),
+the report reads the time window, session ID and recording location from
+the ledgers. It verifies the input hashes and reconstructs the catalog once,
+strictly before the cutoff. Recording can continue. If you move the data,
+set `KALSHI_HISTORY_DIR` to its new location. The directory name does not
+affect comparability. Run from the repository root.
 
 ```sh
 uv run --locked --project reports/capacity python reports/capacity/compare.py \
-  --unwind-settlement "$DATASET" --rate 0.05 --rank "$TRIAL_A" "$TRIAL_B"
+  --rate 0.05 --rank "$TRIAL_A" "$TRIAL_B"
 ```
 
+Use `--unwind-settlement PATH` to override the history location or supply
+the exact original archive for an older trial with an explicit stop.
 Omit `--rank` for the same policy at different allocations. The existing
 cash and indicative results remain separate. The report never books a
 payment or releases capital.

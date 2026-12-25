@@ -18,7 +18,7 @@ from czquant.basket import classify, stranded
 from czquant.config import load_config
 from czquant.kalshi_market import KalshiMarket
 from czquant.kalshi_tape import tape_info
-from czquant.kalshi_universe import KalshiUniverse
+from czquant.kalshi_universe import KalshiUniverse, history_root
 from czquant.monitor import market_pass, record_trial_marks, universe_pass
 from czquant.paper import Paper
 from czquant.store import encode
@@ -315,8 +315,10 @@ def run(path: Path) -> Path:
     if set(doc) != {"market", "broker", "strategy"} or not all(isinstance(v, dict) for v in doc.values()):
         raise ValueError("expected market, broker and strategy mappings")
     market, broker, settings = doc["market"], doc["broker"], doc["strategy"]
-    if set(market) - {"source", "dataset", "start", "stop"} or market.get("source") != "replay" or "dataset" not in market:
-        raise ValueError("expected market.source replay and market.dataset")
+    if set(market) - {"source", "venue", "dataset", "start", "stop"} or market.get("source") != "replay":
+        raise ValueError("expected market.source replay")
+    if market.get("venue", "kalshi" if "dataset" in market else None) != "kalshi":
+        raise ValueError("expected market.venue kalshi")
     if set(broker) != {"mode", "capital", "output", "latency_ms"} or broker["mode"] != "paper":
         raise ValueError("expected broker.mode paper with capital, output and latency_ms")
     capital = _number(broker["capital"], "capital")
@@ -341,11 +343,15 @@ def run(path: Path) -> Path:
             raise ValueError(f"{key} exceeds one")
     settings.setdefault("miss_loss_frac", 0.024)
     cfg = UnwindConfig(feed="replay", bankroll=capital, latency=latency / 1000, confirm_seconds=0, **settings)
-    if not all(isinstance(p, str) and p.strip() for p in (market["dataset"], broker["output"])):
+    if not all(isinstance(p, str) and p.strip() for p in (market.get("dataset", "."), broker["output"])):
         raise ValueError("dataset and output must be paths")
-    dataset = (path.parent / market["dataset"]).resolve()
+    dataset = (path.parent / market["dataset"]).resolve() if "dataset" in market else history_root()
     output = (path.parent / broker["output"]).resolve()
-    if (dataset / "universe.json").is_file():
+    if "dataset" not in market or (dataset.is_dir() and not (dataset / "manifest.json").is_file()
+                                   and {"start", "stop"} <= market.keys()):
+        source = KalshiUniverse.replay_range(dataset, start=market.get("start"), stop=market.get("stop"))
+        info = source.info
+    elif (dataset / "universe.json").is_file():
         source = KalshiUniverse.replay(dataset, start=market.get("start"), stop=market.get("stop"))
         info = source.info
         if not info["complete"] and source.stop is None:
@@ -386,8 +392,11 @@ def run(path: Path) -> Path:
             policy["approvals"] = approvals
         policy.update(clock=info.get("clock"), environment=info["environment"], manifest_sha256=info["manifest_sha256"],
                       survival_table=table_digest)
-        execution.start(Trial.strategy, revision, {"dataset_sha256": info["sha256"], "capital": capital, "latency_ms": latency,
-                        "event": event, "strategy": policy})
+        config = {"dataset_sha256": info["sha256"], "capital": capital, "latency_ms": latency,
+                  "event": event, "strategy": policy}
+        if isinstance(source, KalshiUniverse) and "range_start" in info:
+            config.update(history_root=str(dataset), execution={"history_session": info["session"], "history_version": 1})
+        execution.start(Trial.strategy, revision, config)
         trial = Trial(source, execution, cfg, end, venue, survival, approvals)
         asyncio.run(trial.replay())
         if isinstance(source, KalshiMarket) and tape_info(dataset) != info:
