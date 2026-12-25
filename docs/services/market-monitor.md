@@ -29,42 +29,87 @@ the broker. With no exposure to collect, it records a market-list probe.
 
 ### Record and replay a Kalshi event
 
-To capture five full-depth polls, select an event and a new file outside
-the checkout. Each poll records the event, its current market membership,
-the series fee schedule, and the books used for marks and paper settlement.
-The collector continues to follow unrelated positions in the ledger.
-Only the selected event goes into the recording.
+Run `monitor market --record` separately for each fixed event you want to
+study, including events that never produce a trade. This mode only collects
+public data. It never opens a ledger. Leave the ordinary monitor running
+for marks and paper settlement. A recording failure cannot stop that process.
+
+From packages/czquant, set `EVENT` to the event ticker and `CAPTURE` to a new
+directory under an existing data directory outside the checkout. Export
+`KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY_PATH` for the selected Kalshi
+environment. The [WebSocket subscription](https://docs.kalshi.com/websockets/orderbook-updates)
+requires authentication. Only public order book fields are saved.
+
+```bash
+uv run --locked czquant monitor market --stream --event "$EVENT" \
+  --record "$CAPTURE" --interval 30 --start "$START" --stop "$STOP" --retries 3
+```
+
+Supply ISO 8601 times with UTC offsets. Collection starts at or after
+`START` and excludes observations at or after `STOP`. Omit either bound to
+start immediately or continue until interrupted. Use `--samples 5` for
+five checkpoints or `--once` for one. An interruption cannot seal a session.
+Use timed stops for unattended runs. Allow extra time on both sides of a
+study window for subscription startup and late messages. Verify actual
+coverage before choosing replay boundaries.
+
+The first checkpoint requires all opening snapshots within 30 seconds.
+Subsequent checkpoints refresh membership, rules, status and series fees
+over REST while the socket keeps receiving changes. Metadata changes are
+visible only when polled. The log reports sequence, frame count and signed
+local read time minus exchange send time in milliseconds. The first timed
+snapshot bounds the clock offset from subscription request to receipt.
+The manifest records the midpoint and half the elapsed time plus 1 ms for
+timestamp resolution. This estimate assumes a stable clock over the session.
+Check synchronization at the host. A measured local minus exchange offset
+and maximum error can be supplied together with `--clock-offset-ms` and
+`--clock-uncertainty-ms`. Without timing evidence the stream is diagnostic only.
+Queue position and actual executions cannot be inferred from public depth.
+
+Each retry after a disconnect or sequence gap creates a new subscription.
+With `--retries`, select a single `session-0001`, `session-0002`, etc. below
+`CAPTURE` for replay. The sample count restarts per session. With zero retries
+(the default), use `CAPTURE` itself. An event membership change stops the
+recording. Never join observations across a gap. Inspect failed sessions
+for individually sealed `.jsonl.gz` segments. Restart with a new path.
+
+The directory contains gzip segments and manifests with source, clock,
+sequence, observation count, coverage and checksums. Rotation defaults
+to hourly (`--chunk-seconds`). Each session stops with an error at a 10 GiB
+uncompressed payload limit (`--max-bytes`) or a 1 GiB free space floor
+(`--min-free-bytes`). Budget for all events and retries. Move complete
+directories and retain their manifests together.
+
+For a short REST sample, use a new file. Keep its adjacent
+`.manifest.json` with it. The [batched books](https://docs.kalshi.com/api-reference/market/get-multiple-market-orderbooks)
+can miss changes between polls. Use them for sampled scenarios only.
 
 ```bash
 uv run --locked czquant monitor market --event "$EVENT" \
-  --record "$STRATEGY_RUNS_DIR/event.jsonl" --samples 5 --interval 1
+  --record "$CAPTURE.jsonl" --samples 5 --interval 1
 ```
 
-Use a new path on each start. Omitting `--samples` records until stopped.
-An incomplete poll writes an error record and degrades health. Replaying
-through an error raises an exception so unavailable depth cannot be reused.
-The [public REST books](https://docs.kalshi.com/api-reference/market/get-multiple-market-orderbooks)
-arrive in batches of up to 100 markets. The requested interval is a target.
-Polling can miss changes between observations. These books cannot establish
-millisecond execution probability or queue priority.
+Validate a session or sealed segment before selecting a window. Set
+`path` to that recording. Both readers expose the same market, book,
+snapshot, event, series, receipt time and clock methods.
 
 ```python
 from czquant.kalshi_market import KalshiMarket
+from czquant.kalshi_tape import tape_info
 
-market = KalshiMarket.replay(path)
+info = tape_info(path)
+print(info["start"], info["end"], info["count"], info["clock"])
+market = KalshiMarket.replay(path, start=start, stop=stop)
 while market.advance():
-    books = market.snapshot(list(market.tickers))
-    print(market.now(), market.event["event_ticker"], books)
+    print(market.now(), market.snapshot(list(market.tickers)))
 ```
 
-Use `KalshiMarket.current(event_ticker)` for the same reads with a new
-public poll per advance. `market(ticker)` and `book(ticker)` return raw
-metadata and depth for the paper broker. The event and series are available
-on the same observation. `received(ticker)` gives the local UTC epoch
-seconds for that book. The poll becomes available at the last batch receipt.
-During replay, `next_at()` returns the next poll time or `None`.
-`advance_to(epoch_seconds)` includes all polls through that instant.
-It raises `EOFError` for a deadline beyond the recording.
+Use `KalshiMarket.current(event_ticker, start=start, stop=stop)` to poll
+public REST instead. Replay requires coverage through the exclusive stop.
+It initializes from the newest observation at or before the inclusive start
+and preserves its original receipt time. `next_at()` gives the next decision
+time or `None`. `advance_to(epoch_seconds)` applies observations through a
+deadline. The stop instant is available for final accounting only.
 
 For international Polymarket tokens, use:
 
