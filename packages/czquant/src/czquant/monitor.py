@@ -92,6 +92,24 @@ def market_pass(store: Store, api: Any) -> dict[str, Any]:
     return status
 
 
+def record_trial_marks(broker: Broker, source: KalshiMarket | KalshiUniverse) -> None:
+    """Record the latest observable book and its original receipt time for each open trial market."""
+    tickers = {lot["market"] for lot in broker.state().lots.values()}
+    with broker.store.transaction():
+        for ticker in sorted(tickers):
+            market = source.market(ticker)
+            if market["status"] != "active":
+                continue
+            book = source.book(ticker)
+            if not book:
+                continue
+            received = source.received(ticker)
+            if received > source.now():
+                raise ValueError("trial mark received after valuation")
+            broker.store.append("market", {"source": "trial_close", "received": received, "ticker": ticker,
+                                "market": market, "book": book}, run=broker.run_id)
+
+
 def universe_pass(store: Store, source: KalshiUniverse) -> dict[str, Any]:
     """Refresh consumed paper depth and settle held lots from public observations without duplicating the archive."""
     settled = 0
