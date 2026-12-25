@@ -178,6 +178,31 @@ def test_historical_pooled_capital_is_report_only_and_deprecated(tmp_path):
     assert not manifest['metrics'][0]['complete']
 
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Reports count fills against the group ID instead of member pools")
+def test_portfolio_counts_only_member_execution_receipts_in_the_window(tmp_path):
+    store = Store(tmp_path)
+    for name in ('a', 'b', 'outside'):
+        store.create_pool(name, 'kalshi', '100')
+    store.create_portfolio('experiment', ['a', 'b'])
+
+    def trade(name, identifier, quantities):
+        broker = Broker(store, name, Pending('kalshi'), 'run')
+        broker.submit(order('M', identifier))
+        for index, quantity in enumerate(quantities):
+            broker.fill(identifier, quantity, '0.5', '0.01', f'{identifier}-{index}', {})
+        broker.finish(identifier, 'filled')
+
+    trade('a', 'before', ['2'])
+    start = utc()
+    trade('a', 'first', ['2'])
+    trade('b', 'second', ['1', '1'])
+    trade('outside', 'other', ['2'])
+    end = utc()
+    trade('b', 'after', ['2'])
+    counts = {m['portfolio']: m['fills'] for m in compare(store, start, end)[0]}
+    assert counts == {'a': 1, 'b': 2, 'outside': 1, 'experiment': 3}
+
+
 def test_reports_sum_dollar_results_and_compute_returns_from_total_capital(tmp_path):
     store = Store(tmp_path)
     store.create_pool('k', 'kalshi', '600')
