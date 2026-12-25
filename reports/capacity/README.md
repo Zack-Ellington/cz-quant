@@ -72,6 +72,12 @@ stale, crossed or conflicting quotes. A wide one-sided book can supply bounds
 without a midpoint. Pending orders, reservations and prepaid balances block
 both rankings.
 
+The report normalizes YES and NO settlement prices to a YES payout per
+ticker. Different payouts for the same ticker suppress both rankings with
+`conflicting_settlements`. An active quote or a different final payout for a
+ticker already settled in another trial suppresses the indicative ranking with
+`conflicting_marks`. The individual trial cash flows remain visible.
+
 ## Recording a trial for ranking
 
 Create and fund the paper pool at the start of replay. Call

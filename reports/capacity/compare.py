@@ -148,6 +148,19 @@ def _risk(events: list[Row], start: datetime, end: datetime) -> tuple[State, Row
     }
 
 
+def _settlements(transactions: list[Row]) -> dict[str, Decimal]:
+    payouts: dict[str, Decimal] = {}
+    for tx in transactions:
+        if tx['data']['reason'] != 'settlement':
+            continue
+        leg, = tx['data']['legs']
+        price = decimal(leg['price'])
+        payout = price if leg['side'] == 'yes' else 1 - price
+        if not 0 <= payout <= 1 or payouts.setdefault(leg['market'], payout) != payout:
+            raise ValueError('invalid or conflicting settlement payouts within a trial')
+    return payouts
+
+
 def _mark(data: Row, end: datetime) -> Row | None:
     market, ticker = data['market'], data['ticker']
     if market.get('ticker', ticker) != ticker or data['book'].get('ticker', ticker) != ticker:
@@ -165,7 +178,7 @@ def _mark(data: Row, end: datetime) -> Row | None:
             return None
     elif market.get('status') not in ('active', 'open') or payout is not None or result:
         return None
-    return {'data': data, 'effective_at': received.isoformat()}
+    return {'data': data, 'effective_at': received.isoformat(), 'yes_payout': decimal(payout) if payout is not None else None}
 
 
 def _marked(state: State, pending: int, refs: list[Row], end: datetime, capital: Decimal, days: Decimal) -> Row:
@@ -200,6 +213,7 @@ def _marked(state: State, pending: int, refs: list[Row], end: datetime, capital:
         'marked_pnl_low': low - capital if low is not None else None,
         'marked_pnl_high': high - capital if high is not None else None,
         'missing_marks': missing, 'mark_sha256': hashes,
+        'marked_yes_payouts': {ticker: mark['yes_payout'] for ticker, mark in marks.items()},
     }
 
 
@@ -256,6 +270,7 @@ def trial(root: Path, rate: Decimal, *, rank: bool = False) -> Row:
         'run_id': run_id, 'event': config.get('event'), 'settings': config['strategy'], 'latency_ms': config['latency_ms'],
         'venue': venue, 'universe': universe, 'execution': execution, 'pending_orders': pending,
         'capital': capital, 'fees': state.fees, 'fills': len(fills), 'fill_policies': sorted(policies, key=str),
+        'settled_yes_payouts': _settlements(transactions),
         'scan_reasons': scans.get(run_id, {}),
         'open_lots': len(state.lots), 'reserved': state.reserved, 'cash': state.cash, 'flat': flat,
         'net_pnl': state.cash - capital if flat else None,
@@ -291,17 +306,24 @@ def compare(roots: list[Path], rate: Decimal, *, rank: bool = False) -> Row:
         raise ValueError('trials must have distinct capital allocations')
     if len({tuple(row['fill_policies']) for row in rows if row['fills']}) > 1:
         raise ValueError('trials differ in recorded fill policies')
-    comparable = all(row['flat'] for row in rows)
+    payouts: dict[str, Decimal] = {}
+    inconsistent = any(payouts.setdefault(t, p) != p for row in rows for t, p in row['settled_yes_payouts'].items())
+    comparable = all(row['flat'] for row in rows) and not inconsistent
     diagnostic = None if any(row['fills'] for row in rows) else 'no_fills'
+    if inconsistent:
+        diagnostic = 'conflicting_settlements'
     marked = {}
     if rank:
         hashes: dict[str, str] = {}
         conflict = any(hashes.setdefault(t, digest) != digest for row in rows for t, digest in row['mark_sha256'].items())
-        complete = all(row['marked_pnl'] is not None for row in rows) and not conflict
-        reason = 'conflicting_marks' if conflict else diagnostic if complete else 'incomplete_marks'
+        conflict |= any(t in payouts and payouts[t] != p for row in rows for t, p in row['marked_yes_payouts'].items())
+        complete = all(row['marked_pnl'] is not None for row in rows) and not conflict and not inconsistent
+        reason = diagnostic
+        if not complete and not inconsistent:
+            reason = 'conflicting_marks' if conflict else 'incomplete_marks'
         marked = {'marked_comparable': complete, 'marked_diagnostic': reason}
         _rank(rows.copy(), 'marked_usd_per_day', 'marked_rank', reason)
-        if not comparable:
+        if not comparable and not inconsistent:
             diagnostic = 'unresolved'
         _rank(rows, 'net_usd_per_day', 'rank', diagnostic)
     return {'annual_rate': rate, 'trials': rows, 'comparable': comparable, 'diagnostic': diagnostic, **marked,
