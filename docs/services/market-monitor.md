@@ -1,38 +1,90 @@
 # Market monitor
 
-Market collectors retain reference prices, contract metadata, lifecycle
-changes, and final payouts for independent reporting. They also settle
-supported paper positions. They run outside strategy processes and continue
-after strategies stop. Strategy authors may use their own market readers;
-they need not call these collectors.
+The Kalshi market monitor collects public depth continuously without opening
+any portfolio, order or account ledger. The marks process handles valuation
+and paper settlement separately. Run each from the repository root with the
+[shared setup](../../README.md#shared-services).
 
-The collectors poll REST and retain each reference's observation time.
-Strategies that use these references choose their own freshness policy.
+## Record the Kalshi universe
 
-Use the [shared setup](../../README.md#shared-services). Run commands from
-packages/czquant with the same STRATEGY_RUNS_DIR as execution. The common
-record types and time semantics are in the
-[design principles](../design-principles.md#event-envelope-and-economic-schema).
-
-## Start a collector
-
-Choose the venue component and run it in a separate process. The default
-interval is 60 seconds.
+Export `KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY_PATH` for the selected
+environment. Set `CAPTURE` to a new directory outside the checkout. The
+command runs independently of strategy processes. It needs network access,
+a market-data key and local disk space.
 
 ```bash
-uv run czquant monitor market --interval 60
+uv run --locked czquant monitor market --record "$CAPTURE" \
+  --tick-ms 100 --chunk-seconds 300 --retries 2
 ```
 
-market collects Kalshi public metadata and books. It writes market records,
-paper snapshots, and health. Confirmed outcomes settle paper lots through
-the broker. With no exposure to collect, it records a market-list probe.
+Discovery begins with every mutually exclusive open event that has at
+least two active markets. It does not apply strategy approval lists,
+series exclusions, price bands or profitability tests. The logged
+`ready` count requires opening snapshots for the entire discovered set.
+The collector refreshes the catalog and fees every 600 seconds by default
+(`--refresh-seconds`), adds newly discovered books and follows prior events
+through settlement. Lifecycle notifications supplement those polls.
+New events can be missed between polls. Final values require observed
+payout evidence.
+
+Kalshi [combines price-level changes](https://docs.kalshi.com/websockets/orderbook-updates)
+over 100 ms by default for this command. Choose `--tick-ms 1000` for
+lower traffic. The net changes arrive in sequence. Intermediate prices,
+cancellations and their exact order inside a flush cannot be reconstructed.
+Use this archive for sampled scenarios. It cannot validate sub-interval
+execution, including a 50 ms age threshold.
+
+With retries enabled, each connection starts a fresh session under
+`CAPTURE`. A disconnect or sequence gap ends that session. Before retrying,
+the monitor repeats discovery and obtains new snapshots. Zero retries
+(the default) writes directly to `CAPTURE`. Use a new path on restart.
+The default limits are 10 GiB of raw payload per session and 1 GiB free
+space. The monitor exits on a storage limit. It never removes old captures.
+Monitor disk use and provision space for every retry.
+
+### Verify and pin a dataset
+
+After the first rotation following readiness, select one session. This
+command verifies the continuous sealed prefix and fixes it for repeat use
+while collection continues. It prints the manifest with UTC epoch coverage,
+clock evidence, counts, checksums and `complete`. Leave enough space for
+a copy if hard links are unavailable. Keep the linked files immutable.
+
+```bash
+uv run --locked czquant archive "$CAPTURE/session-0001" --freeze "$DATASET"
+uv run --locked czquant archive "$DATASET"
+```
+
+An active or interrupted session has `complete=false`. The manifest covers
+only sealed segments. Leave open segments out of the comparison. Choose an
+explicit inclusive start and exclusive stop inside the verified coverage.
+Do not concatenate sessions across gaps. Use the same frozen directory and
+window for each experiment.
+
+```python
+from czquant.kalshi_universe import KalshiUniverse
+
+market = KalshiUniverse.replay(dataset, start=start, stop=stop)
+while market.advance():
+    if market.discovery:
+        print(market.now(), len(market.events))
+    books = market.snapshot(list(market.changed))
+```
+
+## Portfolio marks and paper settlement
+
+Run `uv run --locked czquant monitor marks --interval 60` with the same
+`STRATEGY_RUNS_DIR` as execution. This replaces the old bare
+`monitor market` command. Update existing service commands on upgrade.
+The marks process polls held, pending and watched tickers. It writes
+references, paper snapshots and health. It settles confirmed outcomes
+through the broker. An idle ledger triggers a market-list probe.
+Account reconciliation remains with `monitor account`.
 
 ### Record and replay a Kalshi event
 
-Run `monitor market --record` separately for each fixed event you want to
-study, including events that never produce a trade. This mode only collects
-public data. It never opens a ledger. Leave the ordinary monitor running
-for marks and paper settlement. A recording failure cannot stop that process.
+Supply `--event` to record a single fixed event for diagnostics.
+This mode also runs independently of the marks process.
 
 From packages/czquant, set `EVENT` to the event ticker and `CAPTURE` to a new
 directory under an existing data directory outside the checkout. Export
@@ -136,7 +188,7 @@ see the [account guide](account-monitor.md#polymarket-us-recovery).
 Add --once to run one collection pass and exit:
 
 ```bash
-uv run czquant monitor market --once
+uv run czquant monitor marks --once
 ```
 
 Read the emitted status and the health records through the
@@ -145,7 +197,7 @@ health. An outer collector failure writes failed health and exits so a
 process supervisor can restart it. A successful command exit alone does not
 prove every market was collected; inspect errors and reference coverage.
 
-The Kalshi collector discovers both paper and live holdings, outstanding
+The Kalshi marks process discovers both paper and live holdings, outstanding
 orders, and cash pool watchlists. It continues marking positions after live
 orders finish, but public outcomes settle only paper lots. International
 Polymarket collection covers its supported paper inventory.

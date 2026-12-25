@@ -17,6 +17,7 @@ from .book import levels
 from .broker import PRIMARY, Broker, scope
 from .kalshi import Kalshi
 from .kalshi_market import KalshiMarket
+from .kalshi_universe import KalshiUniverse
 from .operator import account_of, active_live, kalshi_cash, kalshi_positions
 from .paper import update_consumed
 from .polymarket import Polymarket, is_polymarket
@@ -89,6 +90,35 @@ def market_pass(store: Store, api: Any) -> dict[str, Any]:
               "markets": len(tickers), "errors": errors}
     store.append("health", status)
     return status
+
+
+def universe_pass(store: Store, source: KalshiUniverse) -> dict[str, Any]:
+    """Refresh consumed paper depth and settle held lots from public observations without duplicating the archive."""
+    settled = 0
+    errors = []
+    if source.changed and store.db.execute("SELECT 1 FROM sqlite_master WHERE name='consumed'").fetchone():
+        used = {row[0] for row in store.db.execute("SELECT DISTINCT market FROM consumed")}
+        for ticker in used & source.changed:
+            with store.transaction():
+                update_consumed(store, ticker, levels(source.book(ticker)), source.now())
+    if source.discovery:
+        for pool in store.pools("kalshi"):
+            if pool["mode"] != "paper":
+                raise ValueError("universe replay requires an isolated paper pool")
+            broker = Broker(store, pool["id"], run_id="paper-account-monitor")
+            for lot_id, lot in list(broker.state().lots.items()):
+                market = source.market(lot["market"])
+                if market.get("status") not in ("settled", "finalized"):
+                    continue
+                payout = market.get("settlement_value_dollars")
+                if payout is None:
+                    errors.append({"market": lot["market"], "reason": "missing_final_payout"})
+                    continue
+                observed = datetime.fromtimestamp(source.now(), UTC).isoformat(timespec="microseconds")
+                broker.settle(lot_id, str(payout), {"market": market, "observed_at": observed})
+                settled += 1
+    return {"component": "market", "status": "healthy" if not errors else "degraded",
+            "markets": len(source.changed), "settled": settled, "errors": errors}
 
 
 def fill_time(fill: dict[str, Any]) -> str:

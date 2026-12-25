@@ -233,12 +233,13 @@ marks produce null net P&L, not zero profit. For paper portfolios, refresh the
 references for their venues before inspecting again:
 
 ```bash
-uv run --project packages/czquant czquant monitor market --once
+uv run --project packages/czquant czquant monitor marks --once
 uv run --project packages/czquant czquant monitor polymarket-us --once
 uv run --project packages/czquant czquant portfolios inspect game-a
 ```
 
-The market component covers Kalshi; polymarket-us covers Polymarket US. For
+The marks component covers Kalshi. The [independent market monitor](docs/services/market-monitor.md)
+records public Kalshi universe data for replay. Use polymarket-us for Polymarket US. For
 international Polymarket, use monitor polymarket. Live collectors already running
 continue recording account evidence. For frozen reports and a browser dashboard,
 see the [reporting guide](docs/services/reporting.md).

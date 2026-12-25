@@ -48,6 +48,20 @@ def environment(base: str) -> str:
     return "demo" if "demo" in _HOSTS[base] else "production"
 
 
+def depth_connection(api: Kalshi):
+    """Open an authenticated market-data socket on the selected official endpoint."""
+    if api.base not in _HOSTS:
+        raise ValueError("Kalshi streaming requires an official production or demo API endpoint")
+    signer = Kalshi(authenticated=True)
+    try:
+        headers = signer.headers("GET", _PATH)
+    finally:
+        signer.http.close()
+    if not headers:
+        raise ValueError("Kalshi streaming requires credentials for the public depth subscription")
+    return connect(f"wss://{_HOSTS[api.base]}{_PATH}", additional_headers=headers, max_size=2**24)
+
+
 def record_depth(api: Kalshi, ticker: str, tape: Tape, interval: float,
                  samples: int | None, stop: float | None) -> None:
     """Capture a single uninterrupted subscription until the checkpoint count or exclusive UTC stop."""
@@ -56,13 +70,6 @@ def record_depth(api: Kalshi, ticker: str, tape: Tape, interval: float,
     event, series = event_details(api, ticker)
     tickers = sorted(m["ticker"] for m in event["markets"])
     depth = KalshiDepth(tickers)
-    signer = Kalshi(authenticated=True)
-    try:
-        headers = signer.headers("GET", _PATH)
-    finally:
-        signer.http.close()
-    if not headers:
-        raise ValueError("Kalshi streaming requires credentials for the public depth subscription")
     last = wall = 0.0
 
     def timestamp() -> float:
@@ -77,10 +84,9 @@ def record_depth(api: Kalshi, ticker: str, tape: Tape, interval: float,
     def remaining() -> float:
         return math.inf if stop is None else stop - time.time()
 
-    url = f"wss://{_HOSTS[api.base]}{_PATH}"
     if remaining() <= 0:
         raise TimeoutError("stop before subscription")
-    with connect(url, additional_headers=headers, max_size=2**24) as socket, ThreadPoolExecutor(1) as worker:
+    with depth_connection(api) as socket, ThreadPoolExecutor(1) as worker:
         request_ms = time.time() * 1000
         socket.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {
             "channels": ["orderbook_delta"], "market_tickers": tickers}}))

@@ -12,7 +12,7 @@ def install(repo: Path, environment: Path, units: Path) -> None:
     common=f'EnvironmentFile={environment}\nWorkingDirectory={repo}\nUMask=0077\n'
     shared=repo/'packages/czquant/.venv/bin/czquant'
     services={
-        'market':f'{shared} monitor market',
+        'market':f'{shared} monitor marks',
         'account':f'{shared} monitor account',
         'sum-low':f'{repo}/strategies/kalshi_sum_check/.venv/bin/python {repo}/strategies/kalshi_sum_check/paper_ws.py --feed rest --preset low',
         'sum-high':f'{repo}/strategies/kalshi_sum_check/.venv/bin/python {repo}/strategies/kalshi_sum_check/paper_ws.py --feed rest --preset high',
