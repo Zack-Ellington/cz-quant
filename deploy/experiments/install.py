@@ -1,8 +1,10 @@
 """Install independent user services for a prepared trial. Does not fund or start it."""
 from __future__ import annotations
+
 import argparse
-from pathlib import Path
+import shutil
 import subprocess
+from pathlib import Path
 
 
 def install(repo: Path, environment: Path, units: Path) -> None:
@@ -24,10 +26,10 @@ def install(repo: Path, environment: Path, units: Path) -> None:
         (units/f'czq-{name}.service').write_text(f'[Unit]\nDescription=cz-quant {name}\n[Service]\nType=oneshot\nEnvironmentFile={environment}\nWorkingDirectory={directory}\nUMask=0077\nEnvironment=CZQUANT_PORTFOLIO={name}\nExecStart={directory}/.venv/bin/strategy --seed 20261024\nTimeoutStartSec=900\n')
         (units/f'czq-{name}.timer').write_text(f'[Unit]\nDescription=cz-quant {name} cadence\n[Timer]\nOnActiveSec=1\nOnUnitInactiveSec=15min\nUnit=czq-{name}.service\n[Install]\nWantedBy=timers.target\n')
     for name,script in [('archive','archive.sh'),('sunday','sunday.sh')]:
-        (units/f'czq-{name}.service').write_text(f'[Unit]\nDescription=cz-quant {name}\n[Service]\nType=oneshot\n{common}ExecStart={repo}/scripts/experiments/{script}\nTimeoutStartSec=1800\n')
+        (units/f'czq-{name}.service').write_text(f'[Unit]\nDescription=cz-quant {name}\n[Service]\nType=oneshot\n{common}ExecStart={repo}/deploy/experiments/{script}\nTimeoutStartSec=1800\n')
     (units/'czq-archive.timer').write_text('[Unit]\nDescription=cz-quant hourly private backup\n[Timer]\nOnActiveSec=5min\nOnUnitActiveSec=1h\n[Install]\nWantedBy=timers.target\n')
     (units/'czq-sunday.timer').write_text('[Unit]\nDescription=cz-quant Sunday comparison\n[Timer]\nOnCalendar=2026-10-25 18:05:00 UTC\nPersistent=true\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n')
-    subprocess.run(['systemctl','--user','daemon-reload'],check=True)
+    subprocess.run([shutil.which('systemctl') or 'systemctl','--user','daemon-reload'],check=True)
 
 
 if __name__=='__main__':

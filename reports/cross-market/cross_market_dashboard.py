@@ -6,14 +6,14 @@ import json
 import logging
 import sqlite3
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from czquant.accounting import State, active_events, combine_states
 from cross_market_monitor import selections
+from czquant.accounting import State, active_events, combine_states
 from czquant.store import decimal, encode
 
 ZERO = Decimal(0)
@@ -186,7 +186,7 @@ def _slim(event: dict) -> dict:
 
 
 def snapshot(root: Path) -> dict:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     db = sqlite3.connect(f"file:{root / 'accounting.sqlite3'}?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
     try:
@@ -243,8 +243,8 @@ def snapshot(root: Path) -> dict:
             if d['component'] == 'account' and d.get('balances'):
                 venue_balances['kalshi'] = {'at': event['effective_at'],
                     'venue_balance': sum((decimal(b['cash']) for b in d['balances']), ZERO)}
-        if (len(venue_balances) == 2 and (event['type'] == 'account_evidence'
-                and d.get('kind') == 'polymarket_us_snapshot' or event['type'] == 'health' and d.get('component') == 'account')):
+        if (len(venue_balances) == 2 and ((event['type'] == 'account_evidence'
+                and d.get('kind') == 'polymarket_us_snapshot') or (event['type'] == 'health' and d.get('component') == 'account'))):
             venue_history.append({'at': event['effective_at'], 'cash': sum(
                 (b['venue_balance'] for b in venue_balances.values()), ZERO)})
     games = []
@@ -294,7 +294,7 @@ def snapshot(root: Path) -> dict:
                                     "fee_per_set": r['one_set']['fee_per_set'] if r.get('one_set') else None,
                                     "max_gap": r.get('max_gap'), "best": r.get('best')}
                                    for r in e['data']['routes']]} for e in quotes],
-                      "cash_history": cash_history[identifier][-3000:] + [{"at": now.isoformat(), "cash": state.cash}],
+                      "cash_history": [*cash_history[identifier][-3000:], {"at": now.isoformat(), "cash": state.cash}],
                       "quote_history_start": quotes[0]["effective_at"] if quotes else None})
     accounts = []
     for venue in ("kalshi", "polymarket_us"):
@@ -344,7 +344,7 @@ def serve(root: str, host: str = "127.0.0.1", port: int = 8791) -> None:
                 self.end_headers()
                 self.wfile.write(body)
             except Exception:
-                logging.exception("dashboard request failed")
+                logging.getLogger(__name__).exception("dashboard request failed")
                 self.send_error(500, "Dashboard read failed; inspect the server log")
 
         def log_message(self, format: str, *args: Any) -> None:
