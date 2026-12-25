@@ -47,8 +47,7 @@ class Paper:
         if tif not in ("immediate_or_cancel", "fill_or_kill") or order.get("post_only"):
             broker.finish(order["client_order_id"], "rejected")
             raise NotImplementedError("paper policy supports taker IOC/FOK orders only")
-        if self.latency:
-            time.sleep(self.latency)
+        time.sleep(self.latency)
         ticker, identifier = order["ticker"], order["client_order_id"]
         raw, market = self.client.book(ticker), self.client.market(ticker)
         observed = broker.store.timestamp()

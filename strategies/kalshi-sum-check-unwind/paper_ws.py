@@ -372,12 +372,16 @@ class Engine:
         self._recorder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recorder")
         self._status_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="status")
         revision = subprocess.check_output([GIT, "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+        cfg.bankroll = float(self.broker.state().contributed)
         self.broker.start(self.strategy, revision, asdict(cfg))
         self.store = self.venue.store = OrderBookStore(on_update=self._on_book, refill_seconds=cfg.refill_seconds)
         self.approvals = load_approvals()
         self.discover_client = KalshiClient(max_rps=5)
         self.settle_client = KalshiClient(max_rps=2)
         self.fill_client = KalshiClient(max_rps=5)
+        self._init_state(cfg)
+
+    def _init_state(self, cfg: Config):
         self.universe: dict[str, dict] = {}
         self.ticker_event: dict[str, str] = {}
         self.dirty: set[str] = set()
@@ -524,15 +528,22 @@ class Engine:
 
     def _discover_sync(self):
         series = self.venue.series = self.discover_client.all_series()
+        return self._select_events(self.discover_client.iter_open_events(), series)
+
+    def _now(self) -> float:
+        return time.time()
+
+    def _select_events(self, events, series):
         held = self.open_events()
         uni, counts = {}, {}
-        for ev in self.discover_client.iter_open_events():
+        for ev in events:
             if not ev.get("mutually_exclusive"):
                 continue
             legs = [m for m in ev.get("markets") or [] if m.get("status") == "active"]
             if len(legs) < 2:
                 continue
-            cls, why = classify(ev)
+            now = self._now()
+            cls, why = classify(ev, datetime.fromtimestamp(now, UTC))
             counts[cls] = counts.get(cls, 0) + 1
             tk = ev["event_ticker"]
             approved = tk in self.approvals["events"] or ev.get("series_ticker") in self.approvals["series"]
@@ -551,12 +562,12 @@ class Engine:
                 sum_ask = sum(a for a in asks if a is not None) if all(a is not None and a > 0 for a in asks) else math.inf
                 if not (sum_ask <= 1 + self.cfg.band or sum(bids) >= 1 - self.cfg.band):
                     continue
-            settle_ts, settle_source = settle_estimate(legs, time.time())
+            settle_ts, settle_source = settle_estimate(legs, now)
             if settle_ts is None:
                 if tk not in held:
                     continue  # payout date unknown: can't hold it to a hurdle
-                settle_ts = time.time() + 86400  # held: keep tracking, assume a day
-            days = (settle_ts - time.time()) / 86400
+                settle_ts = now + 86400  # held: keep tracking, assume a day
+            days = (settle_ts - now) / 86400
             if self.cfg.max_days and days > self.cfg.max_days and tk not in held:
                 continue
             s = series.get(ev.get("series_ticker"), {})
@@ -615,10 +626,11 @@ class Engine:
             mid = sum(((b.best_bid or 0.0) + (b.best_ask if b.best_ask is not None else 1.0)) / 2 for b in books)
             if mid < 1 - self.cfg.unknown_mid_gap:
                 return None, "likely_non_exhaustive"
-        if u["settle_ts"] <= time.time():
+        now = self._now()
+        if u["settle_ts"] <= now:
             # Passed since the last discovery: wait for the next one to re-estimate.
             return None, "settle_time_passed"
-        days = max((u["settle_ts"] - time.time()) / 86400, MIN_DAYS)
+        days = max((u["settle_ts"] - now) / 86400, MIN_DAYS)
         self.counters["evaluations"] += 1
 
         def run(cap):
@@ -685,21 +697,25 @@ class Engine:
             self._log_opp(q)
 
     def _gate(self, q: Quote) -> str | None:
-        """Age, freshness and survival checks shared with other strategies (czquant.gapgate)."""
-        c = self.cfg
         ep = self.episodes.get(q.event)
         age = time.monotonic() - ep["start"] if ep else 0.0
         streamed = self.feed is not None and self.feed.mode != "rest_poll"
         lag = time.time() - self.store.exchange_ts if streamed else None
-        p, n = self.survival.p(gapgate.series_of(q.event))
-        why, wait = gapgate.check(gapgate.GateConfig(c.min_gap_age, c.max_feed_lag, c.min_survival, c.miss_loss_frac),
-                                  age, lag, q.net, q.capital, p)
+        why, wait = self._entry_check(q, age, lag)
         if why == "too_young" and q.event not in self._age_wakes:
             self._age_wakes.add(q.event)
             asyncio.get_running_loop().call_later(wait + 0.001, self._age_reached, q.event)
+        return why
+
+    def _entry_check(self, q: Quote, age: float, lag: float | None):
+        c = self.cfg
+        ep = self.episodes.get(q.event)
+        p, n = self.survival.p(gapgate.series_of(q.event))
+        why, wait = gapgate.check(gapgate.GateConfig(c.min_gap_age, c.max_feed_lag, c.min_survival, c.miss_loss_frac),
+                                  age, lag, q.net, q.capital, p)
         if why is None and ep is not None:
             ep["gate"] = {"age_ms": round(age * 1000, 1), "p": None if p is None else round(p, 3), "n": n}
-        return why
+        return why, wait
 
     def _age_reached(self, event):
         self._age_wakes.discard(event)
@@ -739,12 +755,12 @@ class Engine:
 
     def _risk_block(self, event):
         c = self.cfg
-        if time.time() < self.cooldown_until.get(event, 0):
+        if self._now() < self.cooldown_until.get(event, 0):
             return "cooldown"
         if event not in self.open_events() and len(self.open_events()) >= c.max_open_events:
             return "max_open_events"
         u = self.universe.get(event) or {}
-        could_be_priority = (u.get("settle_ts", 0) - time.time()) / 86400 <= c.reserve_max_days
+        could_be_priority = (u.get("settle_ts", 0) - self._now()) / 86400 <= c.reserve_max_days
         if self.limits(event, priority=could_be_priority) < 1.0:
             if self.cash < 1.0:
                 return "no_cash"
@@ -830,6 +846,11 @@ class Engine:
     async def send_basket(self, r: Quote, timing: dict, detected: float) -> dict:
         """Send a re-checked basket, classify its legs, repair uneven fills (czquant.basket
         steps). Returns {"trade_id", "outcomes"} or {"trade_id", "refused"}."""
+        context, orders = self._basket(r)
+        trade_id = context["trade_id"]
+        return await self._dispatch(r, timing, detected, trade_id, context, orders)
+
+    def _basket(self, r: Quote) -> tuple[dict, list]:
         u = self.universe[r.event]
         trade_id = uuid.uuid4().hex[:12]
         context = {"trade_id": trade_id, "event": r.event, "title": u["title"],
@@ -846,6 +867,9 @@ class Engine:
             orders.append({"client_order_id": str(uuid.uuid4()), "ticker": leg["ticker"], "side": "bid" if r.side == "long" else "ask",
                 "count": str(r.sets), "price": price_str(limit),
                 "time_in_force": "immediate_or_cancel", "self_trade_prevention_type": "taker_at_cross"})
+        return context, orders
+
+    async def _dispatch(self, r, timing, detected, trade_id, context, orders):
         # All legs at once, off the event loop: each leg's book is read at nearly the same
         # moment (sequential legs drifted ~0.4 s apart each) and the feed keeps running.
         loop = asyncio.get_running_loop()
@@ -1002,7 +1026,7 @@ class Engine:
         self.feed = KalshiWSFeed(self.store) if use_ws else RestPollFeed(self.store, KalshiClient(max_rps=8))
         with open(os.path.join(self.run_dir, "run.json"), "w", encoding="utf-8") as f:  # noqa: ASYNC230 -- once, at startup
             json.dump({"run_id": self.run_id, "started": datetime.now(UTC).isoformat(),
-                       "feed": self.feed.mode, "config": asdict(c), "paper": True}, f, indent=2)
+                       "feed": self.feed.mode, "config": asdict(c), "paper": not c.live}, f, indent=2)
         self.ledger.write("run_start", feed=self.feed.mode, config=asdict(c), cash=self.cash,
                           resumed_positions=len(self.positions), realized=self.realized)
         self._resume()

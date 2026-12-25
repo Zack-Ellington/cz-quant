@@ -56,10 +56,14 @@ class UnwindEngine(Engine):
                              slippage=self.cfg.unwind_slippage, held=self._held, submit=self.submit_legs,
                              observe=self.broker.observe, logger=log)
 
+    async def _wait(self, seconds: float):
+        if seconds:
+            await asyncio.sleep(seconds)
+
     async def repair(self, q: Quote, context: dict, orders: list, results: list):
         record = await unwind(orders, results, context, slippage=self.cfg.unwind_slippage,
                               attempts=self.cfg.unwind_attempts, delay=self.cfg.unwind_delay,
-                              held=self._held, submit=self.submit_legs, logger=log)
+                              held=self._held, submit=self.submit_legs, logger=log, wait=self._wait)
         self.broker.observe("basket_unwind", {"context": context, "complete": record["complete"], "legs": record["legs"]})
         log.info("UNWIND %s sold %s of %s", q.event,
                  {t: _count(n) for t, n in record["sold"].items()}, {t: _count(n) for t, n in record["planned"].items()})

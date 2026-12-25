@@ -25,12 +25,13 @@ the same for every strategy:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -411,11 +412,11 @@ Submit = Callable[[list, dict], Any]  # async (orders, context) -> results in or
 
 
 async def unwind(orders: list, results: list, context: dict, *, slippage: float, attempts: int, delay: float,
-                 held: Callable[[dict], Decimal], submit: Submit, logger: logging.Logger = log) -> dict:
+                 held: Callable[[dict], Decimal], submit: Submit, logger: logging.Logger = log,
+                 wait: Callable[[float], Awaitable[None]] = asyncio.sleep) -> dict:
     """Sell every leg back to the smallest fill: up to `attempts` tries, `delay` seconds apart
     (an async sleep: the event loop keeps running). Never asks for more than is held.
     Returns the `basket_unwind` record's fields plus `planned` and `sold` per ticker."""
-    import asyncio
     legs = {o["ticker"]: o for o in unwind_orders(orders, results, slippage)}
     planned = {t: Decimal(o["count"]) for t, o in legs.items()}
     sold = dict.fromkeys(planned, Decimal(0))
@@ -430,8 +431,7 @@ async def unwind(orders: list, results: list, context: dict, *, slippage: float,
                 pending.append({**order, "count": count_str(n), "client_order_id": str(uuid.uuid4())})
         if not pending:
             break
-        if attempt:
-            await asyncio.sleep(delay)
+        await wait(delay if attempt else 0)
         # One refused leg must neither stop the trader nor hide what the others sold.
         outcomes = await asyncio.gather(
             *(submit([o], {**context, "repair": "unwind", "attempt": attempt + 1}) for o in pending),

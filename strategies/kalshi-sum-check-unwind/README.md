@@ -1,7 +1,7 @@
 # Kalshi sum check: unwind
 
-The [Kalshi sum check](../kalshi_sum_check/) paper trader, with one change: what
-happens when a basket fills only some of its legs.
+This variant of [Kalshi sum check](../kalshi_sum_check/) repairs partial baskets.
+The service supports paper and live execution. Historical trials are paper only.
 
 The base strategy keeps a partial basket as it is. On 2026-10-28 that left the
 Brewers–Rays Game 4 basket holding 106 Rays contracts with no Milwaukee hedge. The
@@ -21,7 +21,49 @@ Every unwind is recorded as a `basket_unwind` observation that lists, per leg, t
 excess contracts and how many were sold. The selling legs are fills on the same
 `trade_id`, so the shared report and dashboard show the unwind's cost in realized P&L.
 
-## Run
+## Replay one recorded event
+
+The [Kalshi market monitor](../../docs/services/market-monitor.md) writes a JSONL
+file of full-depth polls. Stop recording before replay. Keep the capture and
+both configurations together outside the checkout. Each trial creates a new
+isolated paper pool and accounting ledger. Paths resolve relative to the YAML.
+
+```yaml
+market:
+  source: replay
+  dataset: event.jsonl
+broker:
+  mode: paper
+  capital: 100
+  output: trial-100
+  latency_ms: 20
+strategy:
+  max_event_frac: 0.20
+  max_sets: 500
+  reserve_frac: 0.30
+  min_gap_age: 0.05
+```
+
+Run from this directory. Use a second config with capital 1000 and a new
+output directory to compare allocations. The command prints the ledger path.
+
+```sh
+uv run --locked python runner.py --config "$TRIAL_DIR/100.yaml"
+uv run --locked python runner.py --config "$TRIAL_DIR/1000.yaml"
+```
+
+The trial rechecks eligibility on each poll. A gap can mature between polls.
+All legs arrive after the configured delay and consume the last observed depth.
+The model assumes books persist between polls. A partial basket uses the same
+sell-back policy, with latency on each attempt. A truncated repair leaves an
+incomplete trial. Settlement needs a final payout in the capture.
+
+Use this for controlled comparisons on sampled depth. It cannot measure
+sub-poll survival or market impact. The trial disables stream confirmation,
+candidate approvals, historical survival estimates and background reconciliation.
+It uses the paper broker's fee model. An unresolved position remains open.
+
+## Run the service
 
 Use a separate paper cash pool, so this strategy's results can be compared with
 the base sum check and the retry variant.
@@ -45,10 +87,8 @@ them here without affecting the base strategy.
 
 ## Cloud operation
 
-The cloud VM runs this on the websocket feed (`--feed ws --latency 0.2`) with its own ledger
-under `~/sum-unwind/runs`. The deploy kit lives outside the repo in
-`czquant-runs/vm-sum-unwind/`: `bash deploy.sh user@host` installs and starts it, a daily
-timer exports old heartbeats and book snapshots, and a PC task pulls them and prunes the VM.
+See the [deployment kit](../../deploy/sum-unwind/README.md) for service options,
+ledger locations, timers and live safeguards.
 
 Fixes made for streaming (December 2026):
 
