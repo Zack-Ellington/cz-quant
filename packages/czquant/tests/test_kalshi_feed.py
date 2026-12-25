@@ -1,6 +1,6 @@
 import asyncio
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from czquant import kalshi_feed
@@ -15,9 +15,9 @@ class _Socket:
         self.sent.append(json.loads(raw))
 
 
-def _feed(wanted) -> Any:
+def _feed(wanted):
     feed = KalshiWSFeed(OrderBookStore(), credentials=("id", "key"))
-    feed._ws, feed.store.stream_since = _Socket(), 0.0
+    feed._ws, feed.store.stream_since = cast(Any, _Socket()), 0.0
     feed.set_tickers(wanted)
     return feed
 
