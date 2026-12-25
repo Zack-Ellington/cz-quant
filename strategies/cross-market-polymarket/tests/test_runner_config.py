@@ -159,3 +159,13 @@ def test_latency_resolves_current_and_archived_configs(tmp_path, monkeypatch, po
     latency.main(['--config', str(path)])
     assert calls == [{'k', 'u'}]
     store.close()
+
+
+def test_mistyped_ledger_path_does_not_initialize_a_new_store(tmp_path, monkeypatch):
+    store, path = prepare(tmp_path, monkeypatch)
+    store.close()
+    missing = tmp_path / 'staet'
+    monkeypatch.setenv('STRATEGY_RUNS_DIR', str(missing))
+    with pytest.raises(ValueError, match='STRATEGY_RUNS_DIR'):
+        runner.load_experiment(str(path))
+    assert not missing.exists()

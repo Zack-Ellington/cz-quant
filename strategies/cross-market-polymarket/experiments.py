@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -16,9 +15,7 @@ def resolve_portfolio(identifier: str, venue: str, mode: str) -> dict[str, str]:
     """Return the two tradable pool IDs for an existing cross-market portfolio."""
     if not isinstance(identifier, str) or not identifier.strip():
         raise ValueError('portfolio must be an existing portfolio ID')
-    if not os.environ.get('STRATEGY_RUNS_DIR'):
-        raise ValueError('export STRATEGY_RUNS_DIR before selecting a portfolio')
-    with closing(Store()) as store:
+    with closing(Store.open_existing()) as store:
         group = next((p for p in store.reporting_portfolios() if p['id'] == identifier), None)
         if group is None or group.get('retired_at'):
             raise ValueError(f'unknown or retired portfolio {identifier}. Select an active portfolio or use czquant portfolios create')
