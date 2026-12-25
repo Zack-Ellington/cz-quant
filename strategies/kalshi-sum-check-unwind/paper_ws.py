@@ -63,11 +63,12 @@ from czquant.accounting import active_events
 from czquant.basket import classify as classify_legs
 from czquant.basket import ledger_verdicts, price_str
 from czquant.kalshi import Kalshi
+from czquant.kalshi_feed import KalshiWSFeed, OrderBookStore, parse_book
 from czquant.live import KalshiLive
 from czquant.paper import Paper
-from feeds import KalshiWSFeed, OrderBookStore, RestPollFeed
+from feeds import RestPollFeed
 from kalshi_client import KalshiClient, load_credentials
-from pricing import parse_book, taker_fee
+from pricing import taker_fee
 from stream_venue import StreamVenue
 
 GIT = shutil.which("git") or "git"  # absolute path when available (ruff S607)
@@ -1095,7 +1096,7 @@ class Engine:
     async def run(self):
         c = self.cfg
         use_ws = c.feed == "ws" or (c.feed == "auto" and load_credentials()[1] is not None)
-        self.feed = KalshiWSFeed(self.store) if use_ws else RestPollFeed(self.store, KalshiClient(max_rps=8))
+        self.feed = KalshiWSFeed(self.store, load_credentials()) if use_ws else RestPollFeed(self.store, KalshiClient(max_rps=8))
         with open(os.path.join(self.run_dir, "run.json"), "w", encoding="utf-8") as f:  # noqa: ASYNC230 -- once, at startup
             json.dump({"run_id": self.run_id, "started": datetime.now(UTC).isoformat(),
                        "feed": self.feed.mode, "config": asdict(c), "paper": True}, f, indent=2)

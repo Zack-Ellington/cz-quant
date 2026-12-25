@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from czquant.kalshi_feed import Book
+
 # Kalshi fee schedule: fee = round_up_to_cent(coef * multiplier * C * P * (1 - P)).
 TAKER_COEF = 0.07
 MAKER_COEF = 0.0175
@@ -14,37 +16,8 @@ MAKER_FEE_TYPES = {"quadratic_with_maker_fees"}
 KNOWN_FEE_TYPES = {"quadratic", "quadratic_with_maker_fees", "quadratic_with_combo_maker_fees"}
 
 
-@dataclass
-class Book:
-    """Both sides expressed from the YES contract's point of view."""
-
-    yes_bids: list  # [(price, qty)], best (highest) first
-    yes_asks: list  # [(price, qty)], best (lowest) first
-
-    @property
-    def best_bid(self):
-        return self.yes_bids[0][0] if self.yes_bids else None
-
-    @property
-    def best_ask(self):
-        return self.yes_asks[0][0] if self.yes_asks else None
-
-
 def _num(x) -> float:
     return float(x)
-
-
-def parse_book(raw: dict) -> Book:
-    """Kalshi only publishes bids. A NO bid at p is a YES ask at 1 - p."""
-    if "yes_dollars" in raw or "no_dollars" in raw:
-        yes = [(_num(p), _num(q)) for p, q in raw.get("yes_dollars") or []]
-        no = [(_num(p), _num(q)) for p, q in raw.get("no_dollars") or []]
-    else:  # legacy integer-cents format
-        yes = [(_num(p) / 100, _num(q)) for p, q in raw.get("yes") or []]
-        no = [(_num(p) / 100, _num(q)) for p, q in raw.get("no") or []]
-    yes_bids = sorted(((p, q) for p, q in yes if q > 0), key=lambda l: -l[0])
-    yes_asks = sorted(((round(1 - p, 6), q) for p, q in no if q > 0), key=lambda l: l[0])
-    return Book(yes_bids, yes_asks)
 
 
 @dataclass
