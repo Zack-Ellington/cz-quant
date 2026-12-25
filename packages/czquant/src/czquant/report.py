@@ -163,8 +163,8 @@ def compare(store: Store, start: str, end: str, recorded: str | None = None) -> 
                 drawdown = max(drawdown, (peak-growth)/peak)
                 dt = Decimal(str((timestamp(row['time'])-timestamp(previous['time'])).total_seconds()))
                 utilization += (previous['cost']/previous['equity'] if previous['equity'] else Decimal(0))*dt
-        fills = sum(1 for e in events if e['portfolio_id'] == portfolio and e['type']=='execution' and first < timestamp(e['effective_at']) <= last)
         own = [e for e in events if e['portfolio_id'] in members and first < timestamp(e['effective_at']) <= last]
+        fills = sum(e['type']=='execution' for e in own)
         policies = sorted({e['data']['evidence'].get('policy','live') for e in own if e['type']=='execution'})
         health_coverage = {}
         for component in ('market','account','polymarket_us'):
