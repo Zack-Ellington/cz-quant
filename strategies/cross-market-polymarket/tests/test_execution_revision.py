@@ -4,14 +4,19 @@ import threading
 import time
 from decimal import Decimal as D
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
-
 from czquant.live import KalshiLive
 from metadata import Metadata
-from stream_book import StreamBook, QuoteUnavailable
-from tests.test_experiments import setup
+from stream_book import QuoteUnavailable, StreamBook
+
 from tests.test_stream_book import message
+
+
+def fake(**fields: Any) -> Any:
+    """A duck-typed stand-in for a venue client."""
+    return SimpleNamespace(**fields)
 
 
 @pytest.mark.parametrize('position', ['first', 'second'])
@@ -24,7 +29,7 @@ def test_slippage_uses_kalshi_response_before_monitor_receipts(setup, monkeypatc
         sent.append(order)
         return {'order_id': 'kalshi-test', 'fill_count': filled, 'remaining_count': '0',
                 'average_fill_price': order['price'], 'average_fee_paid': '0.01'}
-    engine.kalshi_broker.adapter = KalshiLive(SimpleNamespace(create_order=create_order))
+    engine.kalshi_broker.adapter = KalshiLive(fake(create_order=create_order))
     basket = engine.scan()
     for leg in basket.legs:
         leg['depth'] = '1' if (leg['venue'] == 'kalshi') == (position == 'first') else '1000'
@@ -49,7 +54,7 @@ def test_slippage_uses_kalshi_response_before_monitor_receipts(setup, monkeypatc
 def test_absent_price_evidence_remains_recoverable(setup, monkeypatch):
     store, create, build = setup
     engine = build(create(mode='live'), profit_slippage=True, max_basket_dollars=50)
-    engine.kalshi_broker.adapter = KalshiLive(SimpleNamespace(create_order=lambda order: {
+    engine.kalshi_broker.adapter = KalshiLive(fake(create_order=lambda order: {
         'order_id': 'kalshi-test', 'fill_count': order['count'], 'remaining_count': '0'}))
     basket = engine.scan()
     for leg in basket.legs:
@@ -113,14 +118,14 @@ def test_paper_cannot_fill_stale_book_after_pricing(setup, monkeypatch):
 
 
 def test_quiet_polymarket_book_is_unproven_until_new_exchange_snapshot():
-    feed = StreamBook(SimpleNamespace(), 'game', 2)
+    feed = StreamBook(fake(), 'game', 2)
     old = message()
     feed.accept(old)
     feed.received -= 3
     feed.accept(old)
     with pytest.raises(QuoteUnavailable, match='stale'):
         feed.snapshot()
-    feed.accept(message())
+    feed.accept(message(age=-0.5))  # strictly newer than `old`, even if the clock hasn't ticked
     assert feed.snapshot()
     feed.clear()
     with pytest.raises(QuoteUnavailable, match='unavailable'):
@@ -223,7 +228,7 @@ def test_watchdog_does_not_duplicate_unchanged_scan_capture(setup):
 def test_terminal_empty_kalshi_order_can_retry_without_monitor_or_cooldown(setup):
     _, create, build = setup
     engine = build(create(mode='live'), profit_slippage=True)
-    engine.kalshi_broker.adapter = KalshiLive(SimpleNamespace(create_order=lambda order: {
+    engine.kalshi_broker.adapter = KalshiLive(fake(create_order=lambda order: {
         'order_id': order['client_order_id'], 'fill_count': '0', 'remaining_count': '0'}))
     basket = engine.scan()
     for leg in basket.legs:
@@ -237,7 +242,7 @@ def test_terminal_empty_kalshi_order_can_retry_without_monitor_or_cooldown(setup
 
 
 def test_conflicting_same_timestamp_snapshot_cannot_leave_old_open_book():
-    feed = StreamBook(SimpleNamespace(), 'game', 2)
+    feed = StreamBook(fake(), 'game', 2)
     data = message()
     feed.accept(data)
     data['marketData']['state'] = 'MARKET_STATE_SUSPENDED'

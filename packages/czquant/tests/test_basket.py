@@ -3,7 +3,6 @@ from decimal import Decimal
 
 import httpx
 import pytest
-
 from czquant import basket
 from czquant.basket import BasketEngine, EngineConfig, Leg, Opportunity, quote
 from czquant.replay import CASES, Harness, http_error

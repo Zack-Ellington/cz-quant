@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal as D
 
 import pytest
-
 from czquant import Broker, Store
 from czquant.accounting import portfolio_state
 from czquant.monitor import market_pass
@@ -328,7 +327,7 @@ def test_execution_rejects_wrong_adapter_mode_before_any_intent(tmp_path, mode):
     store = Store(tmp_path)
     pool(store, 'p', 'kalshi', '10', mode)
     adapter = Pending('kalshi')
-    adapter.mode = 'live' if mode == 'paper' else 'paper'
+    adapter.mode = 'live' if mode == 'paper' else 'paper'  # pyright: ignore[reportAttributeAccessIssue]
     broker = Broker(store, 'p', adapter)
     before = store.events()
     with pytest.raises(ValueError, match='same mode'):

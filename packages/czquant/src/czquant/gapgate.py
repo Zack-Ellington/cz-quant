@@ -20,8 +20,8 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable
 
 
 def series_of(event: str) -> str:
@@ -59,7 +59,7 @@ class SurvivalTable:
     mtime: float = 0.0
 
     @classmethod
-    def load(cls, path: str | None, prior_weight: float = 10.0) -> "SurvivalTable":
+    def load(cls, path: str | None, prior_weight: float = 10.0) -> SurvivalTable:
         t = cls(prior_weight=prior_weight, path=path)
         t.reload()
         return t

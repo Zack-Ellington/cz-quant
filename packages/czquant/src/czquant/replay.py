@@ -25,7 +25,6 @@ from .basket import BasketEngine, Book, Leg, Opportunity, UnclearSend, quote
 from .paper import Paper
 from .store import Store, decimal
 
-
 # --------------------------------------------------------------------------- fakes
 
 def http_error(code: int) -> httpx.HTTPStatusError:
@@ -321,7 +320,7 @@ def unclear_send_error_stops_without_unwinding(h: Harness) -> None:
 
 @incident("2026-12-16", "Frozen books counted as current after a lost subscription; stale or silent feeds must block entries.")
 def stale_or_silent_feed_blocks_entries(h: Harness) -> None:
-    engine, fake, store = h.setup("paper", ask=0.40)
+    engine, _, store = h.setup("paper", ask=0.40)
     engine.detector = always_detector
     books = engine.books
     assert isinstance(books, FakeBooks)
@@ -364,7 +363,7 @@ def manual_trade_booked_to_pool(h: Harness) -> None:
 
 @incident("2026-12-21", "A halt that had been reviewed and cleared came back on every restart.")
 def cleared_halt_does_not_return(h: Harness) -> None:
-    engine, fake, store = h.setup("paper", ask=0.45, bid=0.44)
+    engine, _, store = h.setup("paper", ask=0.45, bid=0.44)
     engine.execute(basket(engine, 10))
     for lot_id in list(engine.broker.state().lots):  # neither leg wins: the full basket loses
         engine.broker.settle(lot_id, "0", {"fake": True})
@@ -391,7 +390,7 @@ def money_rules(h: Harness) -> None:
     assert engine.exposure("KXFAKE-E") <= 0.20 * 100 + 1e-6
     assert float(engine.broker.state().cash) >= 0
     # Sell-backs: a repair asked to sell more than is held sells only what is held.
-    a, b = engine.universe["KXFAKE-E"]["tickers"]
+    _, b = engine.universe["KXFAKE-E"]["tickers"]
     fake.script[b] = [0]
     engine.cooldown_until.clear()
     pos = held(store, engine.broker.pool_id)

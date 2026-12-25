@@ -9,8 +9,8 @@ import time
 from datetime import datetime
 from typing import Any
 
-from websockets.sync.client import connect
 from czquant.polymarket_us import PolymarketUS, kalshi_layout
+from websockets.sync.client import connect
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ class StreamBook:
         self.transport = self.parse = None
         # Diagnostic: one line per message to this file (exchange time, arrival, parsed).
         trace = os.environ.get("POLYMARKET_TRACE")
-        self.trace = open(trace, "a", buffering=1) if trace else None
+        self.trace = open(trace, "a", buffering=1) if trace else None  # noqa: SIM115 -- open for the stream's lifetime
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self._run, name="polymarket-book", daemon=True)
@@ -121,11 +121,12 @@ class StreamBook:
                             # A subscription made as a market opens can get an old CLOSED snapshot and
                             # then nothing, while new subscriptions get the live book: subscribe again.
                             if time.monotonic() - heard > self.resubscribe_after:
-                                raise QuoteUnavailable("polymarket_websocket_silent")
+                                raise QuoteUnavailable("polymarket_websocket_silent") from None
                             continue
             except Exception as exc:
                 if not self.stop.is_set():
-                    log.warning("Polymarket book connection failed (%s); reconnecting", type(exc).__name__)
+                    log.warning("Polymarket book connection failed (%s); reconnecting", type(exc).__name__,
+                                exc_info=True)
             finally:
                 self.socket = None
                 self.clear()

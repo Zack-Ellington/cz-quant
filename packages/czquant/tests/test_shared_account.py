@@ -3,7 +3,6 @@ retirement, and reconciling the account against the group."""
 from decimal import Decimal as D
 
 import pytest
-
 from czquant import Broker, Store
 from czquant.monitor import account_pass
 from czquant.operator import allocate, map_live, remap_kalshi, retire_live

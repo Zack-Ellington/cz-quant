@@ -107,7 +107,7 @@ class Book:
     received: float = 0.0
 
     @classmethod
-    def from_kalshi(cls, raw: dict, received: float | None = None) -> "Book":
+    def from_kalshi(cls, raw: dict, received: float | None = None) -> Book:
         """Kalshi publishes bids only: a NO bid at p is a YES ask at 1 - p."""
         from .book import levels
         lv = levels(raw)
@@ -177,7 +177,7 @@ def fill_levels(levels: list[tuple[float, float]], qty: float) -> list[tuple[flo
 
 
 def depth_sets(opp: Opportunity) -> int:
-    return int(math.floor(min(sum(q for _, q in leg.levels) for leg in opp.legs) + 1e-9))
+    return math.floor(min(sum(q for _, q in leg.levels) for leg in opp.legs) + 1e-9)
 
 
 def quote(opp: Opportunity, sets: int, risk_free: float) -> Quote | None:
@@ -219,10 +219,10 @@ def unwind_orders(orders: list, results: list, slippage: float) -> list[dict]:
     leg buys YES back no higher than its break-even YES price plus `slippage`.
     """
     filled = [(Decimal(str(result.get("filled") or 0)), leg_cost(order, result)[1])
-              for order, result in zip(orders, results)]
+              for order, result in zip(orders, results, strict=True)]
     keep = min(qty for qty, _ in filled)
     out = []
-    for order, (qty, paid) in zip(orders, filled):
+    for order, (qty, paid) in zip(orders, filled, strict=True):
         excess = qty - keep
         if excess <= 0:
             continue
@@ -564,6 +564,7 @@ class BasketEngine:
             try:
                 out.append(f.result())
             except Exception as exc:  # returned, not raised: one leg must not hide the others
+                log.warning("leg call failed", exc_info=True)
                 out.append(exc)
         return out
 
@@ -591,9 +592,10 @@ class BasketEngine:
                 return {"trade_id": trade_id, "refused": refused}
             results = self._parallel(lambda o: self._thread_broker().send_recorded(o), orders)
         outcomes, failure = [], None
-        for i, (order, result) in enumerate(zip(orders, results)):
+        for i, (order, result) in enumerate(zip(orders, results, strict=True)):
             if definitely_rejected(result):
-                results[i] = result = {"client_order_id": order["client_order_id"], "status": "rejected",
+                results[i] = result = {  # noqa: PLW2901 -- the refused leg becomes a zero fill
+                                       "client_order_id": order["client_order_id"], "status": "rejected",
                                        "filled": "0", "error": f"{type(result).__name__}: {result}"[:200]}
             if isinstance(result, BaseException):
                 failure = failure or result
@@ -633,7 +635,8 @@ class BasketEngine:
             if attempt:
                 time.sleep(self.cfg.unwind_delay)
             ctx = {**context, "repair": "unwind", "attempt": attempt + 1}
-            for order, outcome in zip(pending, self._parallel(lambda o: self._thread_broker().submit(o, ctx), pending)):
+            outcomes = self._parallel(lambda o, ctx=ctx: self._thread_broker().submit(o, ctx), pending)
+            for order, outcome in zip(pending, outcomes, strict=True):
                 if isinstance(outcome, Exception):
                     log.warning("UNWIND %s attempt %d refused: %s", order["ticker"], attempt + 1, outcome)
                 else:
@@ -649,7 +652,7 @@ class BasketEngine:
         recent = {t for t, at in self.sent_trades.items() if now - at < self.cfg.reconcile_after}
         items = stranded(self.broker.state().lots, set(self.cfg.hold_trades) | recent)
         done = []
-        for it, order in zip(items, stranded_orders(items, self.cfg.unwind_slippage)):
+        for it, order in zip(items, stranded_orders(items, self.cfg.unwind_slippage), strict=True):
             n = min(Decimal(order["count"]), self.held(order))
             if n <= 0:
                 continue
@@ -658,7 +661,7 @@ class BasketEngine:
                 result = self.broker.submit({**order, "count": count_str(n), "client_order_id": str(uuid.uuid4())}, context)
                 sold = str(result.get("filled", "0"))
             except Exception as exc:
-                log.warning("RECONCILE %s refused: %s", it["ticker"], exc)
+                log.warning("RECONCILE %s refused: %s", it["ticker"], exc, exc_info=True)
                 sold = "0"
             record = {**context, "ticker": it["ticker"], "excess": str(n), "sold": sold, "price": order["price"]}
             self.broker.observe("basket_reconcile", record)
@@ -696,4 +699,4 @@ class BasketEngine:
 
 def _jsonable(cfg: Any) -> dict:
     from dataclasses import asdict
-    return {k: v for k, v in asdict(cfg).items()}
+    return dict(asdict(cfg))

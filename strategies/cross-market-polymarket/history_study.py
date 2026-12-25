@@ -35,14 +35,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 PM = "https://gateway.polymarket.us"
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
-SINCE = datetime(2025, 12, 9, tzinfo=timezone.utc)
-UNTIL = datetime(2026, 12, 9, tzinfo=timezone.utc)
+SINCE = datetime(2025, 12, 9, tzinfo=UTC)
+UNTIL = datetime(2026, 12, 9, tzinfo=UTC)
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 KALSHI_TAKER = 0.07
 PREGAME_HOURS = 48
@@ -72,11 +73,13 @@ LIMITS = {PM: Limiter(15), KALSHI: Limiter(12)}
 
 def get(base: str, path: str, params: dict | list | None = None) -> Any:
     url = base + path + ("?" + urllib.parse.urlencode(params, doseq=True) if params else "")
+    if not url.startswith("https://"):
+        raise ValueError(f"refusing non-https URL {url}")
     for attempt in range(6):
         LIMITS[base].wait()
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "research", "Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=60) as r:
+            req = urllib.request.Request(url, headers={"User-Agent": "research", "Accept": "application/json"})  # noqa: S310 -- https only, checked above
+            with urllib.request.urlopen(req, timeout=60) as r:  # noqa: S310 -- https only, checked above
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             if e.code == 404:
@@ -145,7 +148,10 @@ def kalshi_markets(out: Path, series: str) -> list[dict]:
     return data
 
 
-def kalshi_fee_multiplier(out: Path, series: str, cache: dict = {}) -> float:
+_FEE_MULTIPLIERS: dict[str, float] = {}
+
+
+def kalshi_fee_multiplier(out: Path, series: str, cache: dict[str, float] = _FEE_MULTIPLIERS) -> float:
     if series not in cache:
         s = get(KALSHI, f"/series/{series}").get("series") or {}
         cache[series] = float(s.get("fee_multiplier") or 1)
@@ -389,7 +395,7 @@ def candidate_slugs(out: Path) -> list[str]:
 
     def day(m: dict, shift: int = 0) -> str:
         return ((at(m["close_time"]) - timedelta(hours=5)).date() + timedelta(days=shift)).isoformat()
-    for ev, ms in kalshi_events_in_window(out, "KXFEDDECISION").items():
+    for ms in kalshi_events_in_window(out, "KXFEDDECISION").values():
         slugs += [f"usfed-fomc-{day(ms[0], s)}" for s in (0, 1, -1)]
     for (prefix, kind), series in CPI_SERIES.items():
         for ev, ms in kalshi_events_in_window(out, series).items():
@@ -413,7 +419,7 @@ def candidate_slugs(out: Path) -> list[str]:
             if not away:
                 continue
             home = m[4][len(away):]
-            date = datetime(2000 + int(m[1]), MONTHS.index(m[2].lower()) + 1, int(m[3])).date()
+            date = datetime(2000 + int(m[1]), MONTHS.index(m[2].lower()) + 1, int(m[3]), tzinfo=UTC).date()
             if not (SINCE.date() <= date <= UNTIL.date()):
                 continue
             slugs += [f"aec-{league}-{away.lower()}-{home.lower()}-{(date + timedelta(days=s)).isoformat()}" for s in (0, 1, -1)]
@@ -491,7 +497,7 @@ def fetch(out: Path, workers: int) -> None:
             done += 1
             try:
                 f.result()
-            except Exception as exc:  # keep going; a rerun retries
+            except Exception as exc:  # noqa: BLE001 -- keep going; a rerun retries
                 print(f"failed {futures[f]['pm_slug']} {futures[f]['k_ticker']}: {exc}", flush=True)
             if done % 50 == 0:
                 print(f"{done}/{len(pairs)}", flush=True)
@@ -548,7 +554,7 @@ def edges(p: dict, row: tuple) -> list[tuple[str, float, float]]:
 def episodes(p: dict, grid: list[tuple], threshold: float) -> list[dict]:
     found, open_ = [], {}
     settle = at(p["settle"]).timestamp()
-    for i, row in enumerate(grid):
+    for _i, row in enumerate(grid):
         t = row[0]
         live = {d: (c, e) for d, c, e in edges(p, row) if e > threshold}
         for d in list(open_):
@@ -568,7 +574,7 @@ def episodes(p: dict, grid: list[tuple], threshold: float) -> list[dict]:
     for ep in found:
         ep["return"] = ep["entry_edge"] / ep["entry_cost"]
         ep["apr"] = ep["return"] * 365 / ep["days_to_settle"]
-        ep["start_iso"] = datetime.fromtimestamp(ep["start"], timezone.utc).isoformat()
+        ep["start_iso"] = datetime.fromtimestamp(ep["start"], UTC).isoformat()
     return found
 
 
@@ -658,7 +664,8 @@ def clean_stats(out: Path, threshold: float = 0.01, max_edge: float = 0.10, laun
         if path.exists():
             d = json.loads(path.read_text())
             meta[key] = (d["pm"][0][0] if d["pm"] else 0, sorted(r[0] for r in d["k"]))
-    rows = [e for e in csv.DictReader(open(out / "episodes.csv")) if float(e["threshold"]) == threshold]
+    with open(out / "episodes.csv") as f:
+        rows = [e for e in csv.DictReader(f) if float(e["threshold"]) == threshold]
     result: dict[str, dict] = {}
     for kind in sorted({p["kind"] for p in pairs.values()}):
         kept, outliers = [], {"edge_over_max": 0, "launch": 0, "stale_kalshi": 0}
@@ -682,7 +689,8 @@ def clean_stats(out: Path, threshold: float = 0.01, max_edge: float = 0.10, laun
         apr = sorted(float(e["apr"]) for e in kept)
         days = sorted(float(e["days_to_settle"]) for e in kept)
         lasting = [e for e in kept if int(e["minutes"]) >= 5]
-        med = lambda xs: xs[len(xs) // 2] if xs else None
+        def med(xs):
+            return xs[len(xs) // 2] if xs else None
         kind_pairs = [p for p in pairs.values() if p["kind"] == kind]
         result[kind] = {
             "pairs": len(kind_pairs), "pairs_with_data": sum(k in meta for k in pairs if pairs[k]["kind"] == kind),

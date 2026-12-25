@@ -1,10 +1,13 @@
 """Operator commands; no strategy discovery or execution framework."""
 from __future__ import annotations
+
 import argparse
+import contextlib
 import logging
 import sqlite3
 from decimal import InvalidOperation
 from pathlib import Path
+
 from .store import Store, encode
 
 
@@ -145,11 +148,10 @@ def main() -> None:
         run_monitor(str(store.root), args.component, args.interval, args.once)
     elif args.command == 'dashboard':
         import asyncio
+
         from .dashboard import serve
-        try:
+        with contextlib.suppress(KeyboardInterrupt):
             asyncio.run(serve(str(store.root), args.host, args.port, args.interval, args.step))
-        except KeyboardInterrupt:
-            pass
     elif args.command == 'report':
         from .report import generate
         result = generate(str(store.root),args.since,args.until,args.output)
