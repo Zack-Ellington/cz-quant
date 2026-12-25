@@ -66,11 +66,7 @@ class SumCheckTarget:
 
     def execute(self, q: SharedQuote) -> dict:
         self._load_books()
-        side = "long" if q.legs[0]["side"] == "bid" else "short"
-        legs = [{k: v for k, v in leg.items() if k != "side"} for leg in q.legs]
-        r = Quote(q.event, side, q.sets, q.cost, q.fees, q.capital, q.payout, q.net, q.net + q.fees,
-                  q.opp.days, q.hurdle, q.excess, q.apr, legs)
-        return asyncio.run(self.engine.send_basket(r, {}, time.time()))
+        return asyncio.run(self.engine.send_basket(Quote.from_basket(q), {}, time.time()))
 
     def reconcile(self):
         return asyncio.run(self.engine.reconcile())
