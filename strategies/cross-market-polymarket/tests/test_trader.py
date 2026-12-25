@@ -213,7 +213,13 @@ def test_cli_risk_defaults_are_identical_in_paper_and_live(tmp_path, monkeypatch
     from dataclasses import asdict
     for mode in ("paper", "live"):
         path = tmp_path / f"{mode}.json"
-        path.write_text(json.dumps({**asdict(experiment(venue="polymarket_us", mode=mode)), "parameters": {}}))
+        store = Store()
+        store.create_pool(mode + "-k", "kalshi", mode=mode)
+        store.create_pool(mode + "-u", "polymarket_us", mode=mode)
+        store.create_portfolio(mode, [mode + "-k", mode + "-u"])
+        store.close()
+        spec = experiment(venue="polymarket_us", mode=mode)
+        path.write_text(json.dumps({**asdict(spec), "portfolio": mode, "parameters": {}}))
         with pytest.raises(Captured):
             runner.main(["--config", str(path)])
     assert [(c.max_sets, c.max_basket_dollars, c.max_total_dollars) for c in configs] == [(20, 25, 100)] * 2

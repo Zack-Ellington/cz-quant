@@ -5,20 +5,13 @@ from dataclasses import replace
 import prepare
 import pytest
 from czquant import Store
-from runner import load_experiment
 
+from experiments import SelectedPair
 from tests.test_markets import LISTING
 from tests.test_markets import FakeKalshi as QuestionKalshi
 from tests.test_markets import FakePoly as QuestionPoly
 from tests.test_trader import EVENT, FakeKalshi, FakePoly
 from tests.test_trader_us import SLUG, FakeUSVenue
-
-
-def load_pair(tmp_path, pair):
-    path = tmp_path / 'experiment.json'
-    path.write_text(json.dumps({'id': 'prepared', 'portfolio': {'kalshi': 'k', pair['venue']: 'p'},
-                               'mode': 'paper', 'pair': pair}))
-    return load_experiment(str(path)).experiment.pair
 
 
 @pytest.mark.parametrize('venue,client', [('polymarket-us', FakeUSVenue), ('polymarket', FakePoly)])
@@ -34,7 +27,8 @@ def test_public_preparation_exports_a_loadable_pair_without_a_store(tmp_path, mo
     prepare.main(['--venue', venue, '--leagues', 'nba', '--out', str(out)])
     result = json.loads(out.read_text())
     assert result['counts'] == {'ok': 1}
-    pair = load_pair(tmp_path, result['pairs'][0])
+    pair = SelectedPair.from_config(result['pairs'][0])
+    pair.validate()
     assert pair.kalshi_event == EVENT and pair.kalshi_series == 'KXNBAGAME'
     assert pair.evidence['method'] == 'abbreviations'
     if venue == 'polymarket-us':
@@ -43,22 +37,22 @@ def test_public_preparation_exports_a_loadable_pair_without_a_store(tmp_path, mo
         assert pair.contracts('polymarket') == {('PM:tok-bos', 'YES'), ('PM:tok-sac', 'YES')}
 
 
-def test_pins_and_blocks_apply_only_during_preprocessing(tmp_path):
+def test_pins_and_blocks_apply_only_during_preprocessing():
     kalshi, poly = FakeKalshi(), FakeUSVenue()
     event = next(poly.events())
     pins = {'blocked': [], 'pairs': {EVENT: {'slug': event['slug'],
               'legs': {EVENT + '-BOS': 'bos', EVENT + '-SAC': 'sac'}}}}
     result = prepare.sports(kalshi, poly, 'polymarket_us', prepare.load_leagues(('nba',)), pins, 6)
-    assert load_pair(tmp_path, result['pairs'][0]).evidence['method'] == 'pinned'
+    assert SelectedPair.from_config(result['pairs'][0]).evidence['method'] == 'pinned'
     pins['blocked'].append(EVENT)
     blocked = prepare.sports(kalshi, poly, 'polymarket_us', prepare.load_leagues(('nba',)), pins, 6)
     assert blocked == {'pairs': [], 'counts': {'blocked': 1}}
 
 
 @pytest.mark.parametrize('invert,yes_token', [(False, 'PM:tok-yes'), (True, 'PM:tok-no')])
-def test_question_inversion_is_resolved_before_runtime(tmp_path, invert, yes_token):
+def test_question_inversion_is_resolved_before_runtime(invert, yes_token):
     result = prepare.questions(QuestionKalshi(), QuestionPoly(), [replace(LISTING, invert=invert)])
-    pair = load_pair(tmp_path, result['pairs'][0])
+    pair = SelectedPair.from_config(result['pairs'][0])
     assert pair.kalshi_event == 'KXFED-26DEC' and pair.kalshi_series == 'KXFED'
     assert next(o for o in pair.outcomes if o.kalshi_side == 'YES').polymarket == yes_token
     assert pair.evidence['invert'] == invert
@@ -83,9 +77,11 @@ def test_reviewed_pin_resolves_aliases_but_cannot_change_an_exported_pair(tmp_pa
             'legs': {EVENT + '-BOS': 'sac' if swapped else 'bos',
                      EVENT + '-SAC': 'bos' if swapped else 'sac'}}}}
     result = prepare.sports(kalshi, poly, 'polymarket_us', leagues, pins, 6)
-    selected = load_pair(tmp_path, result['pairs'][0])
+    path = tmp_path / 'pair.json'
+    path.write_text(json.dumps(result['pairs'][0]))
+    selected = SelectedPair.from_config(result['pairs'][0])
     assert selected.evidence['method'] == 'pinned'
     assert selected.outcomes[0].polymarket_side == ('NO' if swapped else 'YES')
     pins['pairs'][EVENT]['legs'] = {EVENT + '-BOS': 'bos' if swapped else 'sac',
                                    EVENT + '-SAC': 'sac' if swapped else 'bos'}
-    assert load_experiment(str(tmp_path / 'experiment.json')).experiment.pair == selected
+    assert SelectedPair.from_config(json.loads(path.read_text())) == selected

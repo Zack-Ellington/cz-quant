@@ -2,11 +2,33 @@
 
 from __future__ import annotations
 
+import os
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from czquant import Store
 from czquant.accounting import venue_of
+
+
+def resolve_portfolio(identifier: str, venue: str, mode: str) -> dict[str, str]:
+    """Return the two tradable pool IDs for an existing cross-market portfolio."""
+    if not isinstance(identifier, str) or not identifier.strip():
+        raise ValueError('portfolio must be an existing portfolio ID')
+    if not os.environ.get('STRATEGY_RUNS_DIR'):
+        raise ValueError('export STRATEGY_RUNS_DIR before selecting a portfolio')
+    with closing(Store()) as store:
+        group = next((p for p in store.reporting_portfolios() if p['id'] == identifier), None)
+        if group is None or group.get('retired_at'):
+            raise ValueError(f'unknown or retired portfolio {identifier}. Select an active portfolio or use czquant portfolios create')
+        pools = {p['id']: p for p in store.pools()}
+        members = [pools[pid] for pid in group['pools']]
+    if len(members) != 2 or {p['venue'] for p in members} != {'kalshi', venue}:
+        raise ValueError('cross-market portfolio requires exactly one pool for each selected venue')
+    if any(p['mode'] != mode or p['metadata'].get('retired_at') or p['metadata'].get('reserve') for p in members):
+        raise ValueError('portfolio pools must be active trading allocations matching the configured mode')
+    return {p['venue']: p['id'] for p in members}
 
 
 @dataclass(frozen=True)
@@ -27,6 +49,10 @@ class SelectedPair:
     resolves_at: str  # timezone-aware estimate prepared before the run
     outcomes: tuple[Outcome, ...]
     evidence: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_config(cls, pair: dict[str, Any]) -> SelectedPair:
+        return cls(**{**pair, "outcomes": tuple(Outcome(**o) for o in pair["outcomes"])})
 
     def contracts(self, venue: str) -> set[tuple[str, str]]:
         return {(o.kalshi, o.kalshi_side) if venue == "kalshi" else
