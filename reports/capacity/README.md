@@ -78,6 +78,54 @@ ticker. Different payouts for the same ticker suppress both rankings with
 ticker already settled in another trial suppresses the indicative ranking with
 `conflicting_marks`. The individual trial cash flows remain visible.
 
+## Project unwind settlement
+
+Pass the frozen Kalshi universe used by the paper trials. Use an explicit
+`market.stop` in each replay. The report verifies the archive and its manifest
+against the ledgers and reconstructs the catalog strictly before that cutoff.
+One invocation shares the archive replay across all trials, independent of strategy
+processes. Run from the repository root.
+
+```sh
+uv run --locked --project reports/capacity python reports/capacity/compare.py \
+  --unwind-settlement "$DATASET" --rate 0.05 --rank "$TRIAL_A" "$TRIAL_B"
+```
+
+Omit `--rank` for the same policy at different allocations. The existing
+cash and indicative results remain separate. The report never books a
+payment or releases capital.
+
+The unwind policy assumes exactly one active outcome wins. Mutual
+exclusivity alone does not prove this. Check the event rules before
+interpreting the estimates. The report counts complete sets from remaining
+FIFO lots on each side, independently of order intent. It requires the full
+active membership of a mutually exclusive event with binary $1 contracts.
+An omitted leg must have a final NO result and zero payout. Each YES set
+pays $1 and each NO set pays the number of active legs minus one in USD.
+Active legs must agree on a future expected expiration and settlement timer.
+The estimated payment time is their sum.
+
+- `projected_payments` lists amounts, payment times, coverage and assumptions.
+  Contract metadata identifies the sets even when a quote is stale.
+- `residual_tickers` and `residual_cost` identify unmatched inventory,
+  including events that lack sufficient settlement evidence. Only this
+  inventory uses the cutoff book midpoint. Missing or unusable quotes on
+  these positions, pending orders, reservations or prepaid balances block
+  projection ranking. Check `projected_diagnostic` and `missing_residual_marks`.
+- `projected_pnl` combines actual trading cash flows after fees, projected
+  payments and the residual valuation. `projected_discounted_pnl` discounts
+  each flow to trial start at the supplied annual effective rate. Residual
+  value is dated at the cutoff. The highest present value ranks first in
+  `projected_rank`. A group without fills receives no ranks.
+- `projected_capital_days` integrates inventory cost through the trial and
+  extends the covered cost basis to each estimated payment. The separate
+  `remaining_capital_cost` compounds only that covered basis from cutoff
+  to payment. Do not subtract it again from discounted P&L.
+- `projected_discounted_usd_per_day` divides discounted profit by the common
+  time from trial start through the last projected payment in the comparison,
+  or stop if later. This assumes no further trades. The horizon can differ
+  between comparison groups. It does not estimate sustainable throughput.
+
 ## Recording a trial for ranking
 
 Create and fund the paper pool at the start of replay. Call

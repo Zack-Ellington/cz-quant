@@ -13,13 +13,16 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any
 
-from czquant import accounting, report
+import settlement
+import unwind_baskets
+from czquant import accounting, kalshi_universe, report
 from czquant.accounting import State, active_events
 from czquant.report import timestamp
 from czquant.store import decimal, encode
+from settlement import ClosingUniverse, factor
+from settlement import days as elapsed_days
 
 Row = dict[str, Any]
-DAY = 86400
 
 
 def _read(root: Path, rank: bool) -> tuple[str, datetime, list[Row], list[sqlite3.Row], Row, list[Row]]:
@@ -217,9 +220,10 @@ def _marked(state: State, pending: int, refs: list[Row], end: datetime, capital:
     }
 
 
-def trial(root: Path, rate: Decimal, *, rank: bool = False) -> Row:
+def trial(root: Path, rate: Decimal, *, rank: bool = False, universe: ClosingUniverse | None = None) -> Row:
     """Return period evidence and withhold confirmed profit until a completed run is flat."""
-    venue, start, events, orders, scans, marks = _read(root, rank)
+    strict = rank or universe is not None
+    venue, start, events, orders, scans, marks = _read(root, strict)
     starts = [e for e in events if e['type'] == 'run' and e['data']['status'] == 'started']
     ends = [e for e in events if e['type'] == 'observation' and e['data']['kind'] == 'trial_complete']
     if len(starts) != 1 or len(ends) != 1 or not starts[0]['run_id'] or starts[0]['run_id'] != ends[0]['run_id']:
@@ -231,13 +235,13 @@ def trial(root: Path, rate: Decimal, *, rank: bool = False) -> Row:
         raise ValueError(f'{root} has an invalid observation window')
     if not config['dataset_sha256']:
         raise ValueError(f'{root} has no dataset identity')
-    universe = config.get('universe', config.get('event'))
-    identifiers = universe if isinstance(universe, list) else [universe]
+    scope = config.get('universe', config.get('event'))
+    identifiers = scope if isinstance(scope, list) else [scope]
     if (not identifiers or any(not isinstance(i, str) or not i.strip() for i in identifiers)
             or ('universe' in config and 'event' in config) or decimal(config['latency_ms']) < 0
             or any(not isinstance(run.get(k), str) or not run[k].strip() for k in ('strategy', 'revision'))):
         raise ValueError(f'{root} requires a universe, nonnegative latency, strategy and revision')
-    execution = _execution(config, rank)
+    execution = _execution(config, strict)
     capital = decimal(config['capital'])
     transactions = [e for e in events if e['type'] == 'transaction']
     external = [e for e in transactions if decimal(e['data'].get('external_delta', 0))]
@@ -246,14 +250,11 @@ def trial(root: Path, rate: Decimal, *, rank: bool = False) -> Row:
             or external[0]['data']['reason'] != 'funding' or decimal(external[0]['data']['cash_delta']) != capital
             or any(e['data']['reason'] == 'funding' for e in transactions[1:])):
         raise ValueError(f'{root} requires a single initial funding matching capital')
-    if rank:
+    if strict:
         if (timestamp(starts[0]['effective_at']) != start or timestamp(external[0]['effective_at']) != start
                 or events[-1] != ends[0] or transactions[0]['data'].get('legs') or decimal(transactions[0]['data']['fee'])):
             raise ValueError('expected cash funding at trial start and no events after completion')
         _verify_trading(events, orders, run_id)
-
-    def factor(at: datetime) -> Decimal:
-        return (1 + rate) ** (decimal((at - start).total_seconds()) / (365 * DAY))
 
     pending = sum(o['status'] in ('pending', 'unknown', 'acknowledged') for o in orders)
     flat = not (state.lots or state.prepaid or state.reservations or pending)
@@ -261,24 +262,27 @@ def trial(root: Path, rate: Decimal, *, rank: bool = False) -> Row:
     policies = {d.get('evidence', {}).get('policy') for d in fills}
     trading = [(timestamp(e['effective_at']), decimal(e['data']['cash_delta']) - decimal(e['data'].get('external_delta', 0)))
                for e in transactions]
-    days = decimal((end - start).total_seconds()) / DAY
-    if rank:
+    days = elapsed_days(start, end)
+    if strict:
         risk.update(_marked(state, pending, marks, end, capital, days))
-    return {
+    result: Row = {
         'dataset_sha256': config['dataset_sha256'], 'samples': samples, 'start': start.isoformat(), 'end': end.isoformat(),
         'seconds': (end - start).total_seconds(), 'strategy': run['strategy'], 'revision': run['revision'],
         'run_id': run_id, 'event': config.get('event'), 'settings': config['strategy'], 'latency_ms': config['latency_ms'],
-        'venue': venue, 'universe': universe, 'execution': execution, 'pending_orders': pending,
+        'venue': venue, 'universe': scope, 'execution': execution, 'pending_orders': pending,
         'capital': capital, 'fees': state.fees, 'fills': len(fills), 'fill_policies': sorted(policies, key=str),
         'settled_yes_payouts': _settlements(transactions),
         'scan_reasons': scans.get(run_id, {}),
         'open_lots': len(state.lots), 'reserved': state.reserved, 'cash': state.cash, 'flat': flat,
         'net_pnl': state.cash - capital if flat else None,
-        'discounted_pnl': sum(cash / factor(at) for at, cash in trading) if flat else None,
-        'capital_cost': capital * (factor(end) - 1),
+        'discounted_pnl': sum(cash / factor(rate, start, at) for at, cash in trading) if flat else None,
+        'capital_cost': capital * (factor(rate, start, end) - 1),
         **({'sample_days': days, 'net_usd_per_day': (state.cash - capital) / days if flat else None,
-            'orders': len(orders), 'fill_notional': state.notional, **risk} if rank else {}),
+            'orders': len(orders), 'fill_notional': state.notional, **risk} if strict else {}),
     }
+    if universe is not None:
+        result.update(universe.value(result, state, trading, rate))
+    return result
 
 
 def _rank(rows: list[Row], metric: str, field: str, diagnostic: str | None) -> None:
@@ -289,13 +293,14 @@ def _rank(rows: list[Row], metric: str, field: str, diagnostic: str | None) -> N
         row[field] = None if diagnostic else ranks.setdefault(row[metric], position)
 
 
-def compare(roots: list[Path], rate: Decimal, *, rank: bool = False) -> Row:
+def compare(roots: list[Path], rate: Decimal, *, rank: bool = False, unwind_settlement: Path | None = None) -> Row:
     """Compare allocations under one policy or rank policies at one allocation."""
     if not rate.is_finite() or rate < 0:
         raise ValueError('expected a finite nonnegative annual rate')
     if len(roots) < 2:
         raise ValueError('supply at least two trial directories')
-    rows = [trial(root, rate, rank=rank) for root in roots]
+    universe = ClosingUniverse(unwind_settlement) if unwind_settlement else None
+    rows = [trial(root, rate, rank=rank, universe=universe) for root in roots]
     controls = ('dataset_sha256', 'venue', 'universe', 'start', 'end', 'samples', 'latency_ms', 'execution')
     for key in controls + (('capital',) if rank else ('strategy', 'revision', 'settings')):
         if any(row[key] != rows[0][key] for row in rows[1:]):
@@ -326,9 +331,35 @@ def compare(roots: list[Path], rate: Decimal, *, rank: bool = False) -> Row:
         if not comparable and not inconsistent:
             diagnostic = 'unresolved'
         _rank(rows, 'net_usd_per_day', 'rank', diagnostic)
+    sources = [__file__, accounting.__file__, report.__file__]
+    if universe is not None:
+        sources.extend([settlement.__file__, unwind_baskets.__file__, kalshi_universe.__file__])
+        marked.update(_projected(rows, rank, inconsistent))
     return {'annual_rate': rate, 'trials': rows, 'comparable': comparable, 'diagnostic': diagnostic, **marked,
-            'implementation_sha256': {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                                      for p in (Path(__file__), Path(accounting.__file__), Path(report.__file__))}}
+            'implementation_sha256': {Path(p).name: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sources}}
+
+
+def _projected(rows: list[Row], rank: bool, inconsistent: bool) -> Row:
+    reason = None
+    if inconsistent:
+        reason = 'conflicting_settlements'
+    elif any(row['projection_blocked'] for row in rows):
+        reason = 'unresolved_orders_or_balances'
+    elif any(row['missing_residual_marks'] for row in rows):
+        reason = 'incomplete_residual_marks'
+    elif not any(row['fills'] for row in rows):
+        reason = 'no_fills'
+    horizon = max([timestamp(rows[0]['end']),
+                   *(timestamp(flow['payment_at']) for row in rows for flow in row['projected_payments'])])
+    duration = elapsed_days(timestamp(rows[0]['start']), horizon)
+    for row in rows:
+        pnl = row['projected_discounted_pnl']
+        row['projected_discounted_usd_per_day'] = pnl / duration if pnl is not None else None
+    if rank:
+        _rank(rows, 'projected_discounted_pnl', 'projected_rank', reason)
+    return {'projection_policy': 'unwind_one_winner_v1', 'projection_horizon': horizon.isoformat(),
+            'projection_days': duration, 'projected_comparable': reason in (None, 'no_fills'),
+            'projected_diagnostic': reason}
 
 
 def main() -> None:
@@ -336,9 +367,11 @@ def main() -> None:
     parser.add_argument('directories', type=Path, nargs='+')
     parser.add_argument('--rate', default='0', help='annual effective rate as a fraction')
     parser.add_argument('--rank', action='store_true', help='rank strategies by net trading USD/day at equal capital')
+    parser.add_argument('--unwind-settlement', type=Path, metavar='ARCHIVE',
+                        help='project complete Kalshi baskets from the matching frozen universe')
     args = parser.parse_args()
     try:
-        print(encode(compare(args.directories, decimal(args.rate), rank=args.rank)))
+        print(encode(compare(args.directories, decimal(args.rate), rank=args.rank, unwind_settlement=args.unwind_settlement)))
     except (ValueError, ArithmeticError, AttributeError, KeyError, TypeError, sqlite3.Error, OSError) as exc:
         parser.error(str(exc))
 

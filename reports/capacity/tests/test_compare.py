@@ -6,6 +6,7 @@ from decimal import Decimal
 import pytest
 from compare import compare, main
 from czquant import Broker, Store, store
+from czquant.kalshi_archive import Archive, archive_info
 
 
 def ledger(root, monkeypatch, capital='100', *, run_id=None, settled=True, complete=True,
@@ -391,3 +392,105 @@ def test_same_outcome_for_opposite_holdings_stays_comparable(tmp_path):
     assert flat['comparable'] and [row['rank'] for row in flat['trials']] == [1, 2]
     mixed = compare([a, b, c], Decimal(0), rank=True)
     assert mixed['marked_comparable'] and [row['marked_rank'] for row in mixed['trials']] == [2, 1, 2]
+
+
+def universe(path, *, extra_at=0, fresh=False):
+    start = 1735689600
+    end = start + 3 * 86400
+
+    def catalog(tickers, at):
+        markets = [{'event_ticker': 'E', 'ticker': t, 'status': 'active', 'notional_value_dollars': '1',
+                    'market_type': 'binary', 'settlement_bounds_type': 'default',
+                    'expected_expiration_time': '2025-12-31T23:00:00Z', 'settlement_timer_seconds': 3600}
+                   for t in tickers]
+        return {'at': at, 'kind': 'catalog', 'series': {'S': {'ticker': 'S'}}, 'events': [
+            {'event_ticker': 'E', 'series_ticker': 'S', 'mutually_exclusive': True, 'markets': markets}]}
+
+    with Archive(path, environment='production', interval_ms=100, chunk_seconds=360000, min_free_bytes=0,
+                 max_bytes=1000000) as archive:
+        archive.write(catalog('AB', start))
+        archive.opening_clock(start * 1000, start * 1000, start * 1000)
+        for seq, ticker in enumerate('AB', 1):
+            msg = {'market_ticker': ticker, 'yes_dollars_fp': [['0.40', '2']], 'no_dollars_fp': [['0.50', '2']]}
+            archive.write({'at': start, 'kind': 'frame', 'frame': {
+                'type': 'orderbook_snapshot', 'sid': 1, 'seq': seq, 'msg': msg}})
+        archive.write({'at': start, 'kind': 'ready'})
+        if fresh:
+            archive.write({'at': end - 10, 'kind': 'frame', 'frame': {
+                'type': 'orderbook_delta', 'sid': 1, 'seq': 3, 'msg': {
+                    'market_ticker': 'A', 'price_dollars': '0.40', 'side': 'yes', 'delta_fp': '1'}}})
+        archive.write(catalog('ABC', end + extra_at))
+        archive.write({'at': end + 1, 'kind': 'heartbeat'})
+    info = archive_info(path)
+    execution = {**EXECUTION, 'clock': info['clock'], 'manifest_sha256': info['manifest_sha256']}
+    return {'dataset_sha256': info['sha256'], 'execution': execution, 'settings': {'stop': end}}
+
+
+def test_unwind_cli_discounts_actual_fills_and_future_payment_only(tmp_path, monkeypatch, capsys):
+    dataset = tmp_path / 'archive'
+    cfg = universe(dataset)
+    full = candidate(tmp_path / 'full', outcomes=(None, None), **cfg)
+    idle = candidate(tmp_path / 'idle', outcomes=(), **cfg)
+    monkeypatch.setattr(sys, 'argv', ['compare.py', '--unwind-settlement', str(dataset), '--rank',
+                                      str(full), str(idle), '--rate', '0.05'])
+    main()
+    result = json.loads(capsys.readouterr().out)
+    assert result['projected_comparable'] and result['projection_days'] == '365.0'
+    assert not result['comparable'] and not result['marked_comparable']
+    winner, loser = result['trials']
+    assert winner['projected_rank'] == 1 and winner['projected_discounted_pnl'] == '0'
+    assert loser['projected_rank'] == 2 and loser['net_pnl'] is None and loser['marked_rank'] is None
+    expected = 1 / 1.05 - 0.5 - 0.5 / 1.05 ** (1 / 365)
+    assert float(loser['projected_discounted_pnl']) == pytest.approx(expected)
+    assert float(loser['projected_discounted_usd_per_day']) == pytest.approx(expected / 365)
+    assert Decimal(loser['projected_capital_days']) == Decimal('364.5')
+    assert float(loser['remaining_capital_cost']) == pytest.approx(1.05 ** (362 / 365) - 1)
+    assert Decimal(loser['projected_pnl']) == 0 and Decimal(loser['cash']) == 99
+    assert loser['projected_payments'][0]['payment_at'] == '2026-01-01T00:00:00+00:00'
+    assert loser['residual_lots'] == 0 and loser['missing_marks'] == ['A', 'B']
+
+
+@pytest.mark.parametrize('extra_at', [-1, 0])
+def test_unwind_membership_changes_only_before_exclusive_stop(tmp_path, extra_at):
+    dataset = tmp_path / 'archive'
+    cfg = universe(dataset, extra_at=extra_at)
+    a = candidate(tmp_path / 'a', outcomes=(None, None), **cfg)
+    b = candidate(tmp_path / 'b', outcomes=(None, None), capital='500', **cfg)
+    result = compare([a, b], Decimal(0), unwind_settlement=dataset)
+    assert result['projected_comparable'] == (extra_at == 0)
+    for row in result['trials']:
+        assert 'projected_rank' not in row
+        if extra_at == 0:
+            assert row['projected_discounted_pnl'] == row['projected_pnl'] == 0
+        else:
+            assert row['projected_discounted_pnl'] is None and not row['projected_payments']
+            assert row['missing_residual_marks'] == ['A', 'B']
+
+
+def test_residual_is_marked_once_and_does_not_invalidate_covered_stale_leg(tmp_path):
+    dataset = tmp_path / 'archive'
+    cfg = universe(dataset, fresh=True)
+    a = candidate(tmp_path / 'a', outcomes=(None,) * 3, tickers=('A', 'A', 'B'), **cfg)
+    b = candidate(tmp_path / 'b', outcomes=(), **cfg)
+    result = compare([a, b], Decimal(0), rank=True, unwind_settlement=dataset)
+    row = result['trials'][1]
+    assert row['projected_rank'] == 2 and row['projected_proceeds'] == 1
+    assert row['residual_lots'] == 1 and row['residual_cost'] == Decimal('0.50')
+    assert row['residual_value'] == Decimal('0.45') and row['projected_pnl'] == Decimal('-0.05')
+    assert row['residual_low'] == Decimal('0.4') and row['residual_high'] == Decimal('0.5')
+    assert row['projected_discounted_pnl'] == row['projected_pnl']
+
+
+def test_unwind_rejects_mismatched_input_or_pending_trades(tmp_path):
+    dataset = tmp_path / 'archive'
+    cfg = universe(dataset)
+    a = candidate(tmp_path / 'full', outcomes=(None, None), **cfg)
+    b = candidate(tmp_path / 'pending', pending=True, **cfg)
+    result = compare([a, b], Decimal(0), rank=True, unwind_settlement=dataset)
+    assert result['projected_diagnostic'] == 'unresolved_orders_or_balances'
+    assert all(row['projected_rank'] is None for row in result['trials'])
+    for i, change in enumerate([{'dataset_sha256': 'f' * 64}, {'settings': {'stop': 1}},
+                                {'execution': {**cfg['execution'], 'manifest_sha256': 'e' * 64}}]):
+        wrong = candidate(tmp_path / str(i), outcomes=(), **{**cfg, **change})
+        with pytest.raises(ValueError, match=r'archive|matching explicit'):
+            compare([a, wrong], Decimal(0), rank=True, unwind_settlement=dataset)
