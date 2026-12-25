@@ -477,3 +477,35 @@ def test_universe_disqualified_position_can_settle_but_only_reenters_after_requa
         assert intents[2]["effective_at"] == "2024-01-01T00:00:00.250000+00:00"
     state = replay(facts)
     assert not state.lots and not state.reserved and state.cash == 100 + len(expected) * Decimal("0.22")
+
+
+def test_unresolved_inactive_middle_strike_blocks_reentry(tmp_path):
+    base = poll(0)["markets"]["A"]["market"]
+    strikes = [("L", "less", None, 10, "0.46"), ("M", "between", 10, 20, "0.04"),
+               ("H", "greater", 20, None, "0.46")]
+    members = [{**base, "ticker": ticker, "strike_type": kind, "floor_strike": lo, "cap_strike": hi,
+                "yes_bid_dollars": str(Decimal(ask) - Decimal("0.01")), "yes_ask_dollars": ask}
+               for ticker, kind, lo, hi, ask in strikes]
+    event = {**poll(0)["event"], "markets": members}
+    series = {"S": {**poll(0)["series"], "fee_multiplier": 0.5}}
+    path = config(tmp_path, [], window={"dataset": "universe"}, max_sets=10, cooldown=0.08,
+                  reserve_frac=0, max_event_frac=0.8)
+    with Archive(tmp_path / "universe", environment="test", interval_ms=100, chunk_seconds=3600,
+                 min_free_bytes=0, max_bytes=100000) as archive:
+        archive.write({"kind": "catalog", "at": START, "events": [event], "series": series})
+        archive.opening_clock(START * 1000, int(START * 1000), START * 1000)
+        for seq, m in enumerate(members, 1):
+            msg = {"market_ticker": m["ticker"], "yes_dollars_fp": [[m["yes_bid_dollars"], "50"]],
+                   "no_dollars_fp": [[str(1 - Decimal(m["yes_ask_dollars"])), "50"]]}
+            frame = {"type": "orderbook_snapshot", "sid": 1, "seq": seq,
+                     "sending_ts_ms": int(START * 1000), "msg": msg}
+            archive.write({"kind": "frame", "at": START, "frame": frame})
+        archive.write({"kind": "ready", "at": START})
+        archive.write({"kind": "lifecycle", "at": START + 0.10,
+                       "msg": {"event_type": "deactivated", "market_ticker": "M"}})
+        archive.write({"kind": "heartbeat", "at": START + 0.20})
+        archive.write({"kind": "heartbeat", "at": START + 0.26})
+    facts = events(path)
+    orders = [e["data"]["order"]["ticker"] for e in facts if e["type"] == "order" and e["data"]["status"] == "intent"]
+    assert orders == ["L", "M", "H"], orders
+    assert baskets(facts) == ["E"]

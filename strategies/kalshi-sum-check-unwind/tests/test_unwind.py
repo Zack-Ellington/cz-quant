@@ -968,7 +968,8 @@ def test_service_refuses_previously_quoted_legs_after_membership_change(tmp_path
     assert not sent and not store.events(kinds=("order",))
 
 
-@pytest.mark.parametrize("change", ["approval", "excluded", "class", "missing_expiry", "too_late", "removed"])
+@pytest.mark.parametrize("change", ["approval", "excluded", "class", "missing_expiry", "too_late", "removed",
+                                    "suspended", "determined", "nonzero", "winner", "missing_value"])
 def test_live_held_event_loses_eligibility_during_confirmation(tmp_path, monkeypatch, change):
     api = _LiveApi()
     store, engine = _live_engine(tmp_path, monkeypatch, api)
@@ -1005,6 +1006,14 @@ def test_live_held_event_loses_eligibility_during_confirmation(tmp_path, monkeyp
                 leg.pop("expected_expiration_time")
         elif change == "too_late":
             engine.cfg.max_days = 7
+        elif change in {"suspended", "determined", "nonzero", "winner", "missing_value"}:
+            omitted = {"ticker": "C", "status": "finalized", "result": "no", "settlement_value_dollars": "0.0000"}
+            legs.append(omitted)
+            discover()
+            assert engine.universe["E"]["eligible"]
+            omitted.update({"suspended": {"status": "inactive"}, "determined": {"status": "determined"},
+                            "nonzero": {"settlement_value_dollars": "0.001"}, "winner": {"result": "yes"},
+                            "missing_value": {"settlement_value_dollars": None}}[change])
         elif change == "removed":
             engine.universe.clear()
             return True

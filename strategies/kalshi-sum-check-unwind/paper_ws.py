@@ -21,7 +21,7 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
 from czquant import Broker, Store, basket, gapgate
@@ -150,6 +150,16 @@ def reserve_need(equity: float, priority_exposure: float, cfg) -> float:
     settle, because settled cash tops up the reserve before general trades can use it.
     """
     return max(0.0, cfg.reserve_frac * equity - priority_exposure)
+
+
+def settled_no(market: dict) -> bool:
+    """Return whether an omitted outcome has a confirmed zero YES payout."""
+    if market.get("status") not in {"settled", "finalized"} or market.get("result") != "no":
+        return False
+    try:
+        return Decimal(str(market.get("settlement_value_dollars"))) == 0
+    except InvalidOperation:
+        return False
 
 
 def settle_estimate(legs: list, now: float) -> tuple[float | None, str]:
@@ -542,8 +552,10 @@ class Engine:
         uni, counts = {}, {}
         for ev in events:
             tk = ev["event_ticker"]
-            legs = [m for m in ev.get("markets") or [] if m.get("status") == "active"]
-            basket = ev.get("mutually_exclusive") and len(legs) >= 2
+            members = ev.get("markets") or []
+            legs = [m for m in members if m.get("status") == "active"]
+            basket = (ev.get("mutually_exclusive") and len(legs) >= 2
+                      and all(m.get("status") == "active" or settled_no(m) for m in members))
             if not basket and tk not in held:
                 continue
             now = self._now()

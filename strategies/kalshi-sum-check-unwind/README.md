@@ -25,6 +25,8 @@ Discovery checks eligibility again for held events. If an event loses approval,
 fails the event filters or lacks a qualifying payout date, the service and
 replay block new baskets until it qualifies again. They continue to track
 existing positions and allow reduce-only repairs and settlement.
+An inactive leg blocks a new basket unless the venue has finalized or
+settled that leg as NO with a zero YES payout.
 
 ## Replay a recording
 
