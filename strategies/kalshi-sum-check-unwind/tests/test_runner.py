@@ -1,4 +1,5 @@
 import json
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -6,6 +7,7 @@ import pytest
 from czquant import Store
 from czquant.accounting import replay
 from czquant.kalshi import Kalshi
+from czquant.kalshi_archive import Archive
 from czquant.kalshi_market import KalshiDepth
 from czquant.kalshi_tape import Tape
 from runner import run
@@ -97,7 +99,9 @@ def test_truncated_repair_cannot_complete(tmp_path):
 
 
 @pytest.mark.parametrize("kwargs", [{"mode": "live"}, {"capital": -100}, {"max_sets": 1.5},
-                                    {"max_event_frac": 1.1}, {"unknown": 1}, {"min_net": float("nan")}])
+                                    {"max_event_frac": 1.1}, {"unknown": 1}, {"min_net": float("nan")},
+                                    {"max_total_frac": 1.1}, {"max_open_events": 1.5},
+                                    {"approvals": {"series": "A"}}, {"approvals": {"typo": []}}])
 def test_invalid_run_creates_no_pool(tmp_path, kwargs):
     with pytest.raises(ValueError):
         run(config(tmp_path, [], **kwargs))
@@ -267,3 +271,241 @@ def test_send_inside_clock_error_uses_conservative_lag(tmp_path):
                           max_feed_lag=0.051))
     assert any(e["data"].get("reason") == "stale_prices" for e in facts)
     assert not any(e["type"] == "order" for e in facts)
+
+
+def universe_config(tmp_path, *, fees=(1, 0.5), reverse=False, settle=False, cancel=None, candidate=False, reclassify=False,
+                    depth=500, window=None, lifecycle=False, quiet=False, receipt=0.06, interrupted=False, **settings):
+    destination = tmp_path / "universe"
+    path = config(tmp_path, [], window={"dataset": destination.name, **(window or {})}, **settings)
+    stamp = int(START * 1000)
+    series = {t: {"ticker": t, "fee_multiplier": fee, "fee_type": "quadratic"}
+              for t, fee in zip("AB", fees, strict=True)}
+
+    def catalog(at, final=""):
+        events = []
+        for t in ("BA" if reverse else "AB"):
+            members = []
+            for leg, data in poll(at, final=t in final)["markets"].items():
+                market = dict(data["market"], ticker=f"{t}-1-{leg}", event_ticker=f"{t}-1", series_ticker=t)
+                if candidate:
+                    market.pop("strike_type")
+                members.append(market)
+            events.append({"series_ticker": t, "event_ticker": f"{t}-1", "mutually_exclusive": True,
+                           "markets": members, "title": "Who wins the election?" if candidate else "Test"})
+        return {"at": START + at, "kind": "catalog", "events": events, "series": series}
+
+    interrupt = pytest.raises(InterruptedError) if interrupted else nullcontext()
+    with interrupt, Archive(destination, environment="test", interval_ms=100, chunk_seconds=3600,
+                            min_free_bytes=0, max_bytes=1 << 20) as archive:
+        opening = catalog(0)
+        archive.write(opening)
+        archive.opening_clock(stamp, stamp, stamp)
+        tickers = [m["ticker"] for event in opening["events"] for m in event["markets"]]
+        for seq, ticker in enumerate(tickers, 1):
+            msg = {"market_ticker": ticker, "yes_dollars_fp": [["0.47", str(depth)]],
+                   "no_dollars_fp": [["0.52", str(depth)]]}
+            archive.write({"at": START, "kind": "frame", "frame": {"type": "orderbook_snapshot",
+                           "sid": 1, "seq": seq, "sending_ts_ms": stamp, "msg": msg}})
+        archive.write({"at": START, "kind": "ready"})
+        if cancel:
+            msg = {"market_ticker": f"{cancel}-1-B", "side": "no", "price_dollars": "0.52",
+                   "delta_fp": f"-{depth}", "ts_ms": stamp + 60}
+            archive.write({"at": START + receipt, "kind": "frame", "frame": {"type": "orderbook_delta",
+                           "sid": 1, "seq": 5, "sending_ts_ms": stamp + 60, "msg": msg}})
+        if lifecycle:
+            archive.write({"at": START + 0.02, "kind": "lifecycle",
+                           "msg": {"market_ticker": "B-1-A", "event_type": "deactivated"}})
+        archive.write({"at": START + 0.1, "kind": "heartbeat"})
+        if reclassify:
+            changed = catalog(0.1)
+            b = next(e for e in changed["events"] if e["event_ticker"] == "B-1")
+            b["title"] = "Who wins the election?"
+            for m in b["markets"]:
+                m.pop("strike_type")
+            archive.write(changed)
+            if not settle:
+                archive.write(catalog(0.2))
+                archive.write(catalog(0.3, "AB"))
+        if settle:
+            archive.write(catalog(0.2, "B"))
+            archive.write(catalog(0.3, "AB"))
+        archive.write({"at": START + 0.4, "kind": "heartbeat"})
+        if interrupted:
+            raise InterruptedError
+        if quiet:
+            msg = {"market_ticker": "A-1-A", "side": "yes", "price_dollars": "0.47",
+                   "delta_fp": "1", "ts_ms": stamp + 61_000}
+            archive.write({"at": START + 61, "kind": "frame", "frame": {"type": "orderbook_delta",
+                           "sid": 1, "seq": 5, "sending_ts_ms": stamp + 61_000, "msg": msg}})
+            archive.write({"at": START + 62, "kind": "heartbeat"})
+    return path
+
+
+def test_trial_retains_only_held_books_at_original_receipt(tmp_path):
+    with closing(Store(run(universe_config(tmp_path, max_open_events=1)))) as store:
+        facts = store.events()
+    marks = [e for e in facts if e["data"].get("source") == "trial_close"]
+    assert [e["data"]["ticker"] for e in marks] == ["B-1-A", "B-1-B"]
+    assert all(e["data"]["received"] == START for e in marks)
+    assert facts[-1]["data"]["kind"] == "trial_complete"
+
+
+def baskets(facts):
+    return [e["data"]["context"]["event"] for e in facts if e["data"].get("kind") == "basket_execution"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("fee,winner", [(0.5, "B-1"), (1, "A-1")])
+def test_universe_ranks_after_fees_and_breaks_ties_by_event(tmp_path, monkeypatch, reverse, fee, winner):
+    monkeypatch.setattr(Kalshi, "__init__", lambda *args, **kwargs: pytest.fail("unexpected network client"))
+    facts = events(universe_config(tmp_path, fees=(1, fee), reverse=reverse, max_open_events=1))
+    assert baskets(facts) == [winner]
+    assert replay(facts).fees == (Decimal("0.36") if fee == 0.5 else Decimal("0.70"))
+    run_config = next(e["data"]["config"] for e in facts if e["type"] == "run")
+    assert run_config["event"] == "__universe__"
+    assert run_config["strategy"]["execution_model"] == "sampled-websocket-v1"
+    assert run_config["strategy"]["interval_ms"] == 100
+    assert any(e["data"].get("reason") == "max_open_events" for e in facts)
+
+
+@pytest.mark.parametrize("reserve,cap,remaining", [(0.25, 1, "28.42"), (0, 0.75, "28.42"), (0, 1, "0.56")])
+def test_universe_allocates_one_cash_balance_with_reserve_and_exposure_limit(tmp_path, reserve, cap, remaining):
+    facts = events(universe_config(tmp_path, max_event_frac=0.60, reserve_frac=reserve, max_total_frac=cap,
+                                   min_net=0.01, risk_free=0))
+    assert baskets(facts) == ["B-1", "A-1"]
+    state = replay(facts)
+    assert state.cash == Decimal(remaining) and not state.reserved
+    first = sum(lot["cost"] for lot in state.lots.values() if lot["market"].startswith("B-1-"))
+    assert 59 < first <= 60
+
+
+def test_universe_settlement_reopens_slot_and_recycles_cash(tmp_path):
+    facts = events(universe_config(tmp_path, max_open_events=1, reserve_frac=0, max_event_frac=0.98, settle=True))
+    assert baskets(facts) == ["B-1", "A-1"]
+    intents = [e for e in facts if e["type"] == "order" and e["data"]["status"] == "intent"]
+    assert intents[2]["effective_at"] == "2024-01-01T00:00:00.200000+00:00"
+    assert [int(e["data"]["order"]["count"]) for e in intents] == [100, 100, 95, 95]
+    state = replay(facts)
+    assert not state.lots and not state.reserved and state.cash > 100
+
+
+def test_universe_failed_fee_reservation_leaves_other_event_fundable(tmp_path):
+    facts = events(universe_config(tmp_path, max_open_events=1, reserve_frac=0, max_event_frac=0.99))
+    assert any(e["data"].get("event") == "B-1" and e["data"].get("reason") == "insufficient_cash" for e in facts)
+    assert baskets(facts) == ["A-1"] and not replay(facts).reserved
+
+
+@pytest.mark.parametrize("cancel,expected", [("A", ["B-1"]), ("B", ["B-1", "A-1"])])
+def test_universe_reprices_visible_events_during_arrival_and_repair(tmp_path, cancel, expected):
+    facts = events(universe_config(tmp_path, cancel=cancel))
+    assert baskets(facts) == expected
+    assert any(e["data"].get("kind") == "basket_unwind" for e in facts) == (cancel == "B")
+    assert not replay(facts).reserved
+
+
+@pytest.mark.parametrize("approvals,expected", [({}, []), ({"events": ["A-1"]}, ["A-1"]), ({"series": ["B"]}, ["B-1"])])
+def test_universe_frozen_candidate_approvals(tmp_path, approvals, expected):
+    facts = events(universe_config(tmp_path, candidate=True, approvals=approvals))
+    assert baskets(facts) == expected
+
+
+def test_universe_consumes_each_visible_level_once(tmp_path):
+    facts = events(universe_config(tmp_path, depth=20, max_event_frac=0.50, cooldown=0))
+    assert baskets(facts) == ["B-1", "A-1"]
+    assert len([e for e in facts if e["type"] == "execution"]) == 4
+
+
+def test_universe_exclusive_stop_omits_settlement(tmp_path):
+    facts = events(universe_config(tmp_path, settle=True, window={"stop": "2024-01-01T00:00:00.2Z"}))
+    assert len(replay(facts).lots) == 4 and not replay(facts).settlements
+    assert facts[-1]["effective_at"] == "2024-01-01T00:00:00.200000+00:00"
+
+
+@pytest.mark.parametrize("latency", [0, 20])
+def test_universe_last_sample_cannot_fill_an_order(tmp_path, latency):
+    path = universe_config(tmp_path, min_gap_age=(400 - latency) / 1000)
+    doc = json.loads(path.read_text())
+    doc["broker"]["latency_ms"] = latency
+    path.write_text(json.dumps(doc))
+    facts = events(path)
+    assert not any(e["type"] == "order" for e in facts)
+
+
+def test_universe_lifecycle_removes_only_affected_event(tmp_path):
+    facts = events(universe_config(tmp_path, lifecycle=True))
+    assert baskets(facts) == ["A-1"]
+    intents = [e for e in facts if e["type"] == "order" and e["data"]["status"] == "intent"]
+    assert intents[0]["effective_at"] == "2024-01-01T00:00:00.050000+00:00"
+
+
+def test_universe_quiet_streamed_book_is_current_while_feed_is_fresh(tmp_path):
+    facts = events(universe_config(tmp_path, quiet=True, min_gap_age=61.05))
+    assert baskets(facts) == ["B-1", "A-1"]
+
+
+def test_universe_feed_lag_still_blocks_entries(tmp_path):
+    facts = events(universe_config(tmp_path, max_feed_lag=0.01))
+    assert not baskets(facts)
+    assert any(e["data"].get("reason") == "stale_prices" for e in facts)
+
+
+def test_universe_execution_uses_only_samples_visible_at_arrival(tmp_path):
+    facts = events(universe_config(tmp_path, cancel="B", receipt=0.08))
+    assert baskets(facts) == ["B-1", "A-1"]
+    assert not any(e["data"].get("kind") == "basket_unwind" for e in facts)
+
+
+def test_universe_interrupted_prefix_requires_declared_window(tmp_path):
+    path = universe_config(tmp_path, interrupted=True)
+    with pytest.raises(ValueError, match=r"explicit market\.stop"):
+        run(path)
+    assert not (tmp_path / "100").exists()
+    doc = json.loads(path.read_text())
+    doc["market"]["stop"] = "2024-01-01T00:00:00.3Z"
+    path.write_text(json.dumps(doc))
+    assert baskets(events(path)) == ["B-1", "A-1"]
+
+
+@pytest.mark.parametrize("settle", [False, True])
+def test_universe_disqualified_position_can_settle_but_only_reenters_after_requalification(tmp_path, settle):
+    facts = events(universe_config(tmp_path, reclassify=True, settle=settle, max_sets=10, cooldown=0.05))
+    expected = ["B-1"] if settle else ["B-1", "B-1"]
+    assert baskets(facts) == expected
+    assert any(e["data"].get("reason") == "held_event_ineligible" for e in facts)
+    intents = [e for e in facts if e["type"] == "order" and e["data"]["status"] == "intent"]
+    if not settle:
+        assert intents[2]["effective_at"] == "2024-01-01T00:00:00.250000+00:00"
+    state = replay(facts)
+    assert not state.lots and not state.reserved and state.cash == 100 + len(expected) * Decimal("0.22")
+
+
+def test_unresolved_inactive_middle_strike_blocks_reentry(tmp_path):
+    base = poll(0)["markets"]["A"]["market"]
+    strikes = [("L", "less", None, 10, "0.46"), ("M", "between", 10, 20, "0.04"),
+               ("H", "greater", 20, None, "0.46")]
+    members = [{**base, "ticker": ticker, "strike_type": kind, "floor_strike": lo, "cap_strike": hi,
+                "yes_bid_dollars": str(Decimal(ask) - Decimal("0.01")), "yes_ask_dollars": ask}
+               for ticker, kind, lo, hi, ask in strikes]
+    event = {**poll(0)["event"], "markets": members}
+    series = {"S": {**poll(0)["series"], "fee_multiplier": 0.5}}
+    path = config(tmp_path, [], window={"dataset": "universe"}, max_sets=10, cooldown=0.08,
+                  reserve_frac=0, max_event_frac=0.8)
+    with Archive(tmp_path / "universe", environment="test", interval_ms=100, chunk_seconds=3600,
+                 min_free_bytes=0, max_bytes=100000) as archive:
+        archive.write({"kind": "catalog", "at": START, "events": [event], "series": series})
+        archive.opening_clock(START * 1000, int(START * 1000), START * 1000)
+        for seq, m in enumerate(members, 1):
+            msg = {"market_ticker": m["ticker"], "yes_dollars_fp": [[m["yes_bid_dollars"], "50"]],
+                   "no_dollars_fp": [[str(1 - Decimal(m["yes_ask_dollars"])), "50"]]}
+            frame = {"type": "orderbook_snapshot", "sid": 1, "seq": seq,
+                     "sending_ts_ms": int(START * 1000), "msg": msg}
+            archive.write({"kind": "frame", "at": START, "frame": frame})
+        archive.write({"kind": "ready", "at": START})
+        archive.write({"kind": "lifecycle", "at": START + 0.10,
+                       "msg": {"event_type": "deactivated", "market_ticker": "M"}})
+        archive.write({"kind": "heartbeat", "at": START + 0.20})
+        archive.write({"kind": "heartbeat", "at": START + 0.26})
+    facts = events(path)
+    orders = [e["data"]["order"]["ticker"] for e in facts if e["type"] == "order" and e["data"]["status"] == "intent"]
+    assert orders == ["L", "M", "H"], orders
+    assert baskets(facts) == ["E"]

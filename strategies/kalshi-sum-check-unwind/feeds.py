@@ -55,12 +55,12 @@ class LocalBook:
         self.top_yes = self.top_no = 0.0
         self.moved = True
 
-    def snapshot(self, yes, no):
+    def snapshot(self, yes, no, *, received=None):
         self.yes = {p: q for p, q in yes if q > 0}
         self.no = {p: q for p, q in no if q > 0}
         self.top_yes, self.top_no = max(self.yes, default=0.0), max(self.no, default=0.0)
         self.moved = True
-        self.updated = self.snapshot_at = time.time()
+        self.updated = self.snapshot_at = time.time() if received is None else received
 
     def apply_delta(self, side: str, price: float, delta: float):
         levels = self.yes if side == "yes" else self.no
@@ -129,9 +129,7 @@ class OrderBookStore:
             self.on_update(ticker)
 
     def snapshot(self, ticker, yes, no, *, received=None):
-        self.books[ticker].snapshot(yes, no)
-        if received is not None:
-            self.books[ticker].updated = self.books[ticker].snapshot_at = received
+        self.books[ticker].snapshot(yes, no, received=self.now() if received is None else received)
         self._changed(ticker)
 
     def delta(self, ticker, side, price, delta):
@@ -182,7 +180,8 @@ class OrderBookStore:
         books = [b for b in (self.books.get(t) for t in tickers) if b is not None and b.updated]
         if len(books) != len(tickers):
             return float("inf")
-        times = [time.time() if self._live(b) else b.updated for b in books]
+        now = self.now()
+        times = [now if self._live(b) else b.updated for b in books]
         return max(times) - min(times)
 
     def age(self, ticker) -> float:
