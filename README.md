@@ -233,7 +233,7 @@ marks produce null net P&L, not zero profit. For paper portfolios, refresh the
 references for their venues before inspecting again:
 
 ```bash
-uv run --project packages/czquant czquant monitor market --once
+uv run --project packages/czquant czquant monitor marks --once
 uv run --project packages/czquant czquant monitor polymarket-us --once
 uv run --project packages/czquant czquant portfolios inspect game-a
 ```

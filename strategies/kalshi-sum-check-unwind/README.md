@@ -162,7 +162,7 @@ reach the arrival time, the rest thread and ledger overhead); basket write media
 ### Settlement
 
 `sum-unwind-settle.timer` runs `settle_due.py` every 15 minutes. It asks Kalshi for the
-status of every held market and runs one `czquant monitor market` pass only when one is
+status of every held market and runs one `czquant monitor marks` pass only when one is
 final; otherwise it writes nothing. Log: `runs/logs/settle.log`.
 
 Each basket's result is computed from its own fills (`trade_pnls`), because the ledger
