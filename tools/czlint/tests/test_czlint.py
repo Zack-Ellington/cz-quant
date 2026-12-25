@@ -169,3 +169,46 @@ def test_active_projects_keep_the_strict_bar(tmp_path: Path) -> None:
     found = repo(tmp_path, files)
     assert all(p.startswith("strategies/a/") for p in found if "CZ012" in p)
     assert sum("CZ012" in p for p in found) == 6
+
+
+def test_only_czquant_does_bookkeeping(tmp_path: Path) -> None:
+    code = ("def run(broker, self):\n"
+            "    broker.fill('o', '1', '0.5', '0')\n"
+            "    self.broker.settle('lot', '1', {})\n"
+            "    broker.submit({'price': '0.5'})\n"      # allowed: the public order path
+            "    task.finish()\n")                       # not a broker
+    files = {**project("strategies/a", **{"main.py": code}),
+             "packages/czquant/src/czquant/x.py": code,
+             "strategies/a/tests/test_main.py": code}
+    assert sorted(repo(tmp_path, files)) == ["strategies/a/main.py:2: CZ013 calls broker.fill; only czquant records that",
+                                            "strategies/a/main.py:3: CZ013 calls broker.settle; only czquant records that"]
+
+
+def test_orders_go_through_a_broker(tmp_path: Path) -> None:
+    code = ("def run(kalshi, http, task):\n"
+            "    kalshi.create_order({})\n"
+            "    kalshi.request('POST', '/portfolio/events/orders', {})\n"
+            "    http.delete('https://x/orders/1')\n"
+            "    kalshi.request('GET', '/portfolio/orders')\n"   # reads are fine
+            "    task.cancel()\n")                              # asyncio tasks are fine
+    found = repo(tmp_path, project("strategies/a", **{"main.py": code}))
+    assert [(p.split(":")[1], rules([p])[0]) for p in found] == [("2", "CZ014"), ("3", "CZ014"), ("4", "CZ014")]
+
+
+def test_ledger_is_czquants(tmp_path: Path) -> None:
+    code = "import sqlite3\nPATH = 'runs/accounting.sqlite3'\n"
+    files = {**project("strategies/a", **{"study.py": code}), "packages/czquant/src/czquant/store.py": code}
+    assert rules(repo(tmp_path, files)) == ["CZ015", "CZ015"]
+    allow = ('[[allow]]\nrule = "CZ015"\npath = "strategies/a/study.py"\ncount = 2\n'
+             'reason = "read-only study"\nowner = "x"\nadded = "2026-12-25"\n')
+    assert repo(tmp_path, files, allow=allow) == []
+
+
+def test_money_in_orders_is_decimal_strings(tmp_path: Path) -> None:
+    code = ("def run(broker, p):\n"
+            "    broker.submit({'ticker': 't', 'price': str(p), 'count': '3'})\n"
+            "    broker.check({'ticker': 't', 'price': 0.5})\n"
+            "    order = {'yes_price': float(p)}\n"
+            "    stats = {'apr': float(p)}\n")   # not an order field
+    found = repo(tmp_path, project("strategies/a", **{"main.py": code}))
+    assert [(p.split(":")[1], rules([p])[0]) for p in found] == [("3", "CZ016"), ("3", "CZ016"), ("4", "CZ016")]
