@@ -44,8 +44,8 @@ mapping, execution capabilities and explicit capital operations.
 
 ## Prepare configuration
 
-The runtime interface is `uv run python runner.py --config FILE.yaml` from this
-strategy directory. The file specifies an ID, an existing portfolio ID, mode,
+From the repository root, `uv run --locked czquant strategy cross-market-polymarket --config FILE.yaml`
+invokes this strategy's `runner.py`. The file specifies an ID, an existing portfolio ID, mode,
 one prepared pair, once and parameters. JSON is also accepted. All run options
 can live in the file. Secrets come from exported environment variables; no
 dotenv file is loaded. The root [quickstart](../../README.md#run-a-strategy-cross-market-example)
@@ -139,7 +139,7 @@ uv sync --locked --project packages/czquant
 uv sync --locked --project strategies/cross-market-polymarket
 uv run --project packages/czquant czquant portfolios create --config experiments/my-paper-run/portfolio.example.yaml
 uv run --project packages/czquant czquant portfolios list
-uv run --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/runner.py \
+uv run --locked czquant strategy cross-market-polymarket \
   --config experiments/my-paper-run/config.example.yaml
 uv run --project packages/czquant czquant portfolios inspect game-a --events 20
 ```

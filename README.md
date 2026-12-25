@@ -12,11 +12,9 @@ market or account monitors is not a required strategy interface.
 Quantitative trading strategies. The first venue is the Kalshi prediction
 market.
 
-The repo is a monorepo of separately installed strategy projects. There is no
-root install. The shared packages/czquant library provides execution accounting
-and reporting infrastructure. Each strategy owns its research implementation
-and entry point, so it can be deployed, pinned, rewritten, or retired
-independently.
+The root environment installs only the [shared CLI](docs/cli.md) and its
+dependencies. Each strategy owns its environment, inputs and entry point.
+Run `uv run --locked czquant strategy --help` to list configured runners.
 
 ## Strategies
 
@@ -203,7 +201,7 @@ allocation available; the default 0.1 limits outstanding cost to 10% of
 contributed capital. Both live monitors must be healthy before starting.
 
 ```bash
-uv run --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/runner.py \
+uv run --locked czquant strategy cross-market-polymarket \
   --config "$EXPERIMENT_DIR/config.yaml"
 ```
 
@@ -381,24 +379,14 @@ cz-quant/
 
 ## How a strategy runs
 
-The template and election strategies use `uv sync`, then `uv run strategy`,
-from the strategy directory. Other strategies use their documented script
-entry points. A common command or engine is not a strategy requirement.
-
-`uv sync` creates `.venv/` in the strategy directory from `pyproject.toml` and
-`uv.lock`. The `strategy` command is `main()` in `src/strategy/cli.py`. It
-parses the command line, then calls `run()` in `src/strategy/runner.py`. A new
-strategy starts with an empty `run()`.
+Run `uv run --locked czquant strategy <id> --config FILE` from the repository
+root for [configured runners](docs/cli.md#strategy-runners). Each runner
+validates its own inputs. The launcher selects that strategy's locked uv
+environment. Local tools for preparing data, studying history and operating
+deployed services stay with their owners.
 
 Secrets and API endpoint overrides come from exported environment variables.
-Strategy parameters use each strategy's documented CLI or configuration file;
-the cross-market strategy uses runner.py --config FILE.yaml. No code reads .env files,
-and no strategy depends on a dotenv library. An .env file is a shell convenience;
-export it before a run with `set -a; source .env; set +a`.
-
-The template and election strategies use a Python package named strategy. Each
-strategy installs into its own virtual environment. Script-based strategies
-have their own documented entry points.
+Export them before a run with `set -a; source .env; set +a`.
 
 Do not import code from one strategy into another. If two strategies need the
 same research code, copy it so each can change independently. Shared execution
