@@ -95,7 +95,8 @@ class OrderBookStore:
     The engine rebuilds the overlay from open trades in the ledger on start.
     """
 
-    def __init__(self, on_update=None, refill_seconds: float = 300.0):
+    def __init__(self, on_update=None, refill_seconds: float = 300.0, *, now=None):
+        self.now = now or time.time
         self.books: dict[str, LocalBook] = defaultdict(LocalBook)
         # ticker -> {(side, price): [qty, gone_since or None]}
         self.consumed: dict[str, dict[tuple[str, float], list]] = defaultdict(dict)
@@ -115,7 +116,7 @@ class OrderBookStore:
         b = self.books[ticker]
         overlay = self.consumed.get(ticker)
         if overlay:
-            now = time.time()
+            now = self.now()
             for key, entry in list(overlay.items()):
                 side, price = key
                 if price in (b.yes if side == "yes" else b.no):
@@ -127,8 +128,10 @@ class OrderBookStore:
         if self.on_update:
             self.on_update(ticker)
 
-    def snapshot(self, ticker, yes, no):
+    def snapshot(self, ticker, yes, no, *, received=None):
         self.books[ticker].snapshot(yes, no)
+        if received is not None:
+            self.books[ticker].updated = self.books[ticker].snapshot_at = received
         self._changed(ticker)
 
     def delta(self, ticker, side, price, delta):
@@ -186,7 +189,7 @@ class OrderBookStore:
         b = self.books.get(ticker)
         if not b or not b.updated:
             return float("inf")
-        return 0.0 if self._live(b) else time.time() - b.updated
+        return 0.0 if self._live(b) else self.now() - b.updated
 
 
 class KalshiWSFeed:

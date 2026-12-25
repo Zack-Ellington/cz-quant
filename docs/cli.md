@@ -37,6 +37,14 @@ The launcher opens no ledger. The runner owns config validation, input paths,
 mode selection and execution. The cross-market runner resolves `pair_file`
 relative to its config.
 
+To replay a [recorded Kalshi event](services/market-monitor.md#record-and-replay-a-kalshi-event),
+use the [unwind trial config](../strategies/kalshi-sum-check-unwind/README.md#replay-one-recorded-event).
+This runner accepts only paper replay. It creates a new isolated ledger.
+
+```bash
+uv run --locked czquant strategy kalshi-sum-check-unwind --config "$TRIAL_DIR/100.yaml"
+```
+
 To expose a configured run, put `runner.py` beside the strategy's
 `pyproject.toml` and `uv.lock` under `strategies/<id>/`. The launcher runs
 `uv run --locked python runner.py --config FILE` from that directory. No
