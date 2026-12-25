@@ -3,7 +3,7 @@
 *.pem
 *.key
 
-# The template commits its uv.lock for CI; scripts/new-strategy.sh leaves it out of copies.
+# The template commits its uv.lock for CI; strategies/new-strategy.sh leaves it out of copies.
 
 # Python
 .venv/

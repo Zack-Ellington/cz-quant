@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any, Iterator
+from collections.abc import Iterator
+from typing import Any
 
 import httpx
 
@@ -31,7 +32,7 @@ class Oddpool:
         self._last = 0.0
 
     @classmethod
-    def from_env(cls) -> "Oddpool":
+    def from_env(cls) -> Oddpool:
         key = os.environ.get("ODDPOOL_API_KEY")
         if not key:
             raise ValueError("Set ODDPOOL_API_KEY to use Oddpool's search (see .env.example)")

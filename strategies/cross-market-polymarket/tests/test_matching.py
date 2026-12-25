@@ -1,7 +1,7 @@
 import json
 from datetime import UTC, datetime
 
-from matching import kalshi_game, match, poly_game
+from preparation.matching import kalshi_game, match, poly_game
 
 
 def kalshi_event(ticker, teams, tie=False):
