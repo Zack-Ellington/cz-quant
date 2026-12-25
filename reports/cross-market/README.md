@@ -1,9 +1,7 @@
-# Cross-market experiment companion
+# Cross-market dashboard
 
-This is an experiment companion, not a core reporting service. Run commands from
-`scripts/cross-market-monitor/`; `uv sync --locked` installs its own environment.
-It uses the shared czquant accounting library and existing ledger, without
-importing the strategy or owning execution.
+Run `uv sync --locked` from `reports/cross-market/` to install the dashboard
+and shared czquant accounting library.
 
 The dashboard reads strategy scan captures, broker orders and fills, and account
 monitor evidence from the existing ledger. It has no exchange connections and

@@ -154,7 +154,7 @@ trade identifier does not promise atomic execution across venues.
 For example, the [cross-market strategy](../strategies/cross-market-polymarket/)
 considers exactly one prepared market pair per run. Independent experiments on
 other pairs run in parallel with distinct cash pools. Its
-[preprocessing tools](../scripts/cross-market-pairs/) discover and prepare those
+[preprocessing tools](../strategies/cross-market-polymarket/preparation/) discover and prepare those
 pairs separately. This is that strategy's unit of execution, not a universal
 limit on the number of markets a strategy or broker may consider.
 

@@ -18,6 +18,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uvx ruff@0.17.8 check .
   tests:
+    name: tests (${{ matrix.project == 'reports/cross-market' && 'scripts/cross-market-monitor' || matrix.project }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -25,7 +26,7 @@ jobs:
         project:
           - packages/czquant
           - strategies/_template
-          - scripts/cross-market-monitor
+          - reports/cross-market
           - strategies/kalshi_sum_check
           - strategies/kalshi-sum-check-unwind
           - strategies/kalshi-sum-check-retry

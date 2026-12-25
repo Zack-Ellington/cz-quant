@@ -7,7 +7,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 from czquant import Store
 from czquant.operator import map_live_cross
 from czquant.polymarket_us import PolymarketUS
-from matching import us_game
+from preparation.matching import us_game
 from trader import Config, Engine
 
 from tests.test_trader import EVENT, START, FakeKalshi, experiment

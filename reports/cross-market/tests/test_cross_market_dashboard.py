@@ -1,10 +1,10 @@
+import sqlite3
 from decimal import Decimal as D
 
 import pytest
-
+from cross_market_dashboard import conditional_profit, seconds, snapshot, trade_rows, windows
 from czquant import Store
 from czquant.accounting import State
-from cross_market_dashboard import conditional_profit, seconds, snapshot, trade_rows, windows
 
 
 def config(event="GAME1"):
@@ -112,7 +112,7 @@ def test_preflight_refusal_is_an_attempt_but_not_an_execution():
 
 
 def test_missing_ledger_is_not_created(tmp_path):
-    with pytest.raises(Exception):
+    with pytest.raises(sqlite3.OperationalError):
         snapshot(tmp_path)
     assert not (tmp_path/'accounting.sqlite3').exists()
 
@@ -162,6 +162,7 @@ def test_retired_allocations_are_not_selected_for_live_monitoring():
 
 def test_parallel_first_snapshots_do_not_duplicate_events(tmp_path, monkeypatch):
     import threading
+
     import cross_market_dashboard as dashboard
     from czquant import Store
     store = Store(tmp_path)
@@ -179,6 +180,7 @@ def test_parallel_first_snapshots_do_not_duplicate_events(tmp_path, monkeypatch)
 
 def test_cache_drops_order_books_and_observations_older_than_the_window(tmp_path, monkeypatch):
     from datetime import timedelta
+
     import cross_market_dashboard as dashboard
     store = Store(tmp_path)
     cfg = config()
