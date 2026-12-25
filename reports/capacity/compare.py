@@ -3,6 +3,7 @@
 import argparse
 import json
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from datetime import datetime
 from decimal import Decimal
@@ -31,7 +32,7 @@ def trial(root: Path, rate: Decimal) -> dict[str, Any]:
     start, events = _read(root)
     starts = [e for e in events if e['type'] == 'run' and e['data']['status'] == 'started']
     ends = [e for e in events if e['type'] == 'observation' and e['data']['kind'] == 'trial_complete']
-    if len(starts) != 1 or len(ends) != 1 or starts[0]['run_id'] != ends[0]['run_id']:
+    if len(starts) != 1 or len(ends) != 1 or not starts[0]['run_id'] or starts[0]['run_id'] != ends[0]['run_id']:
         raise ValueError(f'{root} requires one completed trial')
     run, end = starts[0]['data'], timestamp(ends[0]['effective_at'])
     config, samples = run['config'], ends[0]['data']['samples']
@@ -51,6 +52,9 @@ def trial(root: Path, rate: Decimal) -> dict[str, Any]:
         return (1 + rate) ** (decimal((at - start).total_seconds()) / (365 * 86400))
 
     flat = not (state.lots or state.prepaid or state.reservations)
+    reasons = Counter(e['data'].get('reason') or 'unspecified' for e in events
+                      if e['type'] == 'observation' and e['data']['kind'] == 'scan_complete'
+                      and e['run_id'] == starts[0]['run_id'])
     trading = [(timestamp(e['effective_at']), decimal(e['data']['cash_delta']) - decimal(e['data'].get('external_delta', 0)))
                for e in transactions]
     return {
@@ -58,6 +62,7 @@ def trial(root: Path, rate: Decimal) -> dict[str, Any]:
         'seconds': (end - start).total_seconds(), 'strategy': run['strategy'], 'revision': run['revision'],
         'run_id': starts[0]['run_id'], 'event': config['event'], 'settings': config['strategy'], 'latency_ms': config['latency_ms'],
         'capital': capital, 'fees': state.fees, 'fills': sum(e['type'] == 'execution' for e in events),
+        'scan_reasons': dict(reasons),
         'open_lots': len(state.lots), 'reserved': state.reserved, 'cash': state.cash, 'flat': flat,
         'net_pnl': state.cash - capital if flat else None,
         'discounted_pnl': sum(cash / factor(at) for at, cash in trading) if flat else None,
@@ -75,7 +80,12 @@ def compare(roots: list[Path], rate: Decimal) -> dict[str, Any]:
     for key in ('dataset_sha256', 'event', 'start', 'end', 'samples', 'strategy', 'revision', 'settings', 'latency_ms'):
         if any(row[key] != rows[0][key] for row in rows[1:]):
             raise ValueError(f'trials differ in {key}')
-    return {'annual_rate': rate, 'trials': rows, 'comparable': all(row['flat'] for row in rows)}
+    if len({row['run_id'] for row in rows}) != len(rows):
+        raise ValueError('trials must have distinct run IDs')
+    if len({row['capital'] for row in rows}) != len(rows):
+        raise ValueError('trials must have distinct capital allocations')
+    return {'annual_rate': rate, 'trials': rows, 'comparable': all(row['flat'] for row in rows),
+            'diagnostic': None if any(row['fills'] for row in rows) else 'no_fills'}
 
 
 def main() -> None:
