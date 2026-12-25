@@ -921,6 +921,10 @@ class Engine:
             if not streamed or self.evaluate(q.event, max_capital=self.cfg.bankroll * self.cfg.max_event_frac)[0]:
                 self.cooldown_until[q.event] = time.time() + self.cfg.cooldown
             return
+        block = self._gate(r)
+        if block:
+            self._reject(r.event, block, apr=r.apr, sets=r.sets, net=r.net, capital=r.capital, timing_ms=timing)
+            return
         await self.send_basket(r, timing, detected)
 
     async def send_basket(self, r: Quote, timing: dict, detected: float) -> dict:

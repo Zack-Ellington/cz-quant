@@ -675,9 +675,8 @@ def test_rounded_fees_can_make_a_smaller_basket_clear_the_hurdle():
     assert selected is not None and selected.sets == 27 and selected.net == 0.11
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The survival gate only checks the original quote")
 def test_repriced_basket_must_still_cover_expected_miss_losses(tmp_path, monkeypatch):
-    _, engine, sent = _two_legs(tmp_path, monkeypatch, confirm_seconds=0.01, miss_loss_frac=0.024)
+    store, engine, sent = _two_legs(tmp_path, monkeypatch, confirm_seconds=0.01, miss_loss_frac=0.024)
     engine.survival = paper_ws.gapgate.SurvivalTable({"all": {"reached": 100, "survived": 83}, "series": {}})
     engine.store.snapshot("A", [(0.30, 100)], [(0.69, 100)])
     engine.dirty.add("E")
@@ -688,16 +687,14 @@ def test_repriced_basket_must_still_cover_expected_miss_losses(tmp_path, monkeyp
 
     monkeypatch.setattr(engine, "_caught_up", reprice)
     asyncio.run(engine._allocate())
-    assert not sent
+    assert not sent and not engine.broker.orders()
+    reject = next(e["data"] for e in store.events() if e["data"].get("kind") == "reject")
+    assert (reject["reason"], reject["net"], reject["capital"]) == ("negative_after_misses", 0.22, 99.78)
 
 
-@pytest.mark.parametrize(("cash", "expected_orders"), [
-    (100, 2),
-    pytest.param(20, 0, marks=pytest.mark.xfail(
-        strict=True, raises=AssertionError, reason="The survival gate ignores the smaller cash-limited order")),
-])
+@pytest.mark.parametrize(("cash", "expected_orders"), [(100, 2), (20, 0)])
 def test_expected_miss_losses_use_executable_size_without_confirmation(tmp_path, monkeypatch, cash, expected_orders):
-    _, engine, sent = _two_legs(tmp_path, monkeypatch, confirm_seconds=0, miss_loss_frac=0.024)
+    store, engine, sent = _two_legs(tmp_path, monkeypatch, confirm_seconds=0, miss_loss_frac=0.024)
     engine.survival = paper_ws.gapgate.SurvivalTable({"all": {"reached": 100, "survived": 82}, "series": {}})
     engine.cash = cash
     engine.store.snapshot("A", [(0.42, 100)], [(0.57, 100)])
@@ -705,6 +702,10 @@ def test_expected_miss_losses_use_executable_size_without_confirmation(tmp_path,
     engine.dirty.add("E")
     asyncio.run(engine._allocate())
     assert len(sent) == expected_orders
+    if not expected_orders:
+        assert not engine.broker.orders()
+        reject = next(e["data"] for e in store.events() if e["data"].get("kind") == "reject")
+        assert (reject["reason"], reject["sets"]) == ("negative_after_misses", 20)
 
 
 def test_series_with_poor_survival_are_refused(tmp_path, monkeypatch):
