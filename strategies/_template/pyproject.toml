@@ -20,3 +20,9 @@ packages = ["src/strategy"]
 # OneDrive and some synced folders reject the hardlinks uv uses by default,
 # which leaves a half-installed .venv. Copying always works.
 link-mode = "copy"
+
+[tool.basedpyright]
+typeCheckingMode = "basic"
+venvPath = "."
+venv = ".venv"
+exclude = ["tests", ".venv"]

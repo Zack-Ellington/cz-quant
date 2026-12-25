@@ -35,8 +35,8 @@ def read_env_file(path: str = ENV_FILE) -> dict:
     out = {}
     try:
         with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
+            for raw in f:
+                line = raw.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
@@ -85,7 +85,8 @@ def load_credentials(env_file: str = ENV_FILE):
         with open(os.path.expanduser(key_path), "rb") as f:
             data = f.read()
     else:
-        assert key_pem is not None
+        if key_pem is None:
+            raise RuntimeError("key_pem not set")
         data = key_pem.replace("\\n", "\n").encode()
     key = serialization.load_pem_private_key(data, password=None)
     from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
@@ -147,6 +148,8 @@ class KalshiClient:
     def get(self, path: str, params=None) -> dict:
         query = urllib.parse.urlencode(params or [], doseq=True)
         url = self.base_url + path + ("?" + query if query else "")
+        if not url.startswith("https://"):
+            raise ValueError(f"refusing non-https URL {url}")
         for attempt in range(self.retries + 1):
             wait = self.min_interval - (time.monotonic() - self._last)
             if wait > 0:
@@ -155,7 +158,7 @@ class KalshiClient:
             ratelimit.acquire()  # the machine-wide budget, shared with other strategies and monitors
             headers = {"Accept": "application/json", **self._auth_headers("GET", path)}
             try:
-                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:  # noqa: S310 -- https only, checked above
                     return json.loads(r.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
                 if e.code == 429:

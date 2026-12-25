@@ -16,14 +16,13 @@ Usage
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-
-from paper_ws import Config, Engine, Quote, leg_cost, log, main as run_main
+from paper_ws import Config, Engine, Quote, leg_cost, log
+from paper_ws import main as run_main
 
 CENT = 0.01
 SUB_CENT = 0.001  # Kalshi's tick in the tails: many basket legs trade below a cent
@@ -54,10 +53,10 @@ class UnwindConfig(Config):
 def unwind_orders(orders: list, results: list, slippage: float) -> list[dict]:
     """Reduce-only IOC orders that leave every leg at the smallest fill."""
     filled = [(Decimal(str(result.get("filled") or 0)), leg_cost(order, result)[1])
-              for order, result in zip(orders, results)]
+              for order, result in zip(orders, results, strict=True)]
     keep = min(qty for qty, _ in filled)
     out = []
-    for order, (qty, paid) in zip(orders, filled):
+    for order, (qty, paid) in zip(orders, filled, strict=True):
         excess = qty - keep  # exact: fills can be fractions of a contract
         if excess <= 0:
             continue
@@ -125,7 +124,7 @@ class UnwindEngine(Engine):
 
     def _held(self, order: dict) -> Decimal:
         """Contracts this pool can still close on the order's side (reduce-only limit)."""
-        return self.broker._closing_quantity(order)
+        return self.broker.closing_quantity(order)
 
     def _extra_tasks(self) -> list:
         return [self.reconcile_loop()] if self.cfg.reconcile_every > 0 else []
@@ -144,7 +143,7 @@ class UnwindEngine(Engine):
         now = time.time()
         recent = {t for t, at in self._sent_trades.items() if now - at < self.cfg.reconcile_after}
         items = list(stranded(self.broker.state().lots, set(self.cfg.hold_trades) | recent))
-        for it, order in zip(items, stranded_orders(items, self.cfg.unwind_slippage)):
+        for it, order in zip(items, stranded_orders(items, self.cfg.unwind_slippage), strict=True):
             n = min(Decimal(order["count"]), Decimal(self._held(order)))
             if n <= 0:
                 continue
@@ -156,7 +155,7 @@ class UnwindEngine(Engine):
                                                  context))[0]
                 sold = result.get("filled", "0")
             except Exception as exc:
-                log.warning("RECONCILE %s refused: %s", it["ticker"], exc)
+                log.warning("RECONCILE %s refused: %s", it["ticker"], exc, exc_info=True)
                 sold = "0"
             self.broker.observe("basket_reconcile", {**context, "ticker": it["ticker"],
                                                      "excess": str(n), "sold": str(sold), "price": order["price"]})
@@ -182,7 +181,7 @@ class UnwindEngine(Engine):
             outcomes = await asyncio.gather(
                 *(self.submit_legs([o], {**context, "repair": "unwind", "attempt": attempt + 1}) for o in pending),
                 return_exceptions=True)
-            for order, outcome in zip(pending, outcomes):
+            for order, outcome in zip(pending, outcomes, strict=True):
                 if isinstance(outcome, Exception):
                     log.warning("UNWIND %s attempt %d refused: %s", order["ticker"], attempt + 1, outcome)
                 elif isinstance(outcome, BaseException):

@@ -3,11 +3,11 @@ import json
 from dataclasses import asdict
 
 import pytest
-
-import trader
 import runner
+import trader
 from czquant import Store
 from czquant.portfolios import details
+
 from tests.test_trader import experiment
 
 

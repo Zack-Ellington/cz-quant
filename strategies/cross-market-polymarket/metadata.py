@@ -8,7 +8,6 @@ from collections.abc import Callable
 from typing import Any
 
 import httpx
-
 from stream_book import QuoteUnavailable
 
 log = logging.getLogger(__name__)

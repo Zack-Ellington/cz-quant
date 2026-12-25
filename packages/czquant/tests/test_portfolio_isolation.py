@@ -6,16 +6,22 @@ Every venue is fake; stores are temporary. No credentials or network are used.
 from decimal import Decimal as D
 
 import pytest
-
 from czquant import Broker, Store
 from czquant.accounting import portfolio_state
-from czquant.accounts import (allocate, close_sub, move_lots, open_sub, register_kalshi,
-                              register_paper, register_polymarket_us)
+from czquant.accounts import (
+    allocate,
+    close_sub,
+    move_lots,
+    open_sub,
+    register_kalshi,
+    register_paper,
+    register_polymarket_us,
+)
 from czquant.monitor import account_pass, polymarket_us_pass
 from czquant.report import compare
 from czquant.store import utc
-from test_virtual_subaccounts import Fills, Kalshi, cash, order
 from test_polymarket_us import FakeUS
+from test_virtual_subaccounts import Fills, Kalshi, cash, order
 
 
 class Pending:
@@ -42,7 +48,7 @@ def account_with_pools(tmp_path, mode='live', amounts=('20', '20')):
         register_kalshi(store, api, 'account', 0, primary=True)
     else:
         register_paper(store, 'account', 'kalshi', '50')
-    for name, amount in zip(('a', 'b'), amounts):
+    for name, amount in zip(('a', 'b'), amounts, strict=True):
         open_sub(store, name, 'account', amount, api=api)
     return store, api
 
@@ -86,7 +92,7 @@ def test_live_allocation_rechecks_cash_without_monitor_dependency(tmp_path):
 
 
 class RebateUS(FakeUS):
-    def activities(self):
+    def activities(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         yield {'type': 'ACTIVITY_TYPE_TAKER_FEE_REBATE', 'accountBalanceChange': {
             'transactionId': 'rebate1', 'amount': {'value': '2'},
             'status': 'ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED',
@@ -190,7 +196,7 @@ def test_move_lots_and_close_leave_no_phantom_equity(tmp_path):
 class PartialClose(Pending):
     takes_broker = True
 
-    def create_order(self, request, broker):
+    def create_order(self, request, broker):  # pyright: ignore[reportIncompatibleMethodOverride]
         broker.fill(request['client_order_id'], '10', '1', '0', 'partial-close', {})
         broker.acknowledge(request['client_order_id'], 'partial-close', {}, '10', False)
         return {'status': 'acknowledged', 'filled': '10'}
@@ -210,7 +216,7 @@ def test_running_broker_observes_retirement(tmp_path):
     store, _ = account_with_pools(tmp_path, 'paper', amounts=('10', '0'))
     broker = Broker(Store(tmp_path), 'a', Fills())
     close_sub(store, 'a')
-    with pytest.raises(ValueError, match='retired|active'):
+    with pytest.raises(ValueError, match=r'retired|active'):
         broker.submit(order(count='1', price='0'))
 
 

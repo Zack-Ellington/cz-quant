@@ -6,20 +6,20 @@ import json
 import logging
 import time
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
 import httpx
 
 from .accounting import portfolio_state, replay, venue_of
+from .book import levels
 from .broker import PRIMARY, Broker, scope
 from .kalshi import Kalshi
-from .book import levels
+from .operator import account_of, active_live, kalshi_cash, kalshi_positions
 from .paper import update_consumed
 from .polymarket import Polymarket, is_polymarket
 from .polymarket_us import PolymarketUS, amount, is_polymarket_us, position_quantity, slug_of
-from .operator import account_of, active_live, kalshi_cash, kalshi_positions
 from .store import Store, decimal, utc
 
 log = logging.getLogger(__name__)
@@ -83,7 +83,7 @@ def fill_time(fill: dict[str, Any]) -> str:
     raw = fill.get("created_time")
     if raw:
         return datetime.fromisoformat(raw.replace("Z", "+00:00")).isoformat(timespec="microseconds")
-    return datetime.fromtimestamp(float(fill["ts"]), timezone.utc).isoformat(timespec="microseconds")
+    return datetime.fromtimestamp(float(fill["ts"]), UTC).isoformat(timespec="microseconds")
 
 
 def account_pass(store: Store, api: Any) -> dict[str, Any]:
@@ -159,7 +159,7 @@ def account_pass(store: Store, api: Any) -> dict[str, Any]:
             if any(p["metadata"]["subaccount"] != PRIMARY for p in live):
                 raise
         for transfer in transfers:
-            at = datetime.fromtimestamp(transfer["created_ts"],timezone.utc).isoformat()
+            at = datetime.fromtimestamp(transfer["created_ts"],UTC).isoformat()
             for p in live:
                 if fill_time({"created_time":at}) < p["created_at"]:
                     continue

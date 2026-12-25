@@ -20,8 +20,10 @@ def test_a_series_with_few_samples_leans_on_the_overall_rate(tmp_path):
                                 "series": {"KXFEW": {"gaps": 1, "reached": 1, "survived": 0},
                                            "KXMANY": {"gaps": 200, "reached": 200, "survived": 20}}}))
     t = gapgate.SurvivalTable.load(str(path))
-    assert 0.7 < t.p("KXFEW")[0] < 0.8  # one miss barely moves it
-    assert t.p("KXMANY")[0] < 0.15  # plenty of evidence: its own rate
+    few, many = t.p("KXFEW")[0], t.p("KXMANY")[0]
+    assert few is not None and many is not None
+    assert 0.7 < few < 0.8  # one miss barely moves it
+    assert many < 0.15  # plenty of evidence: its own rate
     assert t.p("KXNEW") == (0.8, 0)
     assert gapgate.SurvivalTable.load(None).p("KXA") == (None, 0)
 
