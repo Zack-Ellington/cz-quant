@@ -10,6 +10,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: uv run --locked --project tools/czlint czlint
+      - run: uv run --locked czquant strategy --help
   ruff:
     # One repo-wide config (ruff.toml). Inactive projects are listed there in extend-exclude.
     runs-on: ubuntu-latest
@@ -18,6 +19,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uvx ruff@0.17.8 check .
   tests:
+    name: tests (${{ matrix.project == 'reports/cross-market' && 'scripts/cross-market-monitor' || matrix.project }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -25,7 +27,7 @@ jobs:
         project:
           - packages/czquant
           - strategies/_template
-          - scripts/cross-market-monitor
+          - reports/cross-market
           - strategies/kalshi_sum_check
           - strategies/kalshi-sum-check-unwind
           - strategies/kalshi-sum-check-retry

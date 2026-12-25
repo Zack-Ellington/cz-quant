@@ -11,7 +11,7 @@ selecting the pair. Matching names alone does not establish equivalent payouts.
 
 ## Separation of responsibilities
 
-[Pair preprocessing](../../scripts/cross-market-pairs/) discovers markets, matches
+[Pair preprocessing](preparation/) discovers markets, matches
 teams or questions, applies aliases and reviewed overrides, and exports outcome
 mappings. It does not open cash pools or execute orders. The runtime does not
 import these tools, enumerate markets or refresh its selection. It reads metadata
@@ -44,8 +44,8 @@ mapping, execution capabilities and explicit capital operations.
 
 ## Prepare configuration
 
-The runtime interface is `uv run python runner.py --config FILE.yaml` from this
-strategy directory. The file specifies an ID, an existing portfolio ID, mode,
+From the repository root, `uv run --locked czquant strategy cross-market-polymarket --config FILE.yaml`
+invokes this strategy's `runner.py`. The file specifies an ID, an existing portfolio ID, mode,
 one prepared pair, once and parameters. JSON is also accepted. All run options
 can live in the file. Secrets come from exported environment variables; no
 dotenv file is loaded. The root [quickstart](../../README.md#run-a-strategy-cross-market-example)
@@ -84,7 +84,7 @@ Use runner.py --config for both YAML and JSON; once in the config requests a sin
 For YAML inline pairs, quote resolves_at so it remains a string.
 
 Scan diagnostics retain the books used for a selected basket. The independent
-[experiment companion](../../scripts/cross-market-monitor/) reads them without
+[cross-market dashboard](../../reports/cross-market/) reads them without
 making exchange requests. See [Streaming execution quotes](#streaming-execution-quotes)
 for capture timing, freshness evidence and diagnostic limitations.
 
@@ -139,7 +139,7 @@ uv sync --locked --project packages/czquant
 uv sync --locked --project strategies/cross-market-polymarket
 uv run --project packages/czquant czquant portfolios create --config experiments/my-paper-run/portfolio.example.yaml
 uv run --project packages/czquant czquant portfolios list
-uv run --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/runner.py \
+uv run --locked czquant strategy cross-market-polymarket \
   --config experiments/my-paper-run/config.example.yaml
 uv run --project packages/czquant czquant portfolios inspect game-a --events 20
 ```
@@ -367,7 +367,7 @@ are written after the execution attempt, including failed scans. A crash can los
 that diagnostic capture, but order intent and its execution quote context are
 persisted before submission. Full input depth is retained for reproducibility.
 
-The experiment companion reads these scan captures and the existing broker and
+The cross-market dashboard reads these scan captures and the existing broker and
 account-monitor records. It makes no exchange connections and does not recompute
 gaps from reference marks. Generic market collectors remain independent sources
 for valuation and settlement; their marks are not substituted for decision data.
