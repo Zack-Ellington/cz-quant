@@ -20,7 +20,12 @@ def event(name, *, count=2, exclusive=True, status="active"):
 class Clock:
     now = 100.0
 
+    offset = 0.0
+
     def time(self):
+        return self.now + self.offset
+
+    def monotonic(self):
         return self.now
 
     def sleep(self, seconds):
@@ -175,7 +180,8 @@ def test_replay_discards_closed_books_and_requires_payout_evidence(monitor):
     assert all(r.get("msg", {}).get("market_ticker") != "outside" for r in rows(path))
 
 
-def test_catalog_refresh_adds_markets_preserves_settlement_and_records_lifecycle(monitor, monkeypatch):
+@pytest.mark.parametrize("catalog_delay", [0, 3, 3.01])
+def test_catalog_refresh_adds_markets_preserves_settlement_and_records_lifecycle(monitor, monkeypatch, catalog_delay):
     run, path, venue, sockets = monitor
     socket = sockets[0]
     venue.events = [event("A")]
@@ -187,6 +193,7 @@ def test_catalog_refresh_adds_markets_preserves_settlement_and_records_lifecycle
                 if fn is kalshi_collection.discover:
                     venue.events = [event("C")]
                     result = fn(*args)
+                    socket.clock.sleep(catalog_delay)
                     return SimpleNamespace(done=lambda: True, result=lambda: result)
                 return pool.submit(fn, *args)
 
@@ -195,6 +202,11 @@ def test_catalog_refresh_adds_markets_preserves_settlement_and_records_lifecycle
     monkeypatch.setattr(kalshi_collection, "ThreadPoolExecutor", executor)
     run("--refresh-seconds", "3", "--stop", "1970-01-01T00:01:46+00:00")
     records = list(rows(path))
+    if catalog_delay:
+        assert sum(r["kind"] == "catalog" for r in records) == 1
+        assert records[-1] == {"kind": "heartbeat", "at": 106}
+        assert archive_info(path)["complete"]
+        return
     assert [r["msg"] for r in records if r["kind"] == "lifecycle"] == [
         {"market_ticker": t, "event_type": "close_date_updated", "close_ts": 200} for t in ("A0", "C0")]
     assert venue.requests == ["/events/A"]
@@ -224,6 +236,31 @@ def test_invalid_opening_never_publishes_a_complete_archive(monitor, fault):
     with pytest.raises(SystemExit):
         run("--once")
     assert not (path / "universe.json").exists()
+
+
+@pytest.mark.parametrize("offset", [-0.001, -1, 1])
+def test_clock_corrections_keep_order_or_start_a_new_session(monitor, monkeypatch, offset):
+    run, path, _, sockets = monitor
+    first = sockets[0]
+    receive = first.recv
+
+    def adjust(timeout):
+        raw = receive(timeout)
+        if json.loads(raw).get("seq") == 3:
+            first.clock.sleep(0.0001)
+            first.clock.offset = offset
+        return raw
+
+    monkeypatch.setattr(first, "recv", adjust)
+    sockets.append(Socket(first.clock))
+    run("--once", "--retries", "1")
+    if abs(offset) < 0.05:
+        records = list(rows(path / "session-0001"))
+        assert records[-1] == {"kind": "ready", "at": 100.0001}
+        assert not (path / "session-0002").exists()
+    else:
+        assert not (path / "session-0001" / "universe.json").exists()
+        assert archive_info(path / "session-0002")["complete"]
 
 
 def test_gap_retries_in_a_new_session(monitor):

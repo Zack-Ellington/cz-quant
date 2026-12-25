@@ -35,7 +35,8 @@ Use this archive for sampled scenarios. It cannot validate sub-interval
 execution, including a 50 ms age threshold.
 
 With retries enabled, each connection starts a fresh session under
-`CAPTURE`. A disconnect or sequence gap ends that session. Before retrying,
+`CAPTURE`. Receipt times use elapsed monotonic time from a UTC anchor.
+A disconnect, sequence gap or local clock drift over 50 ms ends that session. Before retrying,
 the monitor repeats discovery and obtains new snapshots. Zero retries
 (the default) writes directly to `CAPTURE`. Use a new path on restart.
 The default limits are 10 GiB of raw payload per session and 1 GiB free

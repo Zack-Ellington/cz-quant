@@ -55,13 +55,29 @@ def _writer(archive: Archive) -> Iterator[Callable[[Row], None]]:
             writing.result()
 
 
+def _session_clock() -> Callable[[], float]:
+    epoch = time.time()
+    origin = time.monotonic()
+
+    def read() -> float:
+        elapsed = time.monotonic() - origin
+        at = epoch + elapsed
+        wall = time.time()
+        if wall < at - 0.05 or wall > epoch + (time.monotonic() - origin) + 0.05:
+            raise SequenceGap("local clock changed during capture")
+        return at
+
+    return read
+
+
 def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
              stop: float | None, once: bool) -> None:
     catalog = discover(api, [], stop)
     wanted = active_tickers(catalog["events"])
     if not wanted:
         raise ValueError("no active markets")
-    archive.write({**catalog, "at": time.time()})
+    clock = _session_clock()
+    archive.write({**catalog, "at": clock()})
     with depth_connection(api) as socket, ThreadPoolExecutor(1) as worker, _writer(archive) as append:
         subscription = 0
         subscribed: set[str] = set()
@@ -69,7 +85,7 @@ def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
         ready = False
         sid = seq = lifecycle_sid = None
         pending = None
-        start = time.time()
+        start = clock()
         deadline = start + 180
         refresh_at = start + refresh
         heartbeat = start + 5
@@ -77,7 +93,7 @@ def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
         send_at = start
         socket.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {"channels": ["market_lifecycle_v2"]}}))
         while True:
-            now = time.time()
+            now = clock()
             if stop is not None and now >= stop:
                 if not ready:
                     raise TimeoutError("stop before full coverage")
@@ -114,15 +130,19 @@ def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
                 send_at = now
                 deadline = now + 180
                 refresh_at = now + refresh
-                append({**catalog, "at": time.time()})
-            wait = min(heartbeat, send_at, now + 0.5, stop or float("inf")) - time.time()
+                received = clock()
+                if stop is not None and received >= stop:
+                    append({"at": stop, "kind": "heartbeat"})
+                    return
+                append({**catalog, "at": received})
+            wait = min(heartbeat, send_at, now + 0.5, stop or float("inf")) - clock()
             if wait <= 0:
                 continue
             try:
                 raw = socket.recv(timeout=wait)
             except TimeoutError:
                 continue
-            at = time.time()
+            at = clock()
             if stop is not None and at >= stop:
                 continue
             data = json.loads(raw)
