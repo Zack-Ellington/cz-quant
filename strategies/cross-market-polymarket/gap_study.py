@@ -23,7 +23,7 @@ import csv
 import json
 import sqlite3
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 FILTERS = ("polymarket_quote_behind", "kalshi_just_moved")
@@ -125,7 +125,7 @@ def episodes(pairs: dict[str, list[dict]], rtt: dict[str, float],
             basket = first["basket"] or {}
             kinds = Counter(s["filtered"] or "traded" for s in scans[i:j + 1])
             out.append({
-                "pair": pair, "start": datetime.fromtimestamp(first["t"]).isoformat(timespec="milliseconds"),
+                "pair": pair, "start": datetime.fromtimestamp(first["t"], tz=UTC).isoformat(timespec="milliseconds"),
                 "duration_ms": round((end - first["t"]) * 1000, 1), "scans": j - i + 1,
                 "first": first["filtered"] or "traded", "kinds": dict(kinds),
                 "gap": round(gap(first["legs"]) or 0, 4), "net": basket.get("net"), "sets": basket.get("sets"),
@@ -158,7 +158,8 @@ def pct(values: list[float]) -> str:
     if not values:
         return "n=0"
     v = sorted(values)
-    q = lambda p: v[min(len(v) - 1, int(p * len(v)))]
+    def q(p):
+        return v[min(len(v) - 1, int(p * len(v)))]
     return f"n={len(v)} p50={q(.5):.0f} p90={q(.9):.0f} max={v[-1]:.0f} ms"
 
 

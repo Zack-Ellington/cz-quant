@@ -1,7 +1,7 @@
-from datetime import datetime, timezone
 """Isolated allocations and sequential failure recovery, entirely offline."""
 import json
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from decimal import Decimal as D
 
 import httpx
@@ -10,12 +10,12 @@ from czquant import Store
 from czquant.live import KalshiLive
 from czquant.paper import Paper
 from czquant.polymarket_us import PolymarketUSPaper
+from runner import load_experiment
+from trader import Config, Engine
 
 from experiments import Outcome
 from tests.test_trader import EVENT, FakeKalshi, experiment
-from tests.test_trader_us import FakeUSVenue, LiveKalshi, SLUG
-from trader import Config, Engine
-from runner import load_experiment
+from tests.test_trader_us import SLUG, FakeUSVenue, LiveKalshi
 
 
 class GameKalshi(FakeKalshi):
@@ -37,7 +37,7 @@ class GameUS(FakeUSVenue):
         super().__init__(**kwargs)
         self.event, self.slug = event, slug
 
-    def events(self, **kwargs):
+    def events(self, **kwargs):  # pyright: ignore[reportIncompatibleMethodOverride]
         for row in super().events(**kwargs):
             if row.get("teams"):
                 yield {**row, "slug": self.event}
@@ -85,7 +85,7 @@ def setup(tmp_path, monkeypatch):
             for broker, adapter in ((engine.kalshi_broker, Paper(engine.kalshi, latency=0)),
                                     (engine.poly_broker, PolymarketUSPaper(engine.poly, latency=0))):
                 adapter.mode = "live"
-                adapter.takes_broker = True
+                adapter.takes_broker = True  # pyright: ignore[reportAttributeAccessIssue]
                 broker.adapter = adapter
             store.append("health", {"component": "account", "status": "healthy", "discrepancies": []})
             store.append("health", {"component": "polymarket_us", "status": "healthy", "discrepancies": []})
@@ -99,7 +99,7 @@ def test_two_experiments_trade_only_their_pair_and_keep_separate_cash(setup, mod
     store, create, build = setup
     a, b = build(create("a", mode)), build(create("b", mode))
     if b.experiment.id == "b":
-        b.poly.book_raw = lambda slug: {"marketData": {"marketSlug": slug, "state": "MARKET_STATE_OPEN", "transactTime": datetime.now(timezone.utc).isoformat(),
+        b.poly.book_raw = lambda slug: {"marketData": {"marketSlug": slug, "state": "MARKET_STATE_OPEN", "transactTime": datetime.now(UTC).isoformat(),
             "bids": [{"px": {"value": "0.80"}, "qty": "10"}],
             "offers": [{"px": {"value": "0.82"}, "qty": "10"}]}}
     assert b.scan().apr > a.scan().apr
@@ -204,7 +204,7 @@ def test_complete_basket_limit_cost_must_fit_both_allocations(setup, monkeypatch
 
 @pytest.mark.parametrize("mode", ["paper", "live"])
 def test_known_second_leg_failure_repairs_first_fill(setup, monkeypatch, mode):
-    store, create, build = setup
+    _store, create, build = setup
     engine = build(create(mode=mode))
     def reject(*_):
         response = httpx.Response(400, request=httpx.Request("POST", "https://fixture.invalid/orders"))
@@ -278,7 +278,7 @@ def test_other_experiment_keeps_cash_through_loss_profit_and_pending_order(setup
     a.step()
     for broker in a.brokers.values():
         for lot_id in list(broker.state().lots):
-            broker.settle(lot_id, "0" if broker.venue == "kalshi" else "0", {"fixture": True})
+            broker.settle(lot_id, "0", {"fixture": True})
     assert a.kalshi_broker.available < 50 and a.poly_broker.available > 50
     assert [broker.available for broker in b.brokers.values()] == before
     a.poly_broker.adapter.create_order = lambda order, broker: broker.finish(order["client_order_id"], "unknown", release=False) or {"status": "unknown"}
@@ -429,7 +429,7 @@ def pool_sizing_engine(setup, mode='paper', kalshi_price='.16', us_price='.79', 
         store.append('transaction', {'reason': 'funding', 'cash_delta': str(delta),
                                     'external_delta': str(delta), 'legs': []}, broker.pool_id)
     engine.kalshi.asks = {'BOS': kalshi_price, 'SAC': '.99'}
-    engine.poly.book_raw = lambda slug: {'marketData': {'marketSlug': slug, 'state': 'MARKET_STATE_OPEN', 'transactTime': datetime.now(timezone.utc).isoformat(),
+    engine.poly.book_raw = lambda slug: {'marketData': {'marketSlug': slug, 'state': 'MARKET_STATE_OPEN', 'transactTime': datetime.now(UTC).isoformat(),
         'bids': [{'px': {'value': str(1-D(us_price))}, 'qty': '100'}],
         'offers': [{'px': {'value': str(1-D(us_price)+D('.02'))}, 'qty': '100'}]}}
     return engine
@@ -484,7 +484,7 @@ def test_sizing_subtracts_pending_reservations_and_ignores_other_pools(setup):
 
 def test_sizing_uses_limit_cost_when_depth_crosses_a_price_level(setup):
     engine = pool_sizing_engine(setup, kalshi_price='.10', us_cash='5')
-    engine.poly.book_raw = lambda slug: {'marketData': {'marketSlug': slug, 'state': 'MARKET_STATE_OPEN', 'transactTime': datetime.now(timezone.utc).isoformat(),
+    engine.poly.book_raw = lambda slug: {'marketData': {'marketSlug': slug, 'state': 'MARKET_STATE_OPEN', 'transactTime': datetime.now(UTC).isoformat(),
         'bids': [{'px': {'value': '.80'}, 'qty': '5'}, {'px': {'value': '.20'}, 'qty': '100'}],
         'offers': [{'px': {'value': '.82'}, 'qty': '100'}]}}
     # Seven cost only 2.60 at VWAP but require >5 at the .80 limit. Six fit.
@@ -504,11 +504,11 @@ def test_sizing_aggregates_multiple_legs_on_the_same_venue(setup):
     engine = pool_sizing_engine(setup)
     engine.cfg.require_cross = False
     engine.kalshi.asks = {'BOS': '.4', 'SAC': '.4'}
-    engine.poly.book_raw = lambda slug: {'marketData': {'marketSlug': slug, 'state': 'MARKET_STATE_OPEN', 'transactTime': datetime.now(timezone.utc).isoformat(),
+    engine.poly.book_raw = lambda slug: {'marketData': {'marketSlug': slug, 'state': 'MARKET_STATE_OPEN', 'transactTime': datetime.now(UTC).isoformat(),
         'bids': [{'px': {'value': '.5'}, 'qty': '100'}],
         'offers': [{'px': {'value': '.5'}, 'qty': '100'}]}}
     basket = engine.scan()
-    assert basket is not None and basket.sets == 11  # Twelve reserve 2 × 5.01 > 10.
+    assert basket is not None and basket.sets == 11  # Twelve reserve 2 x 5.01 > 10.
     assert all(leg['venue'] == 'kalshi' for leg in basket.legs)
     assert engine.check_basket(basket) is None
 

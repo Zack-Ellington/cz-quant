@@ -1,18 +1,19 @@
 """Reviewed non-sports pairs: one yes/no question on each venue, one answer bought on each."""
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
+from typing import ClassVar
 
 import pytest
 from czquant import Store
 from czquant.polymarket import Polymarket
-
 from find_pairs import candidates, numbers, words
 from markets import Listing, load_markets, resolve
 from trader import Config, Engine
+
 from experiments import Experiment, Outcome, SelectedPair
 
-END = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+END = (datetime.now(UTC) + timedelta(days=30)).isoformat()
 LISTING = Listing("Fed cut", "KXFED-26DEC-CUT", "fed-cut-december")
 
 EXPERIMENT = Experiment("fed", {"kalshi": "k", "polymarket": "pm"}, "paper", SelectedPair(
@@ -34,8 +35,10 @@ KALSHI_MARKET = {"ticker": "KXFED-26DEC-CUT", "event_ticker": "KXFED-26DEC", "st
 
 def test_resolve_maps_answers_and_inverts():
     pair, why = resolve(LISTING, KALSHI_MARKET, poly_market())
+    assert pair is not None
     assert why == "ok" and pair.tokens == {"yes": "tok-yes", "no": "tok-no"}
     inverted, _ = resolve(Listing("x", "KXFED-26DEC-CUT", "s", invert=True), KALSHI_MARKET, poly_market())
+    assert inverted is not None
     assert inverted.tokens == {"yes": "tok-no", "no": "tok-yes"}
     assert resolve(LISTING, KALSHI_MARKET, poly_market(("A", "B")))[1] == "polymarket_not_yes_no"
     assert resolve(LISTING, {**KALSHI_MARKET, "status": "closed"}, poly_market())[1] == "kalshi_not_trading"
@@ -62,7 +65,7 @@ class FakeKalshi:
         if path.startswith("/series/"):
             return {"series": {"fee_type": "quadratic", "fee_multiplier": 1}}
         if path.startswith("/markets/orderbooks"):
-            return {"orderbooks": [{"ticker": t, **self.raw()} for _, t in params]}
+            return {"orderbooks": [{"ticker": t, **self.raw()} for _, t in params or []]}
         if path.startswith("/markets/"):
             return {"market": KALSHI_MARKET}
         if path.startswith("/events/"):
@@ -137,10 +140,10 @@ def test_finder_requires_the_same_numbers():
 class FakeHttp:
     """Oddpool's documented shapes: bare JSON arrays, paged by offset."""
 
-    SERIES = [{"series_id": "KXFEDDECISION", "exchange": "kalshi", "title": "Fed rate decision", "category": "Economics"},
+    SERIES: ClassVar[list] = [{"series_id": "KXFEDDECISION", "exchange": "kalshi", "title": "Fed rate decision", "category": "Economics"},
               {"series_id": "fed-decision", "exchange": "polymarket", "title": "Fed decision", "category": "Economics"},
               {"series_id": "nba-games", "exchange": "polymarket", "title": "NBA games", "category": "Sports"}]
-    MARKETS = {"KXFEDDECISION": [{"market_id": "KXFED-26DEC-C25", "exchange": "kalshi", "series_id": "KXFEDDECISION",
+    MARKETS: ClassVar[dict] = {"KXFEDDECISION": [{"market_id": "KXFED-26DEC-C25", "exchange": "kalshi", "series_id": "KXFEDDECISION",
                                   "question": "Will the Fed cut rates by 25 bps in December 2026?",
                                   "event_id": "KXFED-26DEC", "event_title": "Fed December", "last_yes_price": "0.6"}],
                "fed-decision": [{"market_id": "0xabc", "exchange": "polymarket", "series_id": "fed-decision",

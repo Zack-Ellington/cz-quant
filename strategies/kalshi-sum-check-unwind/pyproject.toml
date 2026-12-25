@@ -8,6 +8,7 @@ dependencies = [
     "czquant",
     "websockets>=13",
     "cryptography>=42",
+    "httpx>=0.28.1",
 ]
 
 [tool.uv]
@@ -20,13 +21,20 @@ link-mode = "copy"
 czquant = { path = "../../packages/czquant", editable = true }
 
 [dependency-groups]
-dev = ["pytest>=8", "basedpyright>=1.30"]
+dev = [
+    "pytest>=8",
+    "basedpyright>=1.30",
+    "deptry>=0.23",
+]
 
 [tool.basedpyright]
-typeCheckingMode = "basic"
+typeCheckingMode = "standard"
+reportUnusedVariable = "error"
+reportUnusedImport = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
 venvPath = "."
 venv = ".venv"
-exclude = ["tests", ".venv"]
+exclude = [".venv"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

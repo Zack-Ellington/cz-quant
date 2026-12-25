@@ -5,17 +5,17 @@ from __future__ import annotations
 import base64
 import os
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-
-from .http_errors import raise_for_status
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
 from . import ratelimit
+from .http_errors import raise_for_status
 
 # Venues keep an idle connection open for at least 60 s; httpx's default drops it after 5 s,
 # so a rare request (an order) would otherwise pay a new TCP and TLS handshake.
