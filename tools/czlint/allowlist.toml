@@ -12,14 +12,6 @@ added = "2026-12-24"
 
 [[allow]]
 rule = "CZ001"
-path = "strategies/_template"
-count = 1
-reason = "The template is copied, not run, and deliberately has no uv.lock (see .gitignore), so `uv sync --locked` cannot run in CI."
-owner = "Zack-Ellington"
-added = "2026-12-24"
-
-[[allow]]
-rule = "CZ001"
 path = "strategies/wcbb-favorites"
 count = 1
 reason = "Tests pass, but basedpyright reports 19 errors (str vs Decimal arguments). Add to CI once they are fixed."
@@ -67,14 +59,6 @@ owner = "Zack-Ellington"
 added = "2026-12-24"
 
 [[allow]]
-rule = "CZ004"
-path = "strategies/_template"
-count = 2
-reason = "The template has no uv.lock by design (see .gitignore); a copied strategy adds its lock and tests."
-owner = "Zack-Ellington"
-added = "2026-12-24"
-
-[[allow]]
 rule = "CZ009"
 path = "deploy/sum-unwind/ledger_export.py"
 key = "noqa:S608"
@@ -82,6 +66,15 @@ count = 6
 reason = "Only fixed SQL fragments and ? placeholders are interpolated."
 owner = "Zack-Ellington"
 added = "2026-12-24"
+
+[[allow]]
+rule = "CZ009"
+path = "packages/czquant/src/czquant/basket.py"
+key = "noqa:PLW2901"
+count = 1
+reason = "A leg the venue refused is deliberately replaced by a zero fill."
+owner = "Zack-Ellington"
+added = "2026-12-25"
 
 [[allow]]
 rule = "CZ009"
@@ -337,28 +330,10 @@ added = "2026-12-24"
 
 [[allow]]
 rule = "CZ009"
-path = "strategies/kalshi-sum-check-unwind/paper_ws.py"
-key = "noqa:PLW2901"
-count = 1
-reason = "The loop's item is deliberately replaced (a repriced or refused leg) for the rest of the iteration."
-owner = "Zack-Ellington"
-added = "2026-12-24"
-
-[[allow]]
-rule = "CZ009"
 path = "strategies/kalshi-sum-check-unwind/tests/test_unwind.py"
 key = "pyright:reportAttributeAccessIssue"
 count = 1
 reason = "A test sets or reads an attribute on a fake or a library internal that the real type doesn't declare."
-owner = "Zack-Ellington"
-added = "2026-12-24"
-
-[[allow]]
-rule = "CZ009"
-path = "strategies/kalshi-sum-check-unwind/unwind.py"
-key = "noqa:E402"
-count = 1
-reason = "The import follows a sys.path insert or other module-level setup."
 owner = "Zack-Ellington"
 added = "2026-12-24"
 

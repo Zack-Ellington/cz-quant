@@ -6,8 +6,9 @@ from typing import Any
 import paper_ws
 import unwind
 from czquant import Store
+from czquant.basket import leg_cost, trade_pnls, unwind_orders
 from paper_ws import Quote
-from unwind import UnwindConfig, UnwindEngine, unwind_orders
+from unwind import UnwindConfig, UnwindEngine
 
 
 def order(ticker, side, price):
@@ -501,15 +502,15 @@ def test_overlapping_baskets_keep_their_own_results():
               _tx("b", "fill", "-8.63", "MAT", "yes", "17", "0.49"), _tx("b", "fill", "-6.21", "MUK", "yes", "13", "0.46"),
               _tx("b", "fill", "1.65", "MAT", "yes", "-4", "0.43"),
               _tx("a", "settlement", "10", "MAT", "yes", "-10", "1"), _tx("b", "settlement", "17", "MAT", "yes", "-17", "1")]
-    assert paper_ws.trade_pnls(events) == {}  # the losing market is not settled yet
+    assert trade_pnls(events) == {}  # the losing market is not settled yet
     events += [_tx("a", "settlement", "0", "MUK", "yes", "-14", "0"), _tx("b", "settlement", "0", "MUK", "yes", "-13", "0")]
-    assert paper_ws.trade_pnls(events) == {"a": Decimal("0.34"), "b": Decimal("-0.19")}
+    assert trade_pnls(events) == {"a": Decimal("0.34"), "b": Decimal("-0.19")}
 
 
 def test_results_for_no_contracts_and_full_sell_backs():
     events = [_tx("n", "fill", "-17.12", "P", "no", "201", "0.08"), _tx("n", "fill", "13.15", "P", "no", "-201", "0.07"),
               _tx("h", "fill", "-6", "Q", "no", "10", "0.6"), _tx("h", "settlement", "10", "Q", "no", "-10", "1")]
-    assert paper_ws.trade_pnls(events) == {"n": Decimal("-3.97"), "h": Decimal("4")}
+    assert trade_pnls(events) == {"n": Decimal("-3.97"), "h": Decimal("4")}
 
 
 def test_a_complete_basket_that_really_loses_still_halts(tmp_path, monkeypatch):
@@ -701,9 +702,9 @@ def test_live_orders_go_to_kalshi_and_record_exact_costs(tmp_path, monkeypatch):
              "time_in_force": "immediate_or_cancel", "self_trade_prevention_type": "taker_at_cross"}
     result = engine._leg_broker().submit(order, {"trade_id": "t"})
     assert api.sent and result["status"] == "filled" and result["filled"] == "10"
-    assert paper_ws.leg_cost(order, result) == (10.0, 4.0 + 0.1)
+    assert leg_cost(order, result) == (10.0, 4.0 + 0.1)
     no_leg = {**order, "client_order_id": "c2", "side": "ask", "price": "0.70"}
-    assert paper_ws.leg_cost(no_leg, {"execution": {"quantity": "10", "yes_notional": "7", "fee": "0.1"}}) == (10.0, 3.1)
+    assert leg_cost(no_leg, {"execution": {"quantity": "10", "yes_notional": "7", "fee": "0.1"}}) == (10.0, 3.1)
 
 
 def test_dry_run_records_orders_and_sends_nothing(tmp_path, monkeypatch):
@@ -744,7 +745,7 @@ def test_a_live_basket_sends_every_leg_to_kalshi(tmp_path, monkeypatch):
 
 def test_order_prices_use_kalshi_dollar_precision():
     """Kalshi rejected "0.2" (precision -1) on the first live basket, stranding the other leg."""
-    from pricing import price_str
+    from czquant.basket import price_str
     assert [price_str(x) for x in (0.2, 0.77, 0.5, 0.0123, 0.99999, 1 - 0.8)] == ["0.20", "0.77", "0.50", "0.0123", "1.00", "0.20"]
 
 
@@ -794,7 +795,7 @@ def _lot(market, qty, cost, trade="T1", side="yes", trade_side="long", legs=("A"
 def test_stranded_finds_one_sided_legs_per_trade():
     from decimal import Decimal
 
-    from unwind import stranded, stranded_orders
+    from czquant.basket import stranded, stranded_orders
     # Tonight's case: leg A filled 20 at 0.77 (+fee), leg B never filled.
     lots = {"1": _lot("A", 20, 15.648)}
     [it] = stranded(lots)

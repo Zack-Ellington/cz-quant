@@ -1,42 +1,75 @@
 # strategy-template
 
-TODO: describe the strategy. State the market, the edge, and the risks.
+The starting point for every new Kalshi basket strategy. Copy it with
+`scripts/new-strategy.sh <strategy-id>`, then change `detector.py` and `sizing.py`.
+Execution comes from czquant's shared basket engine (`czquant.basket`), so the new
+strategy starts with every fix from the sum-check trader's live runs, and runs the
+shared failure-replay tests (`czquant.replay`) from day one.
 
-## Install
+The template ships a working example, the Kalshi sum check, so it runs end to end.
+Replace the Claim and the rule with your own.
+
+| File | What it is |
+|---|---|
+| `detector.py` | the rule: book state in, opportunity (legs, side, prices) or None out. Backtests import it. |
+| `sizing.py` | per-event cap, pool share, order cap and the APR test |
+| `strategy.py` | config, flags, universe and the engine wiring; override `Engine.repair` for another repair policy |
+| `presets/` | `paper`, `dry-run`, `live` |
+| `idea.yaml` | `idea:` points to the write-up this strategy tests |
+| `tests/` | detector and sizing tests, and `test_replay.py`, which runs every shared incident |
+
+## Claim
+
+*Example (replace):* in a Kalshi event where exactly one outcome wins, the YES legs
+sometimes sum to less than $1 (or the NO legs to less than $(n - 1)) after fees, by more
+than a 5% risk-free return to payout. Buying every leg locks that in.
+
+## How to run
 
 ```bash
 uv sync
-cp .env.example .env
+uv run czquant pool my-strategy-paper --venue kalshi --cash 1000
+export CZQUANT_PORTFOLIO=my-strategy-paper
+uv run python strategy.py --preset paper --event KXEXAMPLE-26DEC31 --duration 60
 ```
 
-Fill in `.env`. Then export the variables into your shell. Do this in each new
-shell, and again after you change `.env`.
+- `--preset paper`: a paper pool; fills against Kalshi's public books.
+- `--preset dry-run`: a live pool; every order is built and recorded, none sent.
+- `--preset live`: real orders. Needs a live pool and `KALSHI_API_KEY_ID` /
+  `KALSHI_PRIVATE_KEY_PATH` exported (see `.env.example`).
 
-```bash
-set -a; source .env; set +a
-```
+The pool's mode must match the preset, or the engine refuses to start. Every config
+field is a flag (`--help` lists them); `--hold-trade <id>` keeps a trade's one-sided legs
+instead of selling them back. A file at `--kill-file` halts new trades.
 
-## Run
+Before pushing: `uv run pytest -q` and `uv run basedpyright` here.
 
-```bash
-uv run strategy
-```
+## How it can fail
 
-The `strategy` command calls `run()` in `src/strategy/runner.py`. The code reads
-configuration from the environment only. It does not read `.env`.
+The shared engine handles these, and `tests/test_replay.py` checks each one:
 
-## Shared execution and comparison
+- **A leg misses or fills less than the others.** The basket keeps its complete sets and
+  sells the rest back at no worse than break-even minus `--unwind-slippage`, up to
+  `--unwind-attempts` tries. What cannot be sold stays open.
+- **A leg is refused (4xx).** It counts as zero filled; the filled legs are sold back.
+- **A send fails unclearly (timeout, 5xx, 429).** The leg may have filled, so the trader
+  stops without selling anything. Check the account monitor before restarting.
+- **A restart with one-sided legs open.** The reconcile loop sells them back every
+  `--reconcile-every` seconds, except trades named with `--hold-trade`.
+- **Stale or silent books.** Entries are refused when the stream lags more than
+  `--max-feed-lag` or a book is older than `--max-book-age`.
+- **A full basket settles at a loss.** The trader halts. Clear the halt in the ledger
+  after review (`halt_cleared` with the halt's record ID); it does not come back.
 
-Follow the [design principles](../../docs/design-principles.md). Every trade
-must go through a broker bound to one venue and cash pool, including paper
-trades, exits, and retries. A cross-venue strategy uses a broker for each venue;
-both write to the shared logging directory. The scaffold is optional, and
-research code must not depend on another strategy's implementation.
+Strategy-specific ways to lose money, which you must write here for your rule:
 
-For the current broker API, add czquant as a local dependency from
-../../packages/czquant. Create a venue cash pool explicitly, then bind its broker in
-your strategy. Pass native Kalshi order fields and arbitrary JSON context.
-Your strategy can use any market reader or execution schedule. Run the market
-and account monitors independently for reporting; your strategy need not
-consume their APIs or health records. See [the Kalshi example](../../docs/services/kalshi-broker.md#paper-execution)
-and [report commands](../../docs/services/reporting.md).
+- *Example:* an event that is not exhaustive (no listed outcome wins) loses every leg.
+  The template trades only events you list with `--event`; check the rules first.
+- *Example:* fees or depth make small gaps unprofitable; `--min-net` and the APR band
+  reject them.
+
+## Adding a failure case
+
+When a live run finds a new failure, add it to `packages/czquant/src/czquant/replay.py`
+as one function with `@incident("YYYY-MM-DD", "one-line story")`. Every strategy built
+from this template then runs it.
