@@ -143,6 +143,11 @@ Record these fields in `config`.
 | `strategy` | Strategy parameters |
 | `execution` | Mapping with `execution_model`, `environment`, `manifest_sha256`, `clock` and all other execution assumptions |
 
+For date-range runs, include `history_session` and `history_version` (1)
+in `execution`. Record the absolute `history_root` separately in `config`.
+The data hash covers the opening evidence and all rows before the exclusive
+stop. The manifest hash also binds the requested bounds and session metadata.
+
 The report compares the entire execution mapping. Earlier ledgers can use
 `event` for universe and record these execution fields plus `interval_ms`,
 `fee_model` and `fill_policy` inside `strategy`. Allocation comparisons also

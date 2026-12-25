@@ -379,23 +379,27 @@ def run(path: Path) -> Path:
     try:
         account.create_pool("trial", "kalshi", str(capital))
         policy = {k: v for k, v in asdict(cfg).items() if k not in {"bankroll", "latency"}}
+        model: dict[str, object]
         if isinstance(source, KalshiUniverse):
             event = "__universe__"
-            policy.update(execution_model="sampled-websocket-v1", interval_ms=info["interval_ms"])
+            model = {"execution_model": "sampled-websocket-v1", "interval_ms": info["interval_ms"]}
             paper = Paper(source, latency=0, fee_schedule=lambda m: source.series[m["series_ticker"]])
         else:
             event = source.event["event_ticker"]
-            policy.update(execution_model="exchange-arrival-v1" if venue else "sampled-rest-v1")
+            model = {"execution_model": "exchange-arrival-v1" if venue else "sampled-rest-v1"}
             paper = Paper(venue or source, latency=0, fee_schedule=lambda _: source.series)
         execution = Broker(account, "trial", paper)
         if any(approvals.values()):
             policy["approvals"] = approvals
-        policy.update(clock=info.get("clock"), environment=info["environment"], manifest_sha256=info["manifest_sha256"],
-                      survival_table=table_digest)
-        config = {"dataset_sha256": info["sha256"], "capital": capital, "latency_ms": latency,
-                  "event": event, "strategy": policy}
+        policy["survival_table"] = table_digest
+        model.update(clock=info.get("clock"), environment=info["environment"], manifest_sha256=info["manifest_sha256"])
+        config = {"dataset_sha256": info["sha256"], "capital": capital, "latency_ms": latency, "strategy": policy}
         if isinstance(source, KalshiUniverse) and "range_start" in info:
-            config.update(history_root=str(dataset), execution={"history_session": info["session"], "history_version": 1})
+            model.update(history_session=info["session"], history_version=1)
+            config.update(universe=event, history_root=str(dataset), execution=model)
+        else:
+            config["event"] = event
+            policy.update(model)
         execution.start(Trial.strategy, revision, config)
         trial = Trial(source, execution, cfg, end, venue, survival, approvals)
         asyncio.run(trial.replay())
