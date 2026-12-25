@@ -1,4 +1,4 @@
-"""One event's public Kalshi REST observations, read live or from monitor captures."""
+"""One event's public Kalshi observations, read live or from monitor captures."""
 
 from __future__ import annotations
 
@@ -7,22 +7,30 @@ import math
 import time
 from collections.abc import Iterator
 from copy import deepcopy
+from decimal import Decimal
 from itertools import batched
 from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import quote
 
 from .basket import Book
+from .book import levels
 from .kalshi import Kalshi
+from .store import decimal
 
 Poll = dict[str, Any]
 
 
-def _poll(api: Kalshi, ticker: str) -> Poll:
+def event_details(api: Kalshi, ticker: str) -> tuple[dict[str, Any], dict[str, Any]]:
     event = api.get(f"/events/{quote(ticker, safe='')}", {"with_nested_markets": "true"})["event"]
     if event["event_ticker"] != ticker:
         raise ValueError("Kalshi returned a different event")
     series = api.get(f"/series/{quote(event['series_ticker'], safe='')}")["series"]
+    return event, series
+
+
+def _poll(api: Kalshi, ticker: str) -> Poll:
+    event, series = event_details(api, ticker)
     members = event.pop("markets")
     markets = {m["ticker"]: {"market": m} for m in members}
     if not markets or len(markets) != len(members):
@@ -38,10 +46,112 @@ def _poll(api: Kalshi, ticker: str) -> Poll:
     return {"v": 1, "at": at, "event": event, "series": series, "markets": markets}
 
 
+class KalshiDepth:
+    """One fixed event subscription. Discard it on a sequence gap or disconnect."""
+
+    def __init__(self, tickers: list[str]):
+        self.wanted = set(tickers)
+        if not self.wanted or len(tickers) != len(self.wanted):
+            raise ValueError("expected distinct market tickers")
+        self.books: dict[str, dict[str, dict[Decimal, Decimal]]] = {}
+        self.sid: int | None = None
+        self.seq: int | None = None
+        self.sent_ms: int | None = None
+
+    @property
+    def ready(self) -> bool:
+        return self.wanted == self.books.keys()
+
+    def apply(self, frame: dict) -> bool:
+        """Apply one ordered frame and return whether it carried a book update."""
+        kind, msg = frame["type"], frame.get("msg", {})
+        if kind not in ("subscribed", "ok", "orderbook_snapshot", "orderbook_delta"):
+            raise ValueError("unexpected order book channel message")
+        sid = frame.get("sid", msg.get("sid"))
+        if type(sid) is not int or self.sid not in (None, sid):
+            raise ValueError("unexpected subscription ID")
+        self.sid = sid
+        seq = frame.get("seq")
+        if seq is not None:
+            if type(seq) is not int or (self.seq is not None and seq != self.seq + 1):
+                raise ValueError("order book sequence gap")
+            self.seq = seq
+        if kind in ("subscribed", "ok"):
+            return False
+        ticker = msg["market_ticker"]
+        if ticker not in self.wanted or seq is None:
+            raise ValueError("unexpected or unsequenced order book")
+        self.sent_ms = frame.get("sending_ts_ms") or msg.get("ts_ms")
+        if kind == "orderbook_snapshot":
+            self.books[ticker] = {side: dict(rows) for side, rows in levels(msg).items()}
+        else:
+            if ticker not in self.books or msg.get("side") not in ("yes", "no"):
+                raise ValueError("delta without snapshot or side")
+            side = self.books[ticker][msg["side"]]
+            price = decimal(msg["price_dollars"]) if "price_dollars" in msg else decimal(msg["price"]) / 100
+            qty = side.get(price, Decimal(0)) + decimal(msg.get("delta_fp", msg.get("delta")))
+            if not 0 <= price <= 1 or qty < 0:
+                raise ValueError("invalid price or negative depth")
+            if qty:
+                side[price] = qty
+            else:
+                side.pop(price, None)
+        return True
+
+    def poll(self, event: dict, series: dict, at: float) -> Poll:
+        """Freeze a complete cross-section with the latest observed metadata."""
+        members = {m["ticker"]: m for m in event["markets"]}
+        if not self.ready or members.keys() != self.wanted or len(members) != len(event["markets"]):
+            raise ValueError("incomplete or changed event membership")
+        markets = {}
+        for ticker, member in members.items():
+            book = self.books[ticker]
+            raw = {f"{side}_dollars": [[f"{p:.4f}", str(q)] for p, q in sorted(rows.items())]
+                   for side, rows in book.items()}
+            market = {**member, "yes_bid_dollars": str(max(book["yes"], default=Decimal(0))),
+                      "yes_ask_dollars": str(1 - max(book["no"], default=Decimal(0)))}
+            markets[ticker] = {"market": market, "received": at,
+                               "book": {"ticker": ticker, "orderbook_fp": raw}}
+        return {"v": 1, "at": at, "event": {k: v for k, v in event.items() if k != "markets"},
+                "series": series, "markets": markets,
+                "stream": {"sid": self.sid, "seq": self.seq, "sent_ms": self.sent_ms}}
+
+    @classmethod
+    def restore(cls, poll: Poll) -> KalshiDepth:
+        """Restore the last applied sequence and book state from a checkpoint."""
+        depth = cls(list(poll["markets"]))
+        header = poll["stream"]
+        depth.sid, depth.seq, depth.sent_ms = header["sid"], header["seq"], header["sent_ms"]
+        if type(depth.sid) is not int or type(depth.seq) is not int:
+            raise ValueError("checkpoint needs subscription and sequence")
+        for ticker, item in poll["markets"].items():
+            depth.books[ticker] = {side: dict(rows) for side, rows in levels(item["book"]).items()}
+        return depth
+
+
 def _read(path: Path) -> Iterator[Poll]:
+    depth = None
+    event, series = {}, {}
     with path.open(encoding="utf-8") as stream:
         for line in stream:
-            yield json.loads(line)
+            row = json.loads(line)
+            if row.get("v") != 1 or "error" in row:
+                raise ValueError("unsupported or interrupted Kalshi recording")
+            if "frame" in row:
+                if depth is None:
+                    raise ValueError("frame before checkpoint")
+                depth.apply(row["frame"])
+                row = depth.poll(event, series, row["at"])
+            elif "stream" in row:
+                checkpoint = KalshiDepth.restore(row)
+                if depth and (checkpoint.books, checkpoint.sid, checkpoint.seq) != (depth.books, depth.sid, depth.seq):
+                    raise ValueError("checkpoint differs from received depth")
+                depth = checkpoint
+                event = {**row["event"], "markets": [item["market"] for item in row["markets"].values()]}
+                series = row["series"]
+            elif depth:
+                raise ValueError("mixed streamed and polled books")
+            yield row
 
 
 class KalshiMarket:
@@ -54,6 +164,13 @@ class KalshiMarket:
         self._next: Poll | None = None
         self._poll: Poll = {}
         self._now = 0.0
+
+    @classmethod
+    def from_poll(cls, row: Poll) -> KalshiMarket:
+        """Open a single complete observation for immediate reading."""
+        market = cls(polls=iter([row]))
+        market.advance()
+        return market
 
     @classmethod
     def current(cls, event_ticker: str, *, api: Kalshi | None = None) -> KalshiMarket:
@@ -153,5 +270,7 @@ class KalshiMarket:
     def snapshot(self, tickers: list[str]) -> dict[str, Book]:
         return {t: Book.from_kalshi(self.book(t), self.received(t)) for t in tickers}
 
-    def lag(self) -> None:
-        """The REST snapshots carry local receipt times only."""
+    def lag(self) -> float | None:
+        """Age of the latest exchange message in seconds, unavailable for REST polls."""
+        sent = self._poll.get("stream", {}).get("sent_ms")
+        return max(0.0, self.now() - sent / 1000) if sent else None
