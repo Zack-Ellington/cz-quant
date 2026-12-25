@@ -44,12 +44,16 @@ strategy:
   min_gap_age: 0.05
 ```
 
-Run from this directory. Use a second config with capital 1000 and a new
-output directory to compare allocations. The command prints the ledger path.
+From the repository root, run two trials on the same recording and window.
+Use capital 1000 and a new output directory in the second config. Each
+command prints the ledger path. Keep other settings identical for the
+[allocation comparison](../../reports/capacity/README.md).
 
 ```sh
-uv run --locked python runner.py --config "$TRIAL_DIR/100.yaml"
-uv run --locked python runner.py --config "$TRIAL_DIR/1000.yaml"
+uv run --locked czquant strategy kalshi-sum-check-unwind --config "$TRIAL_DIR/100.yaml"
+uv run --locked czquant strategy kalshi-sum-check-unwind --config "$TRIAL_DIR/1000.yaml"
+uv run --locked --project reports/capacity python reports/capacity/compare.py \
+  "$TRIAL_DIR/trial-100" "$TRIAL_DIR/trial-1000" --rate 0.05
 ```
 
 Optional `market.start` and `market.stop` accept ISO timestamps with a UTC
@@ -58,7 +62,20 @@ recording with at least two observations. A trial starts flat with only the
 books available at that instant. The trial clock advances through gap timers,
 order arrivals, repair attempts and reconciliation. Settlement requires a
 recorded final payout. An unresolved position remains open. A truncated
-repair prevents trial completion.
+repair prevents trial completion. For chronological evaluation, use the same
+boundary for one window's stop and the next window's start. Keep the later
+window out of parameter selection. Each window starts with fresh capital.
+
+Each config can change the following strategy settings. Fractions are in
+units of one. Time settings are in seconds except `broker.latency_ms`.
+
+| Decision | Settings |
+|---|---|
+| Size and capital reserve | `max_sets`, `max_event_frac`, `reserve_frac` |
+| Entry and freshness | `min_gap_age`, `max_feed_lag`, `min_net`, `risk_free`, `max_apr` |
+| Gap survival | `survival_table`, `min_survival`, `survival_prior`, `miss_loss_frac` |
+| Next entry | `cooldown`, `miss_cooldown` |
+| Repair | `unwind_slippage`, `unwind_delay`, `unwind_attempts`, `reconcile_every`, `reconcile_after` |
 
 - REST trials assume displayed depth persists between polls. They measure
   behavior on samples and cannot resolve brief gaps between them.
