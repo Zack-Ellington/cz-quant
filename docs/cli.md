@@ -38,7 +38,7 @@ mode selection and execution. The cross-market runner resolves `pair_file`
 relative to its config.
 
 To replay a [recorded Kalshi event](services/market-monitor.md#record-and-replay-a-kalshi-event),
-use the [unwind trial config](../strategies/kalshi-sum-check-unwind/README.md#replay-one-recorded-event).
+use the [unwind trial config](../strategies/kalshi-sum-check-unwind/README.md#replay-a-recording).
 This runner accepts only paper replay. It creates a new isolated ledger.
 
 ```bash

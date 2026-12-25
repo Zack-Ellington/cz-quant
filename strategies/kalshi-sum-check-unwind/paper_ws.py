@@ -21,7 +21,7 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
 from czquant import Broker, Store, basket, gapgate
@@ -150,6 +150,16 @@ def reserve_need(equity: float, priority_exposure: float, cfg) -> float:
     settle, because settled cash tops up the reserve before general trades can use it.
     """
     return max(0.0, cfg.reserve_frac * equity - priority_exposure)
+
+
+def settled_no(market: dict) -> bool:
+    """Return whether an omitted outcome has a confirmed zero YES payout."""
+    if market.get("status") not in {"settled", "finalized"} or market.get("result") != "no":
+        return False
+    try:
+        return Decimal(str(market.get("settlement_value_dollars"))) == 0
+    except InvalidOperation:
+        return False
 
 
 def settle_estimate(legs: list, now: float) -> tuple[float | None, str]:
@@ -541,23 +551,20 @@ class Engine:
         held = self.open_events()
         uni, counts = {}, {}
         for ev in events:
-            if not ev.get("mutually_exclusive"):
-                continue
-            legs = [m for m in ev.get("markets") or [] if m.get("status") == "active"]
-            if len(legs) < 2:
+            tk = ev["event_ticker"]
+            members = ev.get("markets") or []
+            legs = [m for m in members if m.get("status") == "active"]
+            basket = (ev.get("mutually_exclusive") and len(legs) >= 2
+                      and all(m.get("status") == "active" or settled_no(m) for m in members))
+            if not basket and tk not in held:
                 continue
             now = self._now()
             cls, why = classify(ev, datetime.fromtimestamp(now, UTC))
             counts[cls] = counts.get(cls, 0) + 1
-            tk = ev["event_ticker"]
             approved = tk in self.approvals["events"] or ev.get("series_ticker") in self.approvals["series"]
             needs_approval = cls == UNKNOWN and why == CANDIDATE_REASON and self.cfg.require_candidate_approval
             excluded = bool(self.cfg.exclude_series) and re.search(self.cfg.exclude_series, ev.get("series_ticker") or "")
-            eligible = cls in self.cfg.classes and (approved or not needs_approval) and not excluded
-            if tk in held and not eligible and tk not in self._warned_reclass:
-                self._warned_reclass.add(tk)
-                self.ledger.write("warning", event=tk, kind="held_event_ineligible", cls=cls,
-                                  detail=f"Held position is no longer eligible: {cls} ({why}). It is kept to settlement.")
+            eligible = basket and cls in self.cfg.classes and (approved or not needs_approval) and not excluded
             if tk not in held:
                 if not eligible:
                     continue
@@ -567,15 +574,20 @@ class Engine:
                 if not (sum_ask <= 1 + self.cfg.band or sum(bids) >= 1 - self.cfg.band):
                     continue
             settle_ts, settle_source = settle_estimate(legs, now)
-            if settle_ts is None:
+            if settle_ts is None or (self.cfg.max_days and (settle_ts - now) / 86400 > self.cfg.max_days):
+                eligible = False
+            if not eligible:
                 if tk not in held:
-                    continue  # payout date unknown: can't hold it to a hurdle
-                settle_ts = now + 86400  # held: keep tracking, assume a day
-            days = (settle_ts - now) / 86400
-            if self.cfg.max_days and days > self.cfg.max_days and tk not in held:
-                continue
+                    continue
+                if tk not in self._warned_reclass:
+                    self._warned_reclass.add(tk)
+                    self.ledger.write("warning", event=tk, kind="held_event_ineligible", cls=cls,
+                                      detail="Entry requirements failed. Monitoring existing exposure only.")
+            else:
+                self._warned_reclass.discard(tk)
             s = series.get(ev.get("series_ticker"), {})
             uni[tk] = {"title": ev.get("title"), "series": ev.get("series_ticker"), "category": ev.get("category"),
+                       "eligible": bool(eligible),
                        "class": cls, "class_reason": why, "settle_ts": settle_ts, "settle_source": settle_source,
                        "numeric": why.startswith("numeric"),
                        "fee_mult": float(s.get("fee_multiplier", 1)),
@@ -616,10 +628,22 @@ class Engine:
             cap = min(cap, self.cash - self.reserved_cash())
         return cap
 
-    def evaluate(self, event, max_capital=None) -> tuple[Quote | None, str]:
+    def _entry_block(self, event: str, quote: Quote | None = None) -> str | None:
         u = self.universe.get(event)
         if not u:
-            return None, "not_in_universe"
+            return "not_in_universe"
+        if u.get("eligible") is not True:
+            return "held_event_ineligible"
+        if u["settle_ts"] <= self._now():
+            return "settle_time_passed"
+        if quote and sorted(leg["ticker"] for leg in quote.legs) != sorted(u["tickers"]):
+            return "membership_changed"
+        return None
+
+    def evaluate(self, event, max_capital=None) -> tuple[Quote | None, str]:
+        if reason := self._entry_block(event):
+            return None, reason
+        u = self.universe[event]
         books = [self.store.book(t) for t in u["tickers"]]
         if any(b is None for b in books):
             return None, "no_book"
@@ -631,9 +655,6 @@ class Engine:
             if mid < 1 - self.cfg.unknown_mid_gap:
                 return None, "likely_non_exhaustive"
         now = self._now()
-        if u["settle_ts"] <= now:
-            # Passed since the last discovery: wait for the next one to re-estimate.
-            return None, "settle_time_passed"
         days = max((u["settle_ts"] - now) / 86400, MIN_DAYS)
         self.counters["evaluations"] += 1
 
@@ -667,6 +688,9 @@ class Engine:
             await self._allocate()
             await asyncio.sleep(max(0.0, self.cfg.min_scan_seconds - (time.monotonic() - started)))
 
+    def _ranked(self) -> list[Quote]:
+        return sorted(self.opps.values(), key=lambda q: (-q.apr, q.event))
+
     async def _allocate(self):
         """Evaluate every changed event, then trade what is allowed, best APR first."""
         dirty, self.dirty = self.dirty, set()
@@ -690,7 +714,7 @@ class Engine:
                 self._opp_gone(ev, why)
             await asyncio.sleep(0)  # let the feed apply waiting messages between evaluations
         if not self.halted:
-            for q in sorted(self.opps.values(), key=lambda q: q.apr, reverse=True):  # highest APR first
+            for q in self._ranked():
                 block = self._risk_block(q.event) or self._gate(q)
                 if block == "too_young":
                     continue  # woken when it is old enough; not a reject
@@ -763,6 +787,8 @@ class Engine:
         c = self.cfg
         if self._outside_window():
             return "outside_window"
+        if reason := self._entry_block(event):
+            return reason
         if self._now() < self.cooldown_until.get(event, 0):
             return "cooldown"
         if event not in self.open_events() and len(self.open_events()) >= c.max_open_events:
@@ -816,6 +842,10 @@ class Engine:
             # are already current, and the paper venue adds `latency` to every order itself,
             # so waiting here as well would charge the delay twice.
             await asyncio.sleep(self.cfg.latency)
+        if reason := self._entry_block(q.event, q):
+            self.opps.pop(q.event, None)
+            self._reject(q.event, reason)
+            return
         tickers = self.universe[q.event]["tickers"]
         if self.feed.mode == "rest_poll":
             # The sweep's books can be ~10 s old and read at different moments; fetch
@@ -859,9 +889,10 @@ class Engine:
     async def send_basket(self, r: Quote, timing: dict, detected: float) -> dict:
         """Send a re-checked basket, classify its legs, repair uneven fills (czquant.basket
         steps). Returns {"trade_id", "outcomes"} or {"trade_id", "refused"}."""
-        if self._outside_window():
-            self._reject(r.event, "outside_window")
-            return {"refused": {"reason": "outside_window"}}
+        reason = "outside_window" if self._outside_window() else self._entry_block(r.event, r)
+        if reason:
+            self._reject(r.event, reason)
+            return {"refused": {"reason": reason}}
         context, orders = self._basket(r)
         trade_id = context["trade_id"]
         return await self._dispatch(r, timing, detected, trade_id, context, orders)

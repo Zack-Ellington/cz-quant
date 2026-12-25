@@ -21,12 +21,28 @@ Every unwind is recorded as a `basket_unwind` observation that lists, per leg, t
 excess contracts and how many were sold. The selling legs are fills on the same
 `trade_id`, so the shared report and dashboard show the unwind's cost in realized P&L.
 
-## Replay one recorded event
+Discovery checks eligibility again for held events. If an event loses approval,
+fails the event filters or lacks a qualifying payout date, the service and
+replay block new baskets until it qualifies again. They continue to track
+existing positions and allow reduce-only repairs and settlement.
+An inactive leg blocks a new basket unless the venue has finalized or
+settled that leg as NO with a zero YES payout.
+
+## Replay a recording
 
 Use a sealed [Kalshi market recording](../../docs/services/market-monitor.md).
 Keep the recording directory or JSONL file and its manifest together outside
 the checkout. Each trial creates a new isolated paper pool and accounting
 ledger. Paths resolve relative to the YAML.
+
+For a multi-event trial, set `market.dataset` to the archive directory
+containing `universe.json`. The same CLI accepts a single event recording.
+All events in one trial compete for the same cash. The strategy ranks
+visible opportunities by descending APR, with event ticker as the tie
+breaker. After each basket it rechecks depth, risk limits, open slots
+and the remaining balance. Recorded payouts release capital for reuse.
+At the cutoff the ledger retains available active books for open holdings
+with their original receipt times. Only actual payouts and fills change cash.
 
 ```yaml
 market:
@@ -47,7 +63,8 @@ strategy:
 From the repository root, run two trials on the same recording and window.
 Use capital 1000 and a new output directory in the second config. Each
 command prints the ledger path. Keep other settings identical for the
-[allocation comparison](../../reports/capacity/README.md).
+[allocation comparison](../../reports/capacity/README.md). To compare strategy
+settings, hold capital constant and add `--rank` to the report command.
 
 ```sh
 uv run --locked czquant strategy kalshi-sum-check-unwind --config "$TRIAL_DIR/100.yaml"
@@ -57,9 +74,10 @@ uv run --locked --project reports/capacity python reports/capacity/compare.py \
 ```
 
 Optional `market.start` and `market.stop` accept ISO timestamps with a UTC
-offset. Start is inclusive. Stop is exclusive. Use boundaries inside the
-recording with at least two observations. A trial starts flat with only the
-books available at that instant. The trial clock advances through gap timers,
+offset. Start is inclusive. Stop is exclusive. A growing or interrupted
+universe archive requires an explicit `market.stop` within its sealed
+coverage. Use a window with at least two observations. A trial starts flat
+with the books available at that instant. The trial clock advances through gap timers,
 order arrivals, repair attempts and reconciliation. Settlement requires a
 recorded final payout. An unresolved position remains open. A truncated
 repair prevents trial completion. For chronological evaluation, use the same
@@ -67,19 +85,26 @@ boundary for one window's stop and the next window's start. Keep the later
 window out of parameter selection. Each window starts with fresh capital.
 
 Each config can change the following strategy settings. Fractions are in
-units of one. Time settings are in seconds except `broker.latency_ms`.
+units of one. Time settings use seconds unless the name specifies days
+or milliseconds.
 
 | Decision | Settings |
 |---|---|
-| Size and capital reserve | `max_sets`, `max_event_frac`, `reserve_frac` |
-| Entry and freshness | `min_gap_age`, `max_feed_lag`, `min_net`, `risk_free`, `max_apr` |
+| Allocation limits | `max_sets`, `max_event_frac`, `max_total_frac`, `max_open_events` |
+| Capital reserve | `reserve_frac`, `reserve_min_apr`, `reserve_max_days` |
+| Entry and freshness | `min_gap_age`, `max_feed_lag`, `min_net`, `risk_free`, `min_apr`, `max_apr`, `max_days` |
 | Gap survival | `survival_table`, `min_survival`, `survival_prior`, `miss_loss_frac` |
 | Next entry | `cooldown`, `miss_cooldown` |
 | Repair | `unwind_slippage`, `unwind_delay`, `unwind_attempts`, `reconcile_every`, `reconcile_after` |
 
-- REST trials assume displayed depth persists between polls. They measure
+- Universe archives use `sampled-websocket-v1`. The broker fills against
+  the last visible depth at arrival, less prior paper consumption. The
+  ledger records the sample interval in milliseconds. Price changes between
+  samples, including cancellations before an order arrives, can be invisible.
+  Treat fill rates and P&L as estimates at the recorded resolution.
+- Single-event REST trials assume displayed depth persists between polls. They measure
   behavior on samples and cannot resolve brief gaps between them.
-- WebSocket trials make decisions in local receipt order. A separate
+- Single-event WebSocket trials make decisions in local receipt order. A separate
   execution reader applies exchange-timed changes through each simulated
   arrival, including changes received later. The manifest must supply
   `offset_ms` (local minus exchange time) and `uncertainty_ms`. A missing or
@@ -89,9 +114,11 @@ units of one. Time settings are in seconds except `broker.latency_ms`.
 
 The ledger records the execution model, source checksums, environment,
 clock evidence and effective settings. All basket legs share one configured
-latency. These single-event trials use paper fees and assume no impact on
-other traders. Candidate approval lists are empty and extra stream confirmation
-is off. To enable expected miss losses, set `strategy.survival_table` to a
+latency. Trials use recorded series fees and assume no impact on other
+traders. Extra stream confirmation is off. Candidate approvals default to
+empty. To include reviewed candidates, supply lists of event and series
+tickers under `strategy.approvals.events` and `strategy.approvals.series`.
+To enable expected miss losses, set `strategy.survival_table` to a
 frozen table built before the trial with matching `min_gap_age`. Its content
 hash is logged. With that table, `strategy.miss_loss_frac` defaults to 0.024.
 

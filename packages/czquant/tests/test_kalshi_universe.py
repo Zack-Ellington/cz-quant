@@ -6,7 +6,7 @@ from decimal import Decimal
 import pytest
 from czquant import Broker, Store, cli
 from czquant.kalshi_universe import KalshiUniverse
-from czquant.monitor import universe_pass
+from czquant.monitor import record_trial_marks, universe_pass
 from czquant.paper import Paper
 
 
@@ -58,6 +58,23 @@ def test_observed_payouts_settle_each_held_lot_once_without_copying_depth(tmp_pa
         assert broker.state().cash == Decimal("5.16")
         assert len(store.events(kinds=("market",))) == 2
         assert not store.events(kinds=("snapshot",))
+
+
+def test_cutoff_references_use_only_held_books_known_at_the_deadline(tmp_path):
+    market = universe(stop=datetime.fromtimestamp(103, UTC))
+    assert market.advance()
+    with closing(Store(tmp_path, effective_time=market.now)) as store:
+        store.create_pool("p", "kalshi", "5")
+        broker = Broker(store, "p", Paper(market, latency=0, fee_schedule=lambda _: {}))
+        broker.submit({"ticker": "A", "count": "1", "side": "bid", "price": "0.40",
+                       "time_in_force": "immediate_or_cancel"})
+        market.advance_to(103)
+        record_trial_marks(broker, market)
+        marks = [e for e in store.events(kinds=("market",)) if e["data"].get("source") == "trial_close"]
+        assert len(marks) == 1 and marks[0]["effective_at"] == store.timestamp()
+        data = marks[0]["data"]
+        assert data["ticker"] == "A" and data["received"] == 102 and data["market"]["status"] == "active"
+        assert data["book"]["orderbook_fp"]["no_dollars"] == [["0.60", "1"]]
 
 
 def test_marks_stays_separate_from_public_depth(tmp_path, monkeypatch):
