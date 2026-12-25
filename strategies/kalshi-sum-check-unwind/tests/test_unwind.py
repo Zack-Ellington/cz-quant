@@ -668,11 +668,15 @@ def test_a_gap_that_dies_young_is_never_ordered(tmp_path, monkeypatch):
     assert sent == []
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Sizing skips profitable quantities inside a price level")
-def test_rounded_fees_can_make_a_smaller_basket_clear_the_hurdle():
-    books = [Book([], [(price, 28)]) for price in (0.12, 0.86)]
-    selected, _ = paper_ws.best_quote("E", ["A", "B"], books, "quadratic", 1, 30, 0.05, 500, 200, 0.10)
+@pytest.mark.parametrize(("side", "contract"), [("long", "YES"), ("short", "NO")])
+def test_rounded_fees_can_make_a_smaller_basket_clear_the_hurdle(side, contract):
+    books = [Book([], [(price, 28)]) if side == "long" else Book([(1 - price, 28)], [])
+             for price in (0.12, 0.86)]
+    selected, _ = paper_ws.best_quote("E", ["A", "B"], books, 1, 30, 0.05, 500, 200, 0.10)
     assert selected is not None and selected.sets == 27 and selected.net == 0.11
+    assert selected.side == side and selected.gross == 0.54
+    assert [leg["contract"] for leg in selected.legs] == [contract, contract]
+    assert all(leg["qty"] == 27 and "side" not in leg for leg in selected.legs)
 
 
 def test_repriced_basket_must_still_cover_expected_miss_losses(tmp_path, monkeypatch):
@@ -689,7 +693,8 @@ def test_repriced_basket_must_still_cover_expected_miss_losses(tmp_path, monkeyp
     asyncio.run(engine._allocate())
     assert not sent and not engine.broker.orders()
     reject = next(e["data"] for e in store.events() if e["data"].get("kind") == "reject")
-    assert (reject["reason"], reject["net"], reject["capital"]) == ("negative_after_misses", 0.22, 99.78)
+    assert reject["reason"] == "negative_after_misses"
+    assert (reject["sets"], reject["net"], reject["capital"]) == (99, 0.225, 98.775)
 
 
 @pytest.mark.parametrize(("cash", "expected_orders"), [(100, 2), (20, 0)])
