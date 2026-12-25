@@ -25,7 +25,7 @@ jobs:
         project:
           - packages/czquant
           - strategies/_template
-          - scripts/cross-market-monitor
+          - reports/cross-market
           - strategies/kalshi_sum_check
           - strategies/kalshi-sum-check-unwind
           - strategies/kalshi-sum-check-retry

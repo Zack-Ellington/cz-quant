@@ -1,7 +1,7 @@
 # strategy-template
 
 The starting point for every new Kalshi basket strategy. Copy it with
-`scripts/new-strategy.sh <strategy-id>`, then change `detector.py` and `sizing.py`.
+`strategies/new-strategy.sh <strategy-id>`, then change `detector.py` and `sizing.py`.
 Execution comes from czquant's shared basket engine (`czquant.basket`), so the new
 strategy starts with every fix from the sum-check trader's live runs, and runs the
 shared failure-replay tests (`czquant.replay`) from day one.

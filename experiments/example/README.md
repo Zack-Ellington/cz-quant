@@ -15,7 +15,7 @@ From the repository root, after exporting .env as described in the
 uv sync --locked --project packages/czquant
 uv sync --locked --project strategies/cross-market-polymarket
 cp -R experiments/example experiments/my-paper-run
-uv run --project strategies/cross-market-polymarket python scripts/cross-market-pairs/prepare.py \
+uv run --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/prepare.py \
   --venue polymarket-us --leagues nba --out experiments/my-paper-run/candidates.json
 ```
 
