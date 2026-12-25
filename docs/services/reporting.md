@@ -11,6 +11,10 @@ Strategies record executions and optional diagnostics; they do not host
 reporting views or maintain parallel performance ledgers. Reports and dashboards
 continue to work after a strategy stops or its source is removed.
 
+For isolated replay runs, the [capacity report](../../reports/capacity/README.md)
+compares allocations or ranks strategies at equal capital from completed paper
+ledgers. It requires closed positions to measure net trading profit.
+
 Use the [shared setup](../../README.md#shared-services) and run commands from
 packages/czquant. Choose the same STRATEGY_RUNS_DIR that execution and monitors
 write. The report's opening time must follow creation of every pool being compared;
