@@ -2,6 +2,7 @@ import json
 import sys
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from czquant.cli import main
@@ -14,6 +15,8 @@ class Public:
     def __init__(self, *, authenticated=False):
         assert not authenticated
         self.quantity = 0
+        self.http = SimpleNamespace(close=lambda: None)
+        self.base = "https://external-api.kalshi.com/trade-api/v2"
 
     def get(self, path, params=None):
         if path == "/events/E":
@@ -30,19 +33,17 @@ class Public:
 
 def collect(tmp_path, monkeypatch, venue=Public):
     path = tmp_path / "polls.jsonl"
-    monkeypatch.setattr("czquant.monitor.Kalshi", venue)
-    monkeypatch.setattr("czquant.monitor.time.sleep", lambda _: None)
+    monkeypatch.setattr("czquant.kalshi_recording.Kalshi", venue)
+    monkeypatch.setattr("czquant.kalshi_recording.time.sleep", lambda _: None)
     monkeypatch.setattr(sys, "argv", ["czquant", "--runs-dir", str(tmp_path / "ledger"),
                                      "monitor", "market", "--event", "E", "--record", str(path), "--samples", "2"])
     main()
     return path
 
 
-def test_monitor_uses_one_batch_for_recording_and_accounting(tmp_path, monkeypatch):
+def test_monitor_records_public_batches_without_ledger(tmp_path, monkeypatch):
     path = collect(tmp_path, monkeypatch)
-    store = Store(tmp_path / "ledger")
-    assert len(store.events(kinds=("market",))) == 4
-    assert all(row["data"]["status"] == "healthy" for row in store.events(kinds=("health",)))
+    assert not (tmp_path / "ledger").exists()
     tape = KalshiMarket.replay(path)
     for qty in (1, 2):
         assert tape.advance()
@@ -59,7 +60,6 @@ def test_monitor_uses_one_batch_for_recording_and_accounting(tmp_path, monkeypat
     with pytest.raises(SystemExit):
         main()
     assert path.read_bytes() == original
-    store.close()
 
 
 def test_deadline_between_receipts_and_offline_marking(tmp_path, monkeypatch):
@@ -69,6 +69,9 @@ def test_deadline_between_receipts_and_offline_marking(tmp_path, monkeypatch):
         row["at"] = at
         for item in row["markets"].values():
             item["received"] = at
+    path = tmp_path / "legacy.jsonl"
+    for row in rows:
+        row.pop("_capture")
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     monkeypatch.setattr("czquant.kalshi_market.Kalshi", lambda **kwargs: pytest.fail("network access"))
     tape = KalshiMarket.replay(path)
@@ -89,7 +92,7 @@ def test_deadline_between_receipts_and_offline_marking(tmp_path, monkeypatch):
     assert tape.now() == 101 and tape.next_at() is None
 
 
-def test_incomplete_poll_degrades_monitor_and_breaks_playback(tmp_path, monkeypatch):
+def test_incomplete_poll_aborts_recording_and_breaks_playback(tmp_path, monkeypatch):
     class Missing(Public):
         def get(self, path, params=None):
             if path == "/markets":
@@ -98,14 +101,11 @@ def test_incomplete_poll_degrades_monitor_and_breaks_playback(tmp_path, monkeypa
                 return {"orderbooks": []}
             return super().get(path, params)
 
-    path = collect(tmp_path, monkeypatch, Missing)
-    store = Store(tmp_path / "ledger")
-    assert [e["data"]["status"] for e in store.events(kinds=("health",))] == ["healthy", "degraded"]
-    tape = KalshiMarket.replay(path)
-    assert tape.advance()
+    with pytest.raises(ValueError):
+        collect(tmp_path, monkeypatch, Missing)
     with pytest.raises(ValueError, match="interrupted"):
-        tape.advance()
-    store.close()
+        KalshiMarket.replay(tmp_path / "polls.jsonl").advance()
+    assert not (tmp_path / "ledger").exists()
 
 
 @pytest.mark.parametrize("args", [["market", "--event", "E"], ["account", "--event", "E", "--record", "F"],

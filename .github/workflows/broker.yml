@@ -10,6 +10,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: uv run --locked --project tools/czlint czlint
+      - run: uv run --locked czquant strategy --help
   ruff:
     # One repo-wide config (ruff.toml). Inactive projects are listed there in extend-exclude.
     runs-on: ubuntu-latest
@@ -31,6 +32,7 @@ jobs:
           - strategies/kalshi-sum-check-unwind
           - strategies/kalshi-sum-check-retry
           - research/draftkings
+          - reports/capacity
           - tools/czlint
           - strategies/cross-market-polymarket
           - strategies/2026-midterm-prediction-arbitrage
@@ -47,7 +49,7 @@ jobs:
       - run: uv run pytest -q
       - run: uv run basedpyright
       - name: deptry (active projects)
-        if: contains(fromJSON('["packages/czquant", "strategies/kalshi-sum-check-unwind", "strategies/cross-market-polymarket"]'), matrix.project)
+        if: contains(fromJSON('["packages/czquant", "strategies/kalshi-sum-check-unwind", "strategies/cross-market-polymarket", "reports/capacity"]'), matrix.project)
         run: uv run deptry .
       - name: import-linter (czquant)
         if: matrix.project == 'packages/czquant'
