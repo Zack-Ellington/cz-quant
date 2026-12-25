@@ -319,6 +319,143 @@ def trade_pnls(events: list) -> dict[str, Decimal]:
             if all(m in value for m, q in net.get(tid, {}).items() if q)}
 
 
+# --------------------------------------------------------------------------- shared execution steps
+# Used by BasketEngine and by strategies with their own loop (the sum check's async engine).
+# Log lines and record shapes are the ones the hourly check and reports read: keep them.
+
+def classify(orders: list, results: list) -> tuple[list, list, BaseException | None]:
+    """Each leg's outcome. A definite 4xx counts as zero filled (rejected); any other error
+    is the basket's failure (it may have filled); None means the leg was never sent.
+    Returns (results with refusals normalized, outcomes, first failure)."""
+    results = list(results)
+    outcomes, failure = [], None
+    for i, (order, result) in enumerate(zip(orders, results, strict=True)):
+        if definitely_rejected(result):
+            results[i] = result = {  # noqa: PLW2901 -- the refused leg becomes a zero fill
+                "client_order_id": order["client_order_id"], "status": "rejected", "filled": "0",
+                "error": f"{type(result).__name__}: {result}"[:200]}
+        if isinstance(result, BaseException):
+            failure = failure or result
+            outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "error",
+                             "error": f"{type(result).__name__}: {result}"[:200]})
+        elif result is None:
+            outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "not_sent"})
+        else:
+            outcomes.append({"ticker": order["ticker"], "filled": result.get("filled", "0"), "status": result["status"],
+                             **({"error": result["error"]} if "error" in result else {})})
+    return results, outcomes, failure
+
+
+Submit = Callable[[list, dict], Any]  # async (orders, context) -> results in order
+
+
+async def unwind(orders: list, results: list, context: dict, *, slippage: float, attempts: int, delay: float,
+                 held: Callable[[dict], Decimal], submit: Submit, logger: logging.Logger = log) -> dict:
+    """Sell every leg back to the smallest fill: up to `attempts` tries, `delay` seconds apart
+    (an async sleep: the event loop keeps running). Never asks for more than is held.
+    Returns the `basket_unwind` record's fields plus `planned` and `sold` per ticker."""
+    import asyncio
+    legs = {o["ticker"]: o for o in unwind_orders(orders, results, slippage)}
+    planned = {t: Decimal(o["count"]) for t, o in legs.items()}
+    sold = dict.fromkeys(planned, Decimal(0))
+    for attempt in range(attempts):
+        pending = []
+        for t, order in legs.items():
+            left = planned[t] - sold[t]
+            n = min(left, Decimal(held(order)))
+            if n < left:
+                logger.warning("UNWIND %s %s: %s left to sell, %s held", t, order["side"], left, n)
+            if n > 0:
+                pending.append({**order, "count": count_str(n), "client_order_id": str(uuid.uuid4())})
+        if not pending:
+            break
+        if attempt:
+            await asyncio.sleep(delay)
+        # One refused leg must neither stop the trader nor hide what the others sold.
+        outcomes = await asyncio.gather(
+            *(submit([o], {**context, "repair": "unwind", "attempt": attempt + 1}) for o in pending),
+            return_exceptions=True)
+        for order, outcome in zip(pending, outcomes, strict=True):
+            if isinstance(outcome, Exception):
+                logger.warning("UNWIND %s attempt %d refused: %s", order["ticker"], attempt + 1, outcome)
+            elif isinstance(outcome, BaseException):
+                raise outcome
+            else:
+                sold[order["ticker"]] += Decimal(str(outcome[0].get("filled") or 0))
+    return {"complete": all(sold[t] >= n for t, n in planned.items()),
+            "legs": [{"ticker": t, "excess": float(n), "sold": float(sold[t])} for t, n in planned.items()],
+            "planned": planned, "sold": sold}
+
+
+async def reconcile_lots(lots: dict, hold: set, *, slippage: float, held: Callable[[dict], Decimal], submit: Submit,
+                         observe: Callable[[str, dict], Any], logger: logging.Logger = log) -> list[dict]:
+    """Sell back one-sided legs found in the pool's lots, except trades in `hold`.
+    Each attempt is recorded as `basket_reconcile`; a refusal is logged, never raised."""
+    done = []
+    items = list(stranded(lots, hold))
+    for it, order in zip(items, stranded_orders(items, slippage), strict=True):
+        n = min(Decimal(order["count"]), Decimal(held(order)))
+        if n <= 0:
+            continue
+        context = {"trade_id": it["trade_id"], "event": it["event"], "repair": "reconcile"}
+        logger.warning("RECONCILE %s %s: %s one-sided (entry %.4f); selling back at %s",
+                       it["trade_id"], it["ticker"], n, it["entry"], order["price"])
+        try:
+            result = (await submit([{**order, "count": count_str(n), "client_order_id": str(uuid.uuid4())}], context))[0]
+            sold = result.get("filled", "0")
+        except Exception as exc:
+            logger.warning("RECONCILE %s refused: %s", it["ticker"], exc, exc_info=True)
+            sold = "0"
+        record = {**context, "ticker": it["ticker"], "excess": str(n), "sold": str(sold), "price": order["price"]}
+        observe("basket_reconcile", record)
+        done.append(record)
+    return done
+
+
+def ledger_verdicts(events: list, observe: Callable[[str, dict], Any], halt: Callable[[str], Any]) -> str | None:
+    """Halts and settled-trade verdicts from a pool's active events.
+
+    Returns the reason of the newest halt not cleared (None if none). Each settled trade is
+    reported once as `basket_settled`, judged with the basket's own context (manual and
+    reconcile sales carry only the trade ID); a loss halts unless the basket was partial
+    (a partial basket's loss is directional exposure, not evidence against the payoff).
+    A trade with no recorded basket legs ("unknown", e.g. a manual trade) halts on a loss.
+    Judged once: a reviewed and cleared halt must not return on every restart."""
+    cleared = {e["data"].get("halt_id") for e in events
+               if e["type"] == "observation" and e["data"].get("kind") == "halt_cleared"}
+    reported = {e["data"]["trade_id"] for e in events
+                if e["type"] == "observation" and e["data"].get("kind") == "basket_settled"}
+    halted = None
+    contexts: dict[str, dict] = {}
+    quantities: dict[str, dict] = {}
+    for event in events:
+        d = event["data"]
+        if event["type"] == "observation" and d.get("kind") == "halt" and event["record_id"] not in cleared:
+            halted = d["reason"]
+        context = d.get("context", {})
+        tid = context.get("trade_id")
+        if event["type"] == "transaction" and tid:
+            if "intended_legs" in context or tid not in contexts:
+                contexts[tid] = context
+            for leg in d.get("legs", []):
+                if d["reason"] == "fill" and Decimal(leg["quantity_delta"]) > 0:
+                    key = (leg["market"], leg["side"])
+                    filled = quantities.setdefault(tid, {})
+                    filled[key] = filled.get(key, Decimal(0)) + Decimal(leg["quantity_delta"])
+    for tid, pnl in trade_pnls(events).items():
+        context = contexts[tid]
+        intended = {(leg["ticker"], leg["contract"].lower()): Decimal(str(leg["qty"]))
+                    for leg in context.get("intended_legs", [])}
+        status = ("complete" if quantities.get(tid) == intended else "partial") if intended else "unknown"
+        if tid not in reported:
+            observe("basket_settled", {"trade_id": tid, "net_pnl": str(pnl), "fill_status": status, "context": context,
+                                       "filled_legs": [{"ticker": ticker, "side": side, "quantity": str(qty)}
+                                                       for (ticker, side), qty in quantities.get(tid, {}).items()]})
+        if tid not in reported and pnl < Decimal("-0.005") and status != "partial":
+            halt(f"settled trade {tid} lost ${-pnl:.2f}")
+    return halted
+
+
 # --------------------------------------------------------------------------- engine
 
 @dataclass
@@ -426,44 +563,9 @@ class BasketEngine:
             p["legs"].append({"ticker": lot["market"], "quantity": float(lot["quantity"])})
         events = active_events(self.store.events(self.broker.pool_id, kinds=("transaction", "observation", "correction"),
                                                  observations=("halt", "halt_cleared", "basket_settled")))
-        cleared = {e["data"].get("halt_id") for e in events
-                   if e["type"] == "observation" and e["data"].get("kind") == "halt_cleared"}
-        reported = {e["data"]["trade_id"] for e in events
-                    if e["type"] == "observation" and e["data"].get("kind") == "basket_settled"}
-        contexts: dict[str, dict] = {}
-        filled: dict[str, dict] = {}
-        halted = None
-        for event in events:
-            d = event["data"]
-            if event["type"] == "observation" and d.get("kind") == "halt" and event["record_id"] not in cleared:
-                halted = d["reason"]
-            context = d.get("context", {})
-            tid = context.get("trade_id")
-            if event["type"] == "transaction" and tid:
-                # The basket's own context, not a later sell-back's: manual and reconcile
-                # sales carry only the trade ID.
-                if "intended_legs" in context or tid not in contexts:
-                    contexts[tid] = context
-                for leg in d.get("legs", []):
-                    if d["reason"] == "fill" and Decimal(leg["quantity_delta"]) > 0:
-                        key = (leg["market"], leg["side"])
-                        f = filled.setdefault(tid, {})
-                        f[key] = f.get(key, Decimal(0)) + Decimal(leg["quantity_delta"])
-        self.halted = halted
-        for tid, pnl in trade_pnls(events).items():
-            if tid in reported:
-                continue  # judged once: a reviewed and cleared halt must not return on restart
-            context = contexts.get(tid, {})
-            intended = {(leg["ticker"], _contract(leg, context)): Decimal(str(leg["qty"]))
-                        for leg in context.get("intended_legs", [])}
-            status = ("complete" if filled.get(tid) == intended else "partial") if intended else "unknown"
-            self.broker.observe("basket_settled", {"trade_id": tid, "net_pnl": str(pnl), "fill_status": status,
-                                                   "context": context})
-            # A partial basket is directional; its loss is an execution outcome, not
-            # evidence against the basket's payoff. A trade that was never a basket
-            # (manual) is not the strategy's to judge.
-            if pnl < Decimal("-0.005") and status == "complete":
-                self.halt(f"settled trade {tid} lost ${-pnl:.2f}")
+        halted = ledger_verdicts(events, self.broker.observe, self.halt)
+        if halted:
+            self.halted = halted
 
     def halt(self, reason: str) -> None:
         if not self.halted:
@@ -591,19 +693,7 @@ class BasketEngine:
                 self.cooldown_until[q.event] = self.clock() + self.cfg.cooldown
                 return {"trade_id": trade_id, "refused": refused}
             results = self._parallel(lambda o: self._thread_broker().send_recorded(o), orders)
-        outcomes, failure = [], None
-        for i, (order, result) in enumerate(zip(orders, results, strict=True)):
-            if definitely_rejected(result):
-                results[i] = result = {  # noqa: PLW2901 -- the refused leg becomes a zero fill
-                                       "client_order_id": order["client_order_id"], "status": "rejected",
-                                       "filled": "0", "error": f"{type(result).__name__}: {result}"[:200]}
-            if isinstance(result, BaseException):
-                failure = failure or result
-                outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "error",
-                                 "error": f"{type(result).__name__}: {result}"[:200]})
-            else:
-                outcomes.append({"ticker": order["ticker"], "filled": str(result.get("filled") or "0"),
-                                 "status": result.get("status"), **({"error": result["error"]} if "error" in result else {})})
+        results, outcomes, failure = classify(orders, results)
         self.broker.observe("basket_execution", {"context": context, "outcomes": outcomes})
         if failure is not None:
             self.resume()
@@ -618,54 +708,32 @@ class BasketEngine:
         self.episodes.pop(q.event, None)
         return {"trade_id": trade_id, "outcomes": outcomes}
 
+    async def _submit(self, orders: list, context: dict) -> list:
+        """Orders sent concurrently, each through its leg thread's broker; an error is raised."""
+        import asyncio
+        out = await asyncio.to_thread(self._parallel, lambda o: self._thread_broker().submit(o, context), orders)
+        for item in out:
+            if isinstance(item, BaseException):
+                raise item
+        return out
+
     def repair(self, q: Quote, context: dict, orders: list, results: list) -> None:
         """Default repair policy: keep complete sets, sell every contract above them."""
-        legs = {o["ticker"]: o for o in unwind_orders(orders, results, self.cfg.unwind_slippage)}
-        planned = {t: Decimal(o["count"]) for t, o in legs.items()}
-        sold = dict.fromkeys(planned, Decimal(0))
-        for attempt in range(self.cfg.unwind_attempts):
-            pending = []
-            for t, order in legs.items():
-                left = planned[t] - sold[t]
-                n = min(left, self.held(order))  # never sell more than the pool holds
-                if n > 0:
-                    pending.append({**order, "count": count_str(n), "client_order_id": str(uuid.uuid4())})
-            if not pending:
-                break
-            if attempt:
-                time.sleep(self.cfg.unwind_delay)
-            ctx = {**context, "repair": "unwind", "attempt": attempt + 1}
-            outcomes = self._parallel(lambda o, ctx=ctx: self._thread_broker().submit(o, ctx), pending)
-            for order, outcome in zip(pending, outcomes, strict=True):
-                if isinstance(outcome, Exception):
-                    log.warning("UNWIND %s attempt %d refused: %s", order["ticker"], attempt + 1, outcome)
-                else:
-                    sold[order["ticker"]] += Decimal(str(outcome.get("filled") or 0))
-        self.broker.observe("basket_unwind", {"context": context,
-            "complete": all(sold[t] >= n for t, n in planned.items()),
-            "legs": [{"ticker": t, "excess": str(n), "sold": str(sold[t])} for t, n in planned.items()]})
+        import asyncio
+        record = asyncio.run(unwind(orders, results, context, slippage=self.cfg.unwind_slippage,
+                                    attempts=self.cfg.unwind_attempts, delay=self.cfg.unwind_delay,
+                                    held=self.held, submit=self._submit))
+        self.broker.observe("basket_unwind", {"context": context, "complete": record["complete"], "legs": record["legs"]})
 
     def reconcile(self) -> list[dict]:
         """Sell back one-sided legs the per-basket repair never saw (held across a restart,
         or left by an error mid-basket). Trades in `hold_trades` and recent ones are left."""
+        import asyncio
         now = self.clock()
         recent = {t for t, at in self.sent_trades.items() if now - at < self.cfg.reconcile_after}
-        items = stranded(self.broker.state().lots, set(self.cfg.hold_trades) | recent)
-        done = []
-        for it, order in zip(items, stranded_orders(items, self.cfg.unwind_slippage), strict=True):
-            n = min(Decimal(order["count"]), self.held(order))
-            if n <= 0:
-                continue
-            context = {"trade_id": it["trade_id"], "event": it["event"], "repair": "reconcile"}
-            try:
-                result = self.broker.submit({**order, "count": count_str(n), "client_order_id": str(uuid.uuid4())}, context)
-                sold = str(result.get("filled", "0"))
-            except Exception as exc:
-                log.warning("RECONCILE %s refused: %s", it["ticker"], exc, exc_info=True)
-                sold = "0"
-            record = {**context, "ticker": it["ticker"], "excess": str(n), "sold": sold, "price": order["price"]}
-            self.broker.observe("basket_reconcile", record)
-            done.append(record)
+        done = asyncio.run(reconcile_lots(self.broker.state().lots, set(self.cfg.hold_trades) | recent,
+                                          slippage=self.cfg.unwind_slippage, held=self.held,
+                                          submit=self._submit, observe=self.broker.observe))
         if done:
             self.resume()
         return done

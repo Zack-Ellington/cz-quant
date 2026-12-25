@@ -330,28 +330,10 @@ added = "2026-12-24"
 
 [[allow]]
 rule = "CZ009"
-path = "strategies/kalshi-sum-check-unwind/paper_ws.py"
-key = "noqa:PLW2901"
-count = 1
-reason = "The loop's item is deliberately replaced (a repriced or refused leg) for the rest of the iteration."
-owner = "Zack-Ellington"
-added = "2026-12-24"
-
-[[allow]]
-rule = "CZ009"
 path = "strategies/kalshi-sum-check-unwind/tests/test_unwind.py"
 key = "pyright:reportAttributeAccessIssue"
 count = 1
 reason = "A test sets or reads an attribute on a fake or a library internal that the real type doesn't declare."
-owner = "Zack-Ellington"
-added = "2026-12-24"
-
-[[allow]]
-rule = "CZ009"
-path = "strategies/kalshi-sum-check-unwind/unwind.py"
-key = "noqa:E402"
-count = 1
-reason = "The import follows a sys.path insert or other module-level setup."
 owner = "Zack-Ellington"
 added = "2026-12-24"
 
