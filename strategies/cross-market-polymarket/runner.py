@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
 from pathlib import Path
 
 from czquant import Store
 from czquant.config import load_config
-from experiments import Experiment, Outcome, SelectedPair
 from trader import Config, Engine
+
+from experiments import Experiment, Outcome, SelectedPair
 
 log = logging.getLogger("cross_market_polymarket")
 
@@ -70,13 +72,11 @@ def main(argv: list[str] | None = None) -> None:
                         handlers=[logging.StreamHandler(), logging.FileHandler(os.path.join(run_dir, "run.log"))])
     if cfg.experiment.mode == "live":
         log.warning("LIVE%s: portfolio %s, caps $%s per basket, $%s total, %d sets; Kalshi $%s and Polymarket US $%s free",
-                    " DRY RUN (nothing sent)" if cfg.dry_run else "", list(b.pool_id for b in engine.brokers.values()), cfg.max_basket_dollars,
+                    " DRY RUN (nothing sent)" if cfg.dry_run else "", [b.pool_id for b in engine.brokers.values()], cfg.max_basket_dollars,
                     cfg.max_total_dollars, cfg.max_sets, engine.kalshi_broker.available,
                     engine.poly_broker.available)
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         engine.run(once=cfg.once)
-    except KeyboardInterrupt:
-        pass
 
 
 if __name__ == "__main__":

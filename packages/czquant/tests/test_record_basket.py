@@ -2,7 +2,6 @@
 from decimal import Decimal
 
 import pytest
-
 from czquant import Broker, Store
 
 
@@ -49,6 +48,7 @@ def test_one_transaction_records_what_separate_submits_would(tmp_path):
 def test_legs_count_against_the_same_cash_and_one_refusal_records_none(tmp_path):
     b = broker(tmp_path, cash="7")  # each leg reserves 3.00 plus fees: the third does not fit
     orders, refused = b.record_basket([leg("A"), leg("B"), leg("C")], {"trade_id": "t"})
+    assert refused is not None
     assert orders == [] and refused["reason"] == "insufficient_cash" and refused["order"]["ticker"] == "C"
     assert b.orders() == [] and b.available == Decimal(7) and b.adapter.sent == []
     assert [e["data"]["kind"] for e in b.store.events("p", kinds=("observation",))] == ["order_rejected"]

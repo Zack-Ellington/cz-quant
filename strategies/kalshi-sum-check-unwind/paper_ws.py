@@ -41,32 +41,36 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import math
-import re
 import os
+import re
+import shutil
+import subprocess
+import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
-from feeds import KalshiWSFeed, OrderBookStore, RestPollFeed
-from kalshi_client import KalshiClient, load_credentials
-from pricing import parse_book, price_str, taker_fee
-from stream_venue import StreamVenue
-from czquant import Broker, Store
+from czquant import Broker, Store, gapgate
+from czquant.accounting import active_events
+from czquant.basket import classify as classify_legs
+from czquant.basket import ledger_verdicts, price_str
 from czquant.kalshi import Kalshi
 from czquant.live import KalshiLive
 from czquant.paper import Paper
-from czquant import gapgate
-from concurrent.futures import Future
-from czquant.accounting import active_events
-import subprocess
-import threading
-from concurrent.futures import ThreadPoolExecutor
+from feeds import KalshiWSFeed, OrderBookStore, RestPollFeed
+from kalshi_client import KalshiClient, load_credentials
+from pricing import parse_book, taker_fee
+from stream_venue import StreamVenue
+
+GIT = shutil.which("git") or "git"  # absolute path when available (ruff S607)
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 WS_RUNS = os.path.join(os.environ.get("STRATEGY_RUNS_DIR", os.path.join(REPO_ROOT, "runs")), "diagnostics", os.environ.get("CZQUANT_PORTFOLIO", "sum"))
@@ -83,15 +87,6 @@ EXCLUDE_SERIES = (r"^KX(ATP|WTA|ITF|DAVIS|UNITEDCUP|CS2|DOTA|LOL|VALORANT|R6|OW|
                   r"|^KX(EPL|SERIEA|LALIGA|BUNDES|LIGUE|UCL|UEL|UECL|MLS|SOCCER|FACUP|EFL|EREDIV|LIGAMX|BRASIL"
                   r"|SAUDI|COPA|ARGPREM|SCOTPREM|PORT|TURK|NBA|WNBA|NCAAMB|NCAAWB|EUROLEAGUE|NBL|CBA|NFL|NCAAF"
                   r"|NHL|KHL|AHL|SHL|MLB|NPB|KBO).*(GAME|MATCH)$")
-
-
-def _definitely_rejected(result) -> bool:
-    """A leg error the venue answered with a definite refusal: 4xx other than 408/409/429."""
-    import httpx
-    if not isinstance(result, httpx.HTTPStatusError):
-        return False
-    code = result.response.status_code
-    return 400 <= code < 500 and code not in (408, 409, 429)
 
 
 @dataclass
@@ -198,14 +193,14 @@ def settle_estimate(legs: list, now: float) -> tuple[float | None, str]:
     """
     best, source = None, ""
     for m in legs:
-        for field in ("expected_expiration_time", "latest_expiration_time", "close_time"):
-            raw = m.get(field)
+        for key in ("expected_expiration_time", "latest_expiration_time", "close_time"):
+            raw = m.get(key)
             if not raw:
                 continue
             ts = datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
             if ts > now:
                 if best is None or ts > best:
-                    best, source = ts, field
+                    best, source = ts, key
                 break
     if best is None:
         return None, "every deadline has passed"
@@ -255,7 +250,7 @@ def _fill(levels, qty):
 def quote(event, tickers, books, side, sets, fee_type, fee_mult, days, rf) -> Quote | None:
     n = len(tickers)
     legs, cost, fees = [], 0.0, 0.0
-    for t, b in zip(tickers, books):
+    for t, b in zip(tickers, books, strict=True):
         fills = _fill(b.yes_asks if side == "long" else b.yes_bids, sets)
         if fills is None:
             return None
@@ -288,7 +283,7 @@ def best_quote(event, tickers, books, fee_type, fee_mult, days, rf, max_sets, ma
     for side in ("long", "short"):
         levels = [b.yes_asks if side == "long" else b.yes_bids for b in books]
         depth = min(sum(q for _, q in lv) for lv in levels)
-        top = min(int(math.floor(min(depth, max_sets) + 1e-9)), max_sets)
+        top = min(math.floor(min(depth, max_sets) + 1e-9), max_sets)
         if top < 1:
             continue
         # Capital rises with size: binary-search the largest size the limits allow.
@@ -311,7 +306,7 @@ def best_quote(event, tickers, books, fee_type, fee_mult, days, rf, max_sets, ma
                 cum += q
                 if cum >= lo:
                     break
-                cands.add(int(math.floor(cum + 1e-9)))
+                cands.add(math.floor(cum + 1e-9))
         for s in sorted(c for c in cands if 1 <= c <= lo):
             q = quote(event, tickers, books, side, s, fee_type, fee_mult, days, rf)
             if q is None:
@@ -334,20 +329,6 @@ def best_quote(event, tickers, books, fee_type, fee_mult, days, rf, max_sets, ma
     return best, ("ok" if best else why)
 
 
-def leg_cost(order: dict, result: dict) -> tuple[float, float]:
-    """(contracts filled, dollars paid including fee) for one submitted leg.
-
-    A bid buys YES at the YES price; an ask buys NO, which costs 1 - the YES price.
-    """
-    live = result.get("execution")  # KalshiLive: exact notional and fee for the filled quantity
-    if live:
-        qty, yes = float(live["quantity"]), float(live["yes_notional"])
-        return qty, (yes if order["side"] == "bid" else qty - yes) + float(live["fee"])
-    levels = (result.get("evidence") or {}).get("levels") or []
-    paid = sum(float(q) * (float(p) if order["side"] == "bid" else 1 - float(p)) for p, q in levels)
-    return float(result.get("filled") or 0), paid + float(result.get("fee") or 0)
-
-
 # --------------------------------------------------------------------------- settlement
 
 FINAL_STATUSES = ("finalized", "settled")
@@ -363,7 +344,7 @@ def settle_trade(position: dict, by_ticker: dict) -> dict | None:
     yes/no `result` implies, and every disagreement is listed in `mismatches`.
     """
     traded = [l["ticker"] for l in position["legs"]]
-    extra = [t for t, m in by_ticker.items() if t not in traded]
+    extra = [t for t in by_ticker if t not in traded]
     for t in traded:
         m = by_ticker.get(t)
         if m is None or m.get("status") not in FINAL_STATUSES:
@@ -403,38 +384,6 @@ def settle_trade(position: dict, by_ticker: dict) -> dict | None:
     return {"payout": payout, "payout_by_result": round(payout_result, 4), "pnl": round(payout - position["capital"], 6),
             "results": results, "values": values, "mismatches": mismatches,
             "settled_ts": max((by_ticker[t].get("settlement_ts") or "" for t in traded), default=None)}
-
-
-def trade_pnls(events: list) -> dict[str, Decimal]:
-    """Final P&L per trade, from its own fills. Trades still waiting on a market are left out.
-
-    Lots close first-in first-out across the whole pool. When two baskets hold the same
-    contract, one basket's sell-back can close the other's lot, so the trade named on a
-    settlement row may not be the one that held the contracts (2026-12-17: a +$0.34 basket
-    read as -$3.66 and halted the trader). The pool total is right either way.
-    """
-    cash, net, value = {}, {}, {}
-    for event in events:
-        d = event["data"]
-        if event["type"] != "transaction":
-            continue
-        tid = d.get("context", {}).get("trade_id")
-        for leg in d.get("legs", []):
-            # Signed YES contracts: a NO contract is $1 minus a YES one.
-            sign = 1 if leg["side"] == "yes" else -1
-            price, delta = Decimal(leg["price"]), Decimal(leg["quantity_delta"])
-            if d["reason"] == "settlement":
-                value[leg["market"]] = price if sign == 1 else 1 - price
-            elif d["reason"] == "fill" and tid:
-                held = net.setdefault(tid, {})
-                held[leg["market"]] = held.get(leg["market"], Decimal(0)) + sign * delta
-                if sign == -1:  # each NO contract carries a fixed $1
-                    cash[tid] = cash.get(tid, Decimal(0)) + delta
-        if d["reason"] == "fill" and tid:
-            cash[tid] = cash.get(tid, Decimal(0)) + Decimal(d["cash_delta"])
-    return {tid: total + sum(q * value[m] for m, q in net[tid].items() if q)
-            for tid, total in cash.items()
-            if all(m in value for m, q in net[tid].items() if q)}
 
 
 class TimedPaper(Paper):
@@ -492,7 +441,7 @@ class Engine:
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+        self.run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
         self.run_dir = os.path.join(WS_RUNS, self.run_id)
         os.makedirs(self.run_dir, exist_ok=True)
         self.account = Store()
@@ -522,7 +471,7 @@ class Engine:
         # between baskets, so a trade never waits to replay earlier ones.
         self._recorder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recorder")
         self._status_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="status")
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+        revision = subprocess.check_output([GIT, "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
         self.broker.start(self.strategy, revision, asdict(cfg))
         self.store = self.venue.store = OrderBookStore(on_update=self._on_book, refill_seconds=cfg.refill_seconds)
         self.approvals = load_approvals()
@@ -565,52 +514,22 @@ class Engine:
         self.cfg.bankroll = float(state.contributed)
         self.positions = {}
         for lot in state.lots.values():
-            context = lot["context"]
-            tid = context["trade_id"]
-            position = self.positions.setdefault(tid, {**context, "capital": 0.0, "legs": []})
+            context = lot["context"] or {}
+            # A lot booked to the pool by hand may carry no trade ID or event: it still counts
+            # toward exposure, but it is no event's and opens no event slot.
+            tid = context.get("trade_id") or f"manual:{lot['market']}"
+            position = self.positions.setdefault(tid, {"event": None, **context, "capital": 0.0, "legs": []})
             position["capital"] += float(lot["cost"])
             position["legs"].append({"ticker": lot["market"], "quantity": float(lot["quantity"])})
         # Only the observation kinds read below: heartbeats and other diagnostics grow
         # without bound and used to be reloaded on every heartbeat and every basket.
         events = active_events(self.account.events(self.broker.portfolio, kinds=("transaction", "observation", "correction"),
                                                    observations=("halt", "halt_cleared", "basket_settled")))
-        cleared = {e["data"]["halt_id"] for e in events
-                   if e["type"] == "observation" and e["data"].get("kind") == "halt_cleared"}
-        reported = {e["data"]["trade_id"] for e in events
-                    if e["type"] == "observation" and e["data"].get("kind") == "basket_settled"}
-        contexts, quantities = {}, {}
-        for event in events:
-            d = event["data"]
-            if event["type"] == "observation" and d.get("kind") == "halt" and event["record_id"] not in cleared:
-                self.halted = d["reason"]
-            context = d.get("context", {})
-            tid = context.get("trade_id")
-            if event["type"] == "transaction" and tid:
-                # The basket's own context (legs, side), not a later sell-back's: manual and
-                # reconcile sell-backs carry only the trade ID.
-                if "intended_legs" in context or tid not in contexts:
-                    contexts[tid] = context
-                for leg in d.get("legs", []):
-                    if d["reason"] == "fill" and Decimal(leg["quantity_delta"]) > 0:
-                        key = (leg["market"], leg["side"])
-                        filled = quantities.setdefault(tid, {})
-                        filled[key] = filled.get(key, Decimal(0)) + Decimal(leg["quantity_delta"])
-        for tid, pnl in trade_pnls(events).items():
-            context = contexts[tid]
-            intended = {(leg["ticker"], leg["contract"].lower()): Decimal(str(leg["qty"]))
-                        for leg in context.get("intended_legs", [])}
-            status = ("complete" if quantities.get(tid) == intended else "partial") if intended else "unknown"
-            if tid not in reported:
-                self.broker.observe("basket_settled", {"trade_id": tid, "net_pnl": str(pnl),
-                    "fill_status": status, "context": context,
-                    "filled_legs": [{"ticker": ticker, "side": side, "quantity": str(qty)}
-                                    for (ticker, side), qty in quantities.get(tid, {}).items()]})
-            # A partial basket has directional exposure. Its loss is a measured
-            # execution outcome, not evidence against the full basket's payoff.
-            # Judged once, when first reported: a reviewed and cleared halt must not return
-            # on every restart.
-            if tid not in reported and pnl < Decimal("-0.005") and status != "partial":
-                self.halt(f"settled trade {tid} lost ${-pnl:.2f}")
+        # Halts and settled-trade verdicts: czquant.basket.ledger_verdicts, shared with every
+        # strategy built from strategies/_template.
+        halted = ledger_verdicts(events, self.broker.observe, self.halt)
+        if halted:
+            self.halted = halted
         self._sync_consumed()
 
     def _sync_consumed(self):
@@ -644,7 +563,7 @@ class Engine:
         return min(self.cash, reserve_need(self.equity(), self.priority_exposure(), self.cfg))
 
     def open_events(self):
-        return {p["event"] for p in self.positions.values()}
+        return {p["event"] for p in self.positions.values() if p["event"]}
 
     def _throttled(self, key, every=300.0):
         now = time.monotonic()
@@ -758,7 +677,8 @@ class Engine:
                     log.info("survival table loaded: %d series, %d aged gaps", len(self.survival.data["series"]), a["reached"])
                 self.universe = uni
                 self.ticker_event = {t: ev for ev, u in uni.items() for t in u["tickers"]}
-                assert self.feed is not None
+                if self.feed is None:
+                    raise RuntimeError("self.feed not set")
                 self.feed.set_tickers(list(self.ticker_event))
                 self.near = {ev for ev in uni if self._possible(ev)}
                 self.dirty.update(self.near, self.episodes)
@@ -818,15 +738,13 @@ class Engine:
     async def allocate_loop(self):
         checked_kill = 0.0
         while True:
-            try:
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), self.cfg.watchdog_seconds)
-            except TimeoutError:
-                pass
             self.wake.clear()
             started = time.monotonic()
             if started - checked_kill >= self.cfg.watchdog_seconds:
                 checked_kill = started
-                if os.path.exists(os.path.join(WS_RUNS, "KILL")):
+                if await asyncio.to_thread(os.path.exists, os.path.join(WS_RUNS, "KILL")):
                     self.halt("kill switch file present")
             await self._allocate()
             await asyncio.sleep(max(0.0, self.cfg.min_scan_seconds - (time.monotonic() - started)))
@@ -898,7 +816,7 @@ class Engine:
         """Track one gap from the first book that shows it to the first that doesn't."""
         ep = self.episodes.get(q.event)
         if ep is None:
-            self.episodes[q.event] = {"start": time.monotonic(), "first_at": datetime.now(timezone.utc).isoformat(),
+            self.episodes[q.event] = {"start": time.monotonic(), "first_at": datetime.now(UTC).isoformat(),
                                       "side": q.side, "best_net": q.net, "best_apr": q.apr, "sets": q.sets, "evals": 1}
         else:
             ep["evals"] += 1
@@ -955,7 +873,8 @@ class Engine:
         return True
 
     async def execute(self, q: Quote):
-        assert self.feed is not None
+        if self.feed is None:
+            raise RuntimeError("self.feed not set")
         streamed = self.feed.mode != "rest_poll"
         received, stamped, detected = self.detected.get(q.event) or (None, None, time.time())
         # Milliseconds from the evaluation that found the gap; negative is before it.
@@ -980,6 +899,7 @@ class Engine:
             try:
                 fresh = await asyncio.to_thread(self.fill_client.orderbooks, tickers)
             except Exception as e:
+                log.warning("recheck refetch failed", exc_info=True)
                 self._reject(q.event, "recheck_failed", apr=q.apr, why=f"refetch failed: {str(e)[:80]}")
                 return
             for t in tickers:
@@ -1001,14 +921,19 @@ class Engine:
             if not streamed or self.evaluate(q.event, max_capital=self.cfg.bankroll * self.cfg.max_event_frac)[0]:
                 self.cooldown_until[q.event] = time.time() + self.cfg.cooldown
             return
-        u = self.universe[q.event]
+        await self.send_basket(r, timing, detected)
+
+    async def send_basket(self, r: Quote, timing: dict, detected: float) -> dict:
+        """Send a re-checked basket, classify its legs, repair uneven fills (czquant.basket
+        steps). Returns {"trade_id", "outcomes"} or {"trade_id", "refused"}."""
+        u = self.universe[r.event]
         trade_id = uuid.uuid4().hex[:12]
         context = {"trade_id": trade_id, "event": r.event, "title": u["title"],
                    "category": u["category"], "cls": u["class"], "side": r.side,
                    "sets": r.sets, "intended_legs": r.legs, "expected_net": r.net,
                    "apr": r.apr, "days": r.days, "settle_source": u.get("settle_source"),
                    "pool": "priority" if is_priority(r.days, r.apr, self.cfg) else "general",
-                   "gate": (self.episodes.get(q.event) or {}).get("gate")}
+                   "gate": (self.episodes.get(r.event) or {}).get("gate")}
         orders = []
         for leg in r.legs:  # IDs set here, so legs can be sent before the basket is recorded
 
@@ -1045,25 +970,9 @@ class Engine:
         if refused:
             self._reject(r.event, "leg_refused", apr=r.apr, why=refused["reason"], timing_ms=timing)
             self.cooldown_until[r.event] = time.time() + self.cfg.cooldown
-            return
+            return {"trade_id": trade_id, "refused": refused}
         timing["legs"] = {t: [round((at - detected) * 1000, 1) for at in ats] for t, ats in legs_at.items()}
-        outcomes, failure = [], None
-        results = list(results)
-        for i, (order, result) in enumerate(zip(orders, results)):
-            if _definitely_rejected(result):
-                # The venue refused this leg outright (a 4xx the broker marked rejected), so it
-                # filled nothing: sell back the legs that did fill rather than stop with them open.
-                results[i] = result = {"client_order_id": order["client_order_id"], "status": "rejected", "filled": "0",
-                                       "error": f"{type(result).__name__}: {result}"[:200]}
-            if isinstance(result, BaseException):
-                failure = failure or result
-                outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "error",
-                                 "error": f"{type(result).__name__}: {result}"[:200]})
-            elif result is None:  # not sent: the basket was refused
-                outcomes.append({"ticker": order["ticker"], "filled": "0", "status": "not_sent"})
-            else:
-                outcomes.append({"ticker": order["ticker"], "filled": result.get("filled", "0"), "status": result["status"],
-                                 **({"error": result["error"]} if "error" in result else {})})
+        results, outcomes, failure = classify_legs(orders, results)
         self.broker.observe("basket_execution", {"context": context, "outcomes": outcomes, "timing_ms": timing})
         if failure is not None:
             self._resume()
@@ -1079,6 +988,7 @@ class Engine:
         self.cooldown_until[r.event] = time.time() + (self.cfg.miss_cooldown if missed else self.cfg.cooldown)
         self.dirty.add(r.event)
         log.info("BASKET %s %s intended %s sets; actual %s", r.event, r.side, r.sets, outcomes)
+        return {"trade_id": trade_id, "outcomes": outcomes}
 
     async def repair(self, q: Quote, context: dict, orders: list, results: list):
         """Called when the legs filled unequal quantities. The base strategy holds them as they are."""
@@ -1156,7 +1066,8 @@ class Engine:
             self._resume()
 
     async def heartbeat_loop(self):
-        assert self.feed is not None
+        if self.feed is None:
+            raise RuntimeError("self.feed not set")
         last_msgs, last_t = 0, time.monotonic()
         while True:
             await asyncio.sleep(self.cfg.heartbeat_seconds)
@@ -1185,8 +1096,8 @@ class Engine:
         c = self.cfg
         use_ws = c.feed == "ws" or (c.feed == "auto" and load_credentials()[1] is not None)
         self.feed = KalshiWSFeed(self.store) if use_ws else RestPollFeed(self.store, KalshiClient(max_rps=8))
-        with open(os.path.join(self.run_dir, "run.json"), "w", encoding="utf-8") as f:
-            json.dump({"run_id": self.run_id, "started": datetime.now(timezone.utc).isoformat(),
+        with open(os.path.join(self.run_dir, "run.json"), "w", encoding="utf-8") as f:  # noqa: ASYNC230 -- once, at startup
+            json.dump({"run_id": self.run_id, "started": datetime.now(UTC).isoformat(),
                        "feed": self.feed.mode, "config": asdict(c), "paper": True}, f, indent=2)
         self.ledger.write("run_start", feed=self.feed.mode, config=asdict(c), cash=self.cash,
                           resumed_positions=len(self.positions), realized=self.realized)
@@ -1295,10 +1206,8 @@ def main(argv=None, engine_cls=None, add_arguments=None):
     eng = engine_cls(cfg)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         handlers=[logging.StreamHandler(), logging.FileHandler(os.path.join(eng.run_dir, "run.log"))])
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(eng.run())
-    except KeyboardInterrupt:
-        pass
 
 
 if __name__ == "__main__":

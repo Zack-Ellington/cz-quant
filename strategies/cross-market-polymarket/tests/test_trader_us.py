@@ -1,17 +1,16 @@
-from datetime import datetime, timezone
 """The trader on Polymarket US: pairing, paper fills, and the live guards (dry run)."""
+from datetime import UTC, datetime
 from decimal import Decimal as D
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ed25519
-
 from czquant import Store
 from czquant.operator import map_live_cross
 from czquant.polymarket_us import PolymarketUS
-
 from matching import us_game
-from tests.test_trader import EVENT, START, FakeKalshi, experiment
 from trader import Config, Engine
+
+from tests.test_trader import EVENT, START, FakeKalshi, experiment
 
 SLUG = "aec-nba-bos-sac"
 TICKER = "PMUS:" + SLUG
@@ -44,7 +43,7 @@ class FakeUSVenue(PolymarketUS):
 
     def book_raw(self, slug):
         return {"marketData": {"marketSlug": slug, "state": "MARKET_STATE_OPEN",
-            "transactTime": datetime.now(timezone.utc).isoformat(), "bids": [{"px": {"value": "0.62"}, "qty": self.depth}],
+            "transactTime": datetime.now(UTC).isoformat(), "bids": [{"px": {"value": "0.62"}, "qty": self.depth}],
                                "offers": [{"px": {"value": "0.66"}, "qty": self.depth}]}}
 
     def market_raw(self, slug):
@@ -95,7 +94,7 @@ def test_a_theta_override_prices_with_it(runs):
     engine = build(Config(experiment=experiment("polymarket_us", "paper", "pm:kalshi", "pm:polymarket_us"), pmus_theta=0.0695, max_capital_frac=1.0, max_sets=500, max_basket_dollars=None, max_total_dollars=None), FakeUSVenue())
     basket = engine.scan()
     assert basket is not None
-    us_leg = [leg for leg in basket.legs if leg["venue"] == "polymarket_us"][0]
+    us_leg = next(leg for leg in basket.legs if leg["venue"] == "polymarket_us")
     assert D(us_leg["fee"]) == D("1.64")  # 0.0695 x 100 x 0.38 x 0.62 = 1.6375
 
 
@@ -106,12 +105,12 @@ class LiveKalshi(FakeKalshi):
         super().__init__()
         self.sent = []
 
-    def get(self, path, params=None):
+    def get(self, path, params=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         if path == "/portfolio/balance":
             return {"balance_dollars": "300"}
         return super().get(path, params)
 
-    def pages(self, path, key, **params):
+    def pages(self, path, key, **params):  # pyright: ignore[reportIncompatibleMethodOverride]
         if path.startswith("/portfolio"):
             return iter([])
         return super().pages(path, key, **params)
@@ -122,7 +121,7 @@ class LiveKalshi(FakeKalshi):
 
 
 class MappingUS(FakeUSVenue):
-    def private(self, method, path, params=None, body=None):
+    def private(self, method, path, params=None, body=None):  # pyright: ignore[reportIncompatibleMethodOverride]
         if path == "/v1/account/balances":
             return {"balances": [{"currency": "USD", "currentBalance": "500"}]}
         if path == "/v1/portfolio/positions":
@@ -141,13 +140,13 @@ def test_live_needs_a_live_portfolio(runs):
     store = Store(runs)
     store.create_pool("pm:kalshi", "kalshi", "600")
     store.create_pool("pm:polymarket_us", "polymarket_us", "400")
-    with pytest.raises(ValueError, match="must be live|same mode"):
+    with pytest.raises(ValueError, match=r"must be live|same mode"):
         build(live_cfg(dry_run=True), MappingUS(authenticated=True, dry_run=True), kalshi_live=LiveKalshi())
 
 
 def test_a_paper_run_refuses_a_live_portfolio(runs):
     map_live_cross(Store(runs), LiveKalshi(), MappingUS(authenticated=True), "pm", subaccount=3)
-    with pytest.raises(ValueError, match="must be paper|same mode"):
+    with pytest.raises(ValueError, match=r"must be paper|same mode"):
         build(Config(experiment=experiment("polymarket_us", "paper", "pm:kalshi", "pm:polymarket_us")), FakeUSVenue())
 
 
@@ -179,7 +178,7 @@ def test_live_halts_on_an_order_with_an_unknown_outcome(runs):
     map_live_cross(store, LiveKalshi(), MappingUS(authenticated=True), "pm", subaccount=3)
     engine = build(live_cfg(dry_run=True), MappingUS(authenticated=True, dry_run=True), kalshi_live=LiveKalshi())
     store.db.execute("INSERT INTO orders(id,portfolio_id,request,context,status,reserved) VALUES('o','pm:polymarket_us',?,?,'unknown','1')",
-                     ('{"ticker": "%s"}' % TICKER, '{"experiment_id": "bos-sac"}'))
+                     (f'{{"ticker": "{TICKER}"}}', '{"experiment_id": "bos-sac"}'))
     assert engine.live_block() == "halted"
 
 

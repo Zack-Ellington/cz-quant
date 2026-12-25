@@ -1,11 +1,11 @@
 """Rolling up/down windows: pairing checks and starting beside earlier, unpaid windows."""
 import pytest
-
 from czquant import Store
 from rolling import build, settling, window_pair
+from trader import Config, Engine
+
 from tests.test_trader import EVENT, FakeKalshi, experiment
 from tests.test_trader_us import FakeUSVenue
-from trader import Config, Engine
 
 SPEC = {"kalshi_series": "KXBTC15M", "polymarket_series": "btc-updown-15m", "index": "BRTI", "stop_before_seconds": 120}
 
@@ -27,6 +27,7 @@ def us_market(**terms):
 
 def test_a_window_pairs_up_with_yes_and_down_with_no():
     pair, reason = window_pair(kalshi_market(), us_market(), SPEC)
+    assert pair is not None
     assert reason == "ok"
     assert [(o["kalshi_side"], o["polymarket_side"]) for o in pair["outcomes"]] == [("YES", "YES"), ("NO", "NO")]
     assert pair["resolves_at"] == "2026-11-30T18:30:00+00:00"
@@ -57,6 +58,7 @@ def test_a_new_window_starts_beside_an_earlier_one_awaiting_payout(tmp_path, mon
     hold(store, "pm:kalshi", "KXBTC15M-26NOV301315-15", "yes")
     hold(store, "pm:polymarket_us", "PMUS:cpc-btc-updown-15m-2026-11-30-1800z", "no")
     pair, _ = window_pair(kalshi_market(), us_market(), SPEC)
+    assert pair is not None
     pools = {"kalshi": "pm:kalshi", "polymarket_us": "pm:polymarket_us"}
     prior = settling(store, pools, pair, SPEC)
     assert prior == ("KXBTC15M-26NOV301315-15", "PMUS:cpc-btc-updown-15m-2026-11-30-1800z")
@@ -73,14 +75,17 @@ def test_holdings_outside_the_series_are_not_treated_as_settling(tmp_path):
     store.create_pool("p", "polymarket_us", "10")
     hold(store, "k", EVENT + "-BOS", "yes")
     pair, _ = window_pair(kalshi_market(), us_market(), SPEC)
+    assert pair is not None
     assert settling(store, {"kalshi": "k", "polymarket_us": "p"}, pair, SPEC) == ()
     store.close()
 
 
 def test_a_window_run_ends_before_the_close(monkeypatch):
-    import rolling
     from datetime import datetime
+
+    import rolling
     pair, _ = window_pair(kalshi_market(), us_market(), SPEC)
+    assert pair is not None
     closes = datetime.fromisoformat(pair["resolves_at"])
     monkeypatch.setattr(rolling.time, "time", lambda: closes.timestamp() - 600)
     data = {"id": "btc", "portfolio": {"kalshi": "k", "polymarket_us": "p"}, "mode": "paper",
@@ -91,8 +96,9 @@ def test_a_window_run_ends_before_the_close(monkeypatch):
 
 
 def test_the_cutoff_is_measured_from_now_not_from_when_the_run_was_prepared(monkeypatch):
-    import rolling
     from datetime import datetime
+
+    import rolling
     closes = datetime.fromisoformat("2026-11-30T18:30:00+00:00")
     monkeypatch.setattr(rolling.time, "time", lambda: closes.timestamp() - 100)
     assert rolling.remaining_minutes(closes, SPEC) < 0  # inside the last two minutes: do not run
@@ -100,9 +106,11 @@ def test_the_cutoff_is_measured_from_now_not_from_when_the_run_was_prepared(monk
 
 def test_a_run_length_ends_the_window_run_on_time_and_starts_no_new_window(tmp_path, monkeypatch):
     import json
-    import rolling
     from datetime import datetime
+
+    import rolling
     pair, _ = window_pair(kalshi_market(), us_market(), SPEC)
+    assert pair is not None
     closes = datetime.fromisoformat(pair["resolves_at"])
     clock = [closes.timestamp() - 600]  # ten minutes before close, eight before the cutoff
     monkeypatch.setattr(rolling.time, "time", lambda: clock[0])
