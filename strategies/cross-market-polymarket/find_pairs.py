@@ -21,30 +21,33 @@ and a rough top-of-book cost (the cheaper of Kalshi YES + Polymarket No and Kals
 markets.json with "enabled": true, and "invert": true if the questions are complements.
 
 Usage
-  uv run --project strategies/cross-market-polymarket python scripts/cross-market-pairs/find_pairs.py --topics fed,cpi,inflation --out /path/to/candidates.json
-  uv run --project strategies/cross-market-polymarket python scripts/cross-market-pairs/find_pairs.py --source scan --out /path/to/candidates.json
+  uv run --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/find_pairs.py --topics fed,cpi,inflation --out /path/to/candidates.json
+  uv run --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/find_pairs.py --source scan --out /path/to/candidates.json
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
-from pathlib import Path
 from collections import defaultdict
-from datetime import datetime
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
+import httpx
 from czquant.kalshi import Kalshi
 from czquant.polymarket import Polymarket
-
-from oddpool import Oddpool
+from preparation.oddpool import Oddpool
 
 SPORTS_CATEGORIES = {"Sports"}
 SPORTS_TAGS = {"sports", "esports", "games"}
-STOP = set("""a an the of in on at to by for and or be will is are was with from before after than more less
-over under above below this that its it as any which who what when market resolve resolves yes no end""".split())
+STOP = {"a", "an", "the", "of", "in", "on", "at", "to", "by", "for", "and", "or", "be", "will", "is", "are",
+        "was", "with", "from", "before", "after", "than", "more", "less", "over", "under", "above", "below",
+        "this", "that", "its", "it", "as", "any", "which", "who", "what", "when", "market", "resolve", "resolves",
+        "yes", "no", "end"}
 NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
 WORD = re.compile(r"[a-z]+")
 NAMES = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
@@ -55,8 +58,8 @@ MONTHS: dict[str, str] = {**{n: str(i) for i, n in enumerate(NAMES, 1)}, **{n[:3
 
 def words(text: str) -> set[str]:
     out = set()
-    for w in WORD.findall(text.lower()):
-        w = MONTHS.get(w) or w
+    for word in WORD.findall(text.lower()):
+        w = MONTHS.get(word) or word
         if w not in STOP and len(w) > 1:
             out.add(w)
     return out
@@ -64,8 +67,8 @@ def words(text: str) -> set[str]:
 
 def numbers(text: str) -> set[str]:
     out = set()
-    for n in NUMBER.findall(text.replace("$", "")):
-        n = n.replace(",", "")
+    for number in NUMBER.findall(text.replace("$", "")):
+        n = number.replace(",", "")
         out.add(str(float(n)).rstrip("0").rstrip("."))
     return out
 
@@ -190,7 +193,7 @@ def series_pairs(series: list[dict[str, Any]], min_score: float, per_series: int
         kw = words(k.get("title") or "")
         if not kw:
             continue
-        scored = sorted(((len(kw & w) / len(kw | w), x["series_id"]) for x, w in zip(poly, pw) if kw & w), reverse=True)
+        scored = sorted(((len(kw & w) / len(kw | w), x["series_id"]) for x, w in zip(poly, pw, strict=True) if kw & w), reverse=True)
         out += [(k["series_id"], sid, round(score, 3)) for score, sid in scored[:per_series] if score >= min_score]
     return out
 
@@ -220,8 +223,9 @@ def enrich(found: list[dict[str, Any]], kalshi: Any, poly: Polymarket, days: flo
         try:
             km = kalshi.get(f"/markets/{c['kalshi']}").get("market", {})
             pm = poly.market_by_slug(c["polymarket"])
-        except Exception:
-            continue  # gone from one venue, or the slug isn't a market slug
+        except (LookupError, httpx.HTTPError, RuntimeError, ValueError) as error:
+            logging.getLogger(__name__).warning("Skipping candidate %s (%s)", c["kalshi"], type(error).__name__)
+            continue
         if sorted(str(o).lower() for o in json.loads(pm.get("outcomes") or "[]")) != ["no", "yes"]:
             continue
         c["kalshi_end"] = km.get("expected_expiration_time") or km.get("close_time")
@@ -310,7 +314,7 @@ def main(argv: list[str] | None = None) -> None:
         pms = poly_markets(poly, a.max_polymarket)
         found, stats = candidates(kms, pms, a.min_score, a.days), {"kalshi_markets": len(kms), "polymarket_markets": len(pms)}
         summary = f"{len(kms)} Kalshi and {len(pms)} Polymarket yes/no markets; {len(found)} candidates"
-    generated = datetime.now().isoformat(timespec="seconds")
+    generated = datetime.now(UTC).isoformat(timespec="seconds")
     write_json(a.out, {"generated": generated, "source": source, **stats, "candidates": found})
     print(f"{summary} -> {a.out}")
     if a.auto_approve is not None:

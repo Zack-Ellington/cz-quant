@@ -1,16 +1,7 @@
-"""Sum check that sells back a partial basket. Paper only: nothing here can send an order.
+"""Kalshi sum check with automatic sell-back of excess contracts.
 
-Everything up to execution is the kalshi_sum_check paper trader (../kalshi_sum_check/paper_ws.py).
-When the legs fill unequal quantities, the complete sets (the smallest fill across legs)
-are kept and every contract above that is sold back at once with reduce-only IOC orders:
-  * a YES leg is sold no lower than its entry price minus --unwind-slippage;
-  * a NO leg (bought through a YES ask) is closed by buying YES back no higher than
-    its entry YES price plus --unwind-slippage;
-  * up to --unwind-attempts tries, --unwind-delay seconds apart, each on a fresh book.
-Whatever cannot be sold within that limit stays open and settles like any other lot.
-
-Usage
-  uv run python unwind.py --feed rest
+Paper by default. --live can submit real orders. Use --live --dry-run to record
+order requests on a live pool without sending them.
 """
 
 from __future__ import annotations

@@ -113,9 +113,6 @@ orders are issue #5.
   buyer pays for it now (the bid for a YES, one minus the ask for a NO), so the
   ledger carries a value series for the open book.
 
-Reporting across runs and strategies is `scripts/` at the repo root
-(`uv run pnl csv | report | plot`); the strategy itself does not aggregate.
-
 ## Install
 
 ```bash

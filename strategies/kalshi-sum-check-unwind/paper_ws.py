@@ -1,40 +1,6 @@
-"""WebSocket paper trader for the sum check. Paper only: nothing here can send an order.
+"""Kalshi sum check. Paper by default. --live can submit real orders.
 
-Pipeline
-  discovery   every --discover minutes over REST: open mutually exclusive events whose
-              no-winner class is EXHAUSTIVE or UNKNOWN, top of book within --band of $1,
-              plus every event already held. Their legs are subscribed on the feed.
-  feed        Kalshi `orderbook_delta` WebSocket (needs an API key), or REST polling.
-  first check on every book change, inside the feed: can the best prices alone beat $1?
-              Fees and depth only make a basket worse, so this never hides a real gap.
-  evaluate    events that pass wake the evaluator at once: both trades (buy YES on every leg / buy NO on every
-              leg), walked through the books, Kalshi taker fees per leg, sized to
-              maximize profit above the risk-free hurdle.
-  allocate    candidates ranked by APR, highest first, each checked against the limits.
-  execute     streamed: wait until the feed has applied everything Kalshi published up to
-              --confirm seconds after detection (polled: wait --latency and refetch),
-              re-check on those books, then submit each leg through the common broker.
-  settle      every --settle minutes, held events are checked for results over REST.
-
-Constraints on every trade
-  * no-winner class EXHAUSTIVE or UNKNOWN (GAP, NOT_EXHAUSTIVE and RISKY are skipped);
-    events without numeric strikes also need mid prices summing to >= 1 - --unknown-mid-gap
-  * profit after fees >= --min-net
-  * APR inside the band --min-apr .. --max-apr (unset ends are open)
-  * beats the risk-free rate over the time to payout:
-        net > capital * ((1 + rf) ** (days / 365) - 1)
-    i.e. compounded APR to the expected settlement date > rf (default 5%)
-  * per-event and total capital caps, max open events, cash on hand, a per-event cooldown
-  * reserve (R2): --reserve-frac of equity is kept for priority trades, those settling
-    within --reserve-max-days with APR >= --reserve-min-apr. Other trades only use
-    cash beyond what the reserve still needs; nothing is sold to refill it
-  * each leg uses independent IOC simulation; partial baskets remain open
-  * kill switch: a file named KILL in runs/kalshi_sum_check/ws/ halts new trades, and so
-    does a fully filled basket that settles at a loss; partial-fill losses are recorded
-
-Usage
-  uv run python paper_ws.py                      # websocket if a key is set, else REST polling
-  uv run python paper_ws.py --feed rest --duration 1:00
+Use unwind.py for automatic sell-back of excess contracts.
 """
 
 from __future__ import annotations
@@ -58,7 +24,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
-from czquant import Broker, Store, gapgate
+from czquant import Broker, Store, basket, gapgate
 from czquant.accounting import active_events
 from czquant.basket import classify as classify_legs
 from czquant.basket import ledger_verdicts, price_str
@@ -67,7 +33,7 @@ from czquant.live import KalshiLive
 from czquant.paper import Paper
 from feeds import KalshiWSFeed, OrderBookStore, RestPollFeed
 from kalshi_client import KalshiClient, load_credentials
-from pricing import parse_book, taker_fee
+from pricing import parse_book
 from stream_venue import StreamVenue
 
 GIT = shutil.which("git") or "git"  # absolute path when available (ruff S607)
@@ -234,99 +200,33 @@ class Quote:
     apr: float
     legs: list = field(default_factory=list)
 
-
-def _fill(levels, qty):
-    """Per-level fills [(price, take)] for qty contracts, or None if depth is short."""
-    out, left = [], qty
-    for price, avail in levels:
-        if left <= 1e-9:
-            break
-        take = min(avail, left)
-        out.append((price, take))
-        left -= take
-    return out if left <= 1e-9 else None
+    @classmethod
+    def from_basket(cls, q: basket.Quote) -> Quote:
+        """Preserve the sum-check context for a uniform YES or NO basket."""
+        side = "long" if q.opp.legs[0].side == "bid" else "short"
+        legs = [{k: v for k, v in leg.items() if k != "side"} for leg in q.legs]
+        return cls(q.event, side, q.sets, q.cost, q.fees, q.capital, q.payout, q.net, round(q.net + q.fees, 6),
+                   q.opp.days, q.hurdle, q.excess, q.apr, legs)
 
 
-def quote(event, tickers, books, side, sets, fee_type, fee_mult, days, rf) -> Quote | None:
-    n = len(tickers)
-    legs, cost, fees = [], 0.0, 0.0
-    for t, b in zip(tickers, books, strict=True):
-        fills = _fill(b.yes_asks if side == "long" else b.yes_bids, sets)
-        if fills is None:
-            return None
-        fee_base = sum(q * p * (1 - p) for p, q in fills)  # symmetric in YES/NO price
-        fee = taker_fee(fee_base, fee_type, fee_mult)
-        yes_notional = sum(p * q for p, q in fills)
-        leg_cost = yes_notional if side == "long" else sets - yes_notional
-        legs.append({"ticker": t, "qty": sets, "contract": "YES" if side == "long" else "NO",
-                     "vwap": round(leg_cost / sets, 6), "fee": fee, "levels": [[p, q] for p, q in fills]})
-        cost += leg_cost
-        fees += fee
-    payout = sets if side == "long" else (n - 1) * sets
-    capital = cost + fees
-    net = payout - capital
-    hurdle = (1 + rf) ** (days / 365) - 1
-    roi = net / capital if capital > 0 else -1
-    try:
-        apr = math.expm1(math.log1p(roi) * 365 / days) if roi > -1 else -1.0
-    except OverflowError:
-        apr = APR_CAP
-    apr = min(apr, APR_CAP)
-    return Quote(event, side, sets, round(cost, 6), round(fees, 2), round(capital, 6), payout, round(net, 6),
-                 round(net + fees, 6), days, hurdle, round(net - capital * hurdle, 6), apr, legs)
-
-
-def best_quote(event, tickers, books, fee_type, fee_mult, days, rf, max_sets, max_capital, min_net,
+def best_quote(event, tickers, books, fee_mult, days, rf, max_sets, max_capital, min_net,
                min_apr=None, max_apr=None) -> tuple[Quote | None, str]:
-    """Size each side to maximize profit above the hurdle; return the better side."""
+    """Return the highest feasible excess across complete YES and NO sets."""
     best, why = None, "no_edge"
-    for side in ("long", "short"):
-        levels = [b.yes_asks if side == "long" else b.yes_bids for b in books]
-        depth = min(sum(q for _, q in lv) for lv in levels)
-        top = min(math.floor(min(depth, max_sets) + 1e-9), max_sets)
-        if top < 1:
+    for side, payout in (("bid", 1), ("ask", len(tickers) - 1)):
+        legs = [basket.Leg(t, side, b.yes_asks if side == "bid" else b.yes_bids)
+                for t, b in zip(tickers, books, strict=True)]
+        if not all(leg.levels for leg in legs):
             continue
-        # Capital rises with size: binary-search the largest size the limits allow.
-        lo, hi = 0, top
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            q = quote(event, tickers, books, side, mid, fee_type, fee_mult, days, rf)
-            if q and q.capital <= max_capital:
-                lo = mid
-            else:
-                hi = mid - 1
-        if lo < 1:
-            why = "capital_limit"
+        top = sum(leg.levels[0][0] if side == "bid" else 1 - leg.levels[0][0] for leg in legs)
+        if top >= payout:
             continue
-        # Edge only changes where some leg moves to its next price level.
-        cands = {lo}
-        for lv in levels:
-            cum = 0.0
-            for _, q in lv:
-                cum += q
-                if cum >= lo:
-                    break
-                cands.add(math.floor(cum + 1e-9))
-        for s in sorted(c for c in cands if 1 <= c <= lo):
-            q = quote(event, tickers, books, side, s, fee_type, fee_mult, days, rf)
-            if q is None:
-                continue
-            if q.net < min_net:
-                why = why if best else ("below_min_net" if q.gross > 0 else why)
-                continue
-            if q.excess <= 0:
-                why = why if best else "below_risk_free"
-                continue
-            # APR band: sizes outside it are skipped, so a deeper (lower-APR) size can still fit.
-            if min_apr is not None and q.apr < min_apr:
-                why = why if best else "below_min_apr"
-                continue
-            if max_apr is not None and q.apr > max_apr:
-                why = why if best else "above_max_apr"
-                continue
-            if best is None or q.excess > best.excess:
-                best = q
-    return best, ("ok" if best else why)
+        q, why = basket.best_quote(basket.Opportunity(event, legs, payout, days, fee_mult),
+                                  max_sets=max_sets, max_capital=max_capital, min_net=min_net,
+                                  risk_free=rf, min_apr=min_apr, max_apr=max_apr)
+        if q is not None and (best is None or q.excess > best.excess):
+            best = q
+    return (Quote.from_basket(best), "ok") if best is not None else (None, why)
 
 
 # --------------------------------------------------------------------------- settlement
@@ -663,7 +563,7 @@ class Engine:
             uni[tk] = {"title": ev.get("title"), "series": ev.get("series_ticker"), "category": ev.get("category"),
                        "class": cls, "class_reason": why, "settle_ts": settle_ts, "settle_source": settle_source,
                        "numeric": why.startswith("numeric"),
-                       "fee_type": s.get("fee_type", "quadratic"), "fee_mult": float(s.get("fee_multiplier", 1)),
+                       "fee_mult": float(s.get("fee_multiplier", 1)),
                        "tickers": [m["ticker"] for m in legs],
                        "outcomes": {m["ticker"]: m.get("yes_sub_title") or m.get("title") for m in legs}}
         return uni, counts
@@ -722,7 +622,7 @@ class Engine:
         self.counters["evaluations"] += 1
 
         def run(cap):
-            return best_quote(event, u["tickers"], books, u["fee_type"], u["fee_mult"], days,
+            return best_quote(event, u["tickers"], books, u["fee_mult"], days,
                               self.cfg.risk_free, self.cfg.max_sets, max(cap, 0.0), self.cfg.min_net,
                               self.cfg.min_apr, self.cfg.max_apr)
 
@@ -920,6 +820,10 @@ class Engine:
             # limits refuse it, wait, or every price change would stop here again.
             if not streamed or self.evaluate(q.event, max_capital=self.cfg.bankroll * self.cfg.max_event_frac)[0]:
                 self.cooldown_until[q.event] = time.time() + self.cfg.cooldown
+            return
+        block = self._gate(r)
+        if block:
+            self._reject(r.event, block, apr=r.apr, sets=r.sets, net=r.net, capital=r.capital, timing_ms=timing)
             return
         await self.send_basket(r, timing, detected)
 

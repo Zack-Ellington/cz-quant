@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Create strategies/<strategy-id>/ from strategies/_template/.
-# Usage: scripts/new-strategy.sh <strategy-id>
+# Usage: strategies/new-strategy.sh <strategy-id>
 set -euo pipefail
 
-id="${1:?usage: scripts/new-strategy.sh <strategy-id>}"
+id="${1:?usage: strategies/new-strategy.sh <strategy-id>}"
 if [[ ! "$id" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
     echo "strategy-id must be lowercase letters, digits, and single hyphens: $id" >&2
     exit 1

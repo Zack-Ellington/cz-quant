@@ -44,14 +44,6 @@ added = "2026-12-24"
 
 [[allow]]
 rule = "CZ003"
-path = "strategies/cross-market-polymarket/pyproject.toml"
-count = 2
-reason = "Imports its own pair-preparation tools from scripts/cross-market-pairs (design principle 8 keeps preprocessing separate). Make that folder a project or copy the code in."
-owner = "Zack-Ellington"
-added = "2026-12-24"
-
-[[allow]]
-rule = "CZ003"
 path = "strategies/wcbb-favorites/pyproject.toml"
 count = 1
 reason = "Not type-checked yet: 19 basedpyright errors to fix first (see CZ001)."
