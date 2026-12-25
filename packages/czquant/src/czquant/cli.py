@@ -1,4 +1,4 @@
-"""Operator commands; no strategy discovery or execution framework."""
+"""Operator commands and dispatch to strategy-owned runners."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,7 @@ import sqlite3
 from decimal import InvalidOperation
 from pathlib import Path
 
+from . import launcher
 from .store import Store, encode
 
 
@@ -15,6 +16,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--runs-dir', default=None)
     commands = parser.add_subparsers(dest='command', required=True)
+    strategy = commands.add_parser('strategy', help='run a configured strategy in its locked environment')
+    projects = launcher.discover()
+    strategy.add_argument('id', choices=sorted(projects))
+    strategy.add_argument('--config', type=Path, required=True, metavar='FILE')
     pool = commands.add_parser('pool', help='create an explicitly funded paper cash pool at one venue')
     pool.add_argument('id')
     pool.add_argument('--venue', required=True, choices=['kalshi', 'polymarket', 'polymarket-us'])
@@ -120,6 +125,11 @@ def main() -> None:
     transfer.add_argument('--amount-cents',type=int,required=True)
     transfer.add_argument('--exchange-index',type=int,default=0)
     args = parser.parse_args()
+    if args.command == 'strategy':
+        try:
+            raise SystemExit(launcher.run(projects[args.id], args.config, args.runs_dir))
+        except (OSError, ValueError) as exc:
+            strategy.error(str(exc))
     logging.basicConfig(level=logging.INFO)
     store = Store(args.runs_dir)
     if args.command == 'pool':
