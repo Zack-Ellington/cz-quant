@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import time
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, TextIO
+from typing import Any
 
 from websockets.sync.client import connect
 
 from .kalshi import Kalshi
-from .kalshi_market import KalshiDepth, KalshiMarket, event_details
+from .kalshi_market import KalshiDepth, event_details
+from .kalshi_tape import Tape
+
+log = logging.getLogger(__name__)
 
 _PATH = "/trade-api/ws/v2"
 _HOSTS = {
@@ -39,68 +42,106 @@ def _public_frame(raw: str | bytes) -> dict[str, Any]:
     return frame
 
 
-def record_depth(api: Kalshi, ticker: str, stream: TextIO, interval: float,
-                 samples: int | None) -> Iterator[KalshiMarket]:
-    """Write ordered snapshots and deltas. Yield full observations for independent monitoring."""
-    last = 0.0
+def environment(base: str) -> str:
+    if base not in _HOSTS:
+        return "custom"
+    return "demo" if "demo" in _HOSTS[base] else "production"
+
+
+def record_depth(api: Kalshi, ticker: str, tape: Tape, interval: float,
+                 samples: int | None, stop: float | None) -> None:
+    """Capture a single uninterrupted subscription until the checkpoint count or exclusive UTC stop."""
+    if api.base not in _HOSTS:
+        raise ValueError("Kalshi streaming requires an official production or demo API endpoint")
+    event, series = event_details(api, ticker)
+    tickers = sorted(m["ticker"] for m in event["markets"])
+    depth = KalshiDepth(tickers)
+    signer = Kalshi(authenticated=True)
+    try:
+        headers = signer.headers("GET", _PATH)
+    finally:
+        signer.http.close()
+    if not headers:
+        raise ValueError("Kalshi streaming requires credentials for the public depth subscription")
+    last = wall = 0.0
 
     def timestamp() -> float:
-        nonlocal last
-        last = max(time.time(), math.nextafter(last, math.inf))
+        nonlocal last, wall
+        now = time.time()
+        if now < wall:
+            raise ValueError("Kalshi capture clock moved backwards")
+        wall = now
+        last = max(now, math.nextafter(last, math.inf))
         return last
 
-    try:
-        if api.base not in _HOSTS:
-            raise ValueError("Kalshi streaming requires an official production or demo API endpoint")
-        event, series = event_details(api, ticker)
-        tickers = sorted(m["ticker"] for m in event["markets"])
-        depth = KalshiDepth(tickers)
-        signer = Kalshi(authenticated=True)
-        try:
-            headers = signer.headers("GET", _PATH)
-        finally:
-            signer.http.close()
-        if not headers:
-            raise ValueError("Kalshi streaming requires credentials for the public depth subscription")
-        url = f"wss://{_HOSTS[api.base]}{_PATH}"
-        with connect(url, additional_headers=headers, max_size=2**24) as socket, ThreadPoolExecutor(1) as worker:
-            socket.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {
-                "channels": ["orderbook_delta"], "market_tickers": tickers}}))
-            deadline = time.monotonic() + 30
-            while not depth.ready:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("incomplete Kalshi depth subscription")
-                depth.apply(_public_frame(socket.recv(timeout=remaining)))
+    def remaining() -> float:
+        return math.inf if stop is None else stop - time.time()
 
-            count = 0
-            while True:
-                deadline = time.monotonic() + interval
-                market = KalshiMarket.from_poll(depth.poll(event, series, timestamp()))
-                market.write(stream)
-                yield market
-                count += 1
-                if count == samples:
+    url = f"wss://{_HOSTS[api.base]}{_PATH}"
+    if remaining() <= 0:
+        raise TimeoutError("stop before subscription")
+    with connect(url, additional_headers=headers, max_size=2**24) as socket, ThreadPoolExecutor(1) as worker:
+        request_ms = time.time() * 1000
+        socket.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {
+            "channels": ["orderbook_delta"], "market_tickers": tickers}}))
+        deadline = time.monotonic() + 30
+        while not depth.ready:
+            wait = min(deadline - time.monotonic(), remaining())
+            if wait <= 0:
+                raise TimeoutError("incomplete Kalshi depth subscription")
+            raw = socket.recv(timeout=wait)
+            read_ms = time.time() * 1000
+            frame = _public_frame(raw)
+            if frame["type"] == "orderbook_snapshot" and frame.get("sending_ts_ms") is not None:
+                tape.opening_clock(request_ms, frame["sending_ts_ms"], read_ms)
+            depth.apply(frame)
+        if not tape.meta["clock"]:
+            log.warning("event=%s missing opening clock evidence, diagnostic capture only", ticker)
+        else:
+            log.info("event=%s clock=%s", ticker, tape.meta["clock"])
+
+        count = frames = 0
+        min_lag = max_lag = None
+        while True:
+            at = timestamp()
+            if stop is not None and at >= stop:
+                if not count:
+                    raise TimeoutError("stop before opening checkpoint")
+                return
+            deadline = time.monotonic() + interval
+            tape.write(depth.poll(event, series, at))
+            count += 1
+            log.info("event=%s checkpoint=%d seq=%s frames=%d min_read_minus_send_ms=%s max_read_minus_send_ms=%s",
+                     ticker, count, depth.seq, frames, min_lag, max_lag)
+            if count == samples:
+                return
+            pending = None
+            while pending is None or not pending.done():
+                left = remaining()
+                if left <= 0:
                     return
-                pending = None
-                while pending is None or not pending.done():
-                    wait = deadline - time.monotonic()
-                    if wait <= 0 and pending is None:
+                wait = deadline - time.monotonic()
+                if wait <= 0 and pending is None:
+                    pending = worker.submit(event_details, api, ticker)
+                try:
+                    raw = socket.recv(timeout=min(left, wait if pending is None else 0.01))
+                except TimeoutError:
+                    if remaining() <= 0:
+                        return
+                    if pending is None:
                         pending = worker.submit(event_details, api, ticker)
-                    try:
-                        raw = socket.recv(timeout=wait if pending is None else 0.01)
-                    except TimeoutError:
-                        if pending is None:
-                            pending = worker.submit(event_details, api, ticker)
-                        continue
-                    at = timestamp()
-                    frame = _public_frame(raw)
-                    depth.apply(frame)
-                    row = {"v": 1, "at": at, "frame": frame}
-                    print(json.dumps(row, allow_nan=False, separators=(",", ":")), file=stream, flush=True)
-                event, series = pending.result()
-                if sorted(m["ticker"] for m in event["markets"]) != tickers:
-                    raise ValueError("Kalshi event membership changed during capture")
-    except Exception as exc:
-        print(json.dumps({"v": 1, "at": timestamp(), "error": type(exc).__name__}), file=stream, flush=True)
-        raise
+                    continue
+                at = timestamp()
+                if stop is not None and at >= stop:
+                    return
+                frame = _public_frame(raw)
+                depth.apply(frame)
+                tape.write({"v": 1, "at": at, "frame": frame})
+                frames += 1
+                if frame.get("sending_ts_ms") is not None:
+                    lag = at * 1000 - frame["sending_ts_ms"]
+                    min_lag = lag if min_lag is None else min(min_lag, lag)
+                    max_lag = lag if max_lag is None else max(max_lag, lag)
+            event, series = pending.result()
+            if sorted(m["ticker"] for m in event["markets"]) != tickers:
+                raise ValueError("Kalshi event membership changed during capture")

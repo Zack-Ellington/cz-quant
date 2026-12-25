@@ -5,11 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import time
-from contextlib import nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -28,10 +26,9 @@ from .store import Store, decimal, utc
 log = logging.getLogger(__name__)
 
 
-def market_pass(store: Store, api: Any, *, captured: KalshiMarket | None = None,
-                capture_error: str | None = None) -> dict[str, Any]:
-    if isinstance(api, KalshiMarket):
-        captured = api
+def market_pass(store: Store, api: Any) -> dict[str, Any]:
+    """Mark ledger exposure and settle eligible paper lots via the broker, using REST or a supplied observation."""
+    captured = api if isinstance(api, KalshiMarket) else None
     portfolios = store.pools("kalshi")
     paper = {p["id"] for p in portfolios if p["mode"] == "paper"}
     states = {p["id"]: replay(store.events(p["id"], kinds=("transaction", "correction"))) for p in portfolios}
@@ -50,7 +47,7 @@ def market_pass(store: Store, api: Any, *, captured: KalshiMarket | None = None,
         # Listing may include short-lived generated markets that disappear before
         # their detail request. With no exposure, the listing itself is the probe.
         store.append("market_probe", {"returned": len(probe)})
-    errors = [{"reason": capture_error}] if capture_error else []
+    errors = []
     for ticker in sorted(tickers):
         try:
             if captured is not None and ticker in captured.tickers:
@@ -613,11 +610,7 @@ def polymarket_us_pass(store: Store, client: PolymarketUS) -> dict[str, Any]:
     return status
 
 
-def run_monitor(root: str, component: str, interval: float = 60, once: bool = False, *,
-                event: str | None = None, record: Path | None = None, samples: int | None = None,
-                websocket: bool = False) -> None:
-    if websocket and (component != "market" or not event or record is None):
-        raise ValueError("streaming requires a Kalshi market recording")
+def run_monitor(root: str | None, component: str, interval: float = 60, once: bool = False) -> None:
     store = Store(root)
     api: Any = (Polymarket.from_env() if component == "polymarket" else
                 PolymarketUS.from_env() if component == "polymarket-us" else
@@ -625,35 +618,13 @@ def run_monitor(root: str, component: str, interval: float = 60, once: bool = Fa
     passes = {"market": market_pass, "account": account_pass,
               "polymarket": polymarket_pass, "polymarket-us": polymarket_us_pass}
     try:
-        with record.open("x", encoding="utf-8") if record else nullcontext() as stream:
-            if websocket and event and stream is not None:
-                from .kalshi_stream import record_depth
-                for captured in record_depth(api, event, stream, interval, 1 if once else samples):
-                    status = market_pass(store, api, captured=captured)
-                    log.info("%s", json.dumps(status))
+        while True:
+            start = time.monotonic()
+            status = passes[component](store, api)
+            log.info("%s", json.dumps(status))
+            if once:
                 return
-            source = KalshiMarket.current(event, api=api) if event else None
-            count = 0
-            while True:
-                start = time.monotonic()
-                if source is not None and stream is not None:
-                    try:
-                        source.advance()
-                    except Exception as exc:
-                        log.exception("Kalshi capture failed for %s", event)
-                        error = type(exc).__name__
-                        print(json.dumps({"v": 1, "at": time.time(), "error": error}), file=stream, flush=True)
-                        status = market_pass(store, api, capture_error=error)
-                    else:
-                        source.write(stream)
-                        status = market_pass(store, api, captured=source)
-                else:
-                    status = passes[component](store, api)
-                log.info("%s", json.dumps(status))
-                count += 1
-                if once or count == samples:
-                    return
-                time.sleep(max(1, interval - (time.monotonic() - start)))
+            time.sleep(max(1, interval - (time.monotonic() - start)))
     except Exception as exc:
         store.append("health", {"component": component, "status": "failed", "error": type(exc).__name__})
         raise

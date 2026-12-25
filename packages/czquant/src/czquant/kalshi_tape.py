@@ -149,6 +149,15 @@ class Tape:
         self._raw: Any = None
         self._out: Any = None
 
+    def opening_clock(self, request_ms: float, sent_ms: int, read_ms: float) -> None:
+        """Bound local minus exchange time from a subscription reply before the first checkpoint."""
+        if self._all.count or self._closed or read_ms < request_ms or type(sent_ms) is not int:
+            raise ValueError("invalid Kalshi opening clock evidence")
+        if not self.meta["clock"]:
+            self.meta["clock"] = {"method": "subscription", "request_ms": request_ms, "sent_ms": sent_ms,
+                                  "read_ms": read_ms, "offset_ms": (request_ms + read_ms) / 2 - sent_ms,
+                                  "uncertainty_ms": (read_ms - request_ms) / 2 + 1}
+
     def __enter__(self) -> Tape:
         if self.segmented:
             self.path.mkdir()

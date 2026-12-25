@@ -66,6 +66,10 @@ def _poll(api: Kalshi, ticker: str) -> Poll:
     return {"v": 1, "at": at, "event": event, "series": series, "markets": markets}
 
 
+class SequenceGap(ValueError):
+    """A fresh subscription is required to resume recording."""
+
+
 class KalshiDepth:
     """One fixed event subscription. Discard it on a sequence gap or disconnect."""
 
@@ -94,7 +98,7 @@ class KalshiDepth:
         seq = frame.get("seq")
         if seq is not None:
             if type(seq) is not int or (self.seq is not None and seq != self.seq + 1):
-                raise ValueError("order book sequence gap")
+                raise SequenceGap("order book sequence gap")
             self.seq = seq
         if kind in ("subscribed", "ok"):
             return False
