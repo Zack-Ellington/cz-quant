@@ -1,101 +1,248 @@
-"""Compare isolated Kalshi paper trials on the same recorded window."""
+"""Compare allocations or rank strategies from isolated paper trial ledgers."""
 
 import argparse
+import hashlib
 import json
+import re
 import sqlite3
-from collections import Counter
+from collections import defaultdict
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
-from czquant.accounting import active_events, replay
+from czquant import accounting
+from czquant.accounting import State, active_events
 from czquant.report import timestamp
 from czquant.store import decimal, encode
 
+Row = dict[str, Any]
+DAY = 86400
 
-def _read(root: Path) -> tuple[datetime, list[dict[str, Any]]]:
+
+def _read(root: Path) -> tuple[str, datetime, list[Row], list[sqlite3.Row], Row]:
     uri = (root.resolve() / 'accounting.sqlite3').as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute('BEGIN')
-        pools = db.execute('SELECT id, created_at, mode, venue FROM portfolios JOIN cash_pools USING(id)').fetchall()
-        if len(pools) != 1 or pools[0]['mode'] != 'paper' or pools[0]['venue'] != 'kalshi':
-            raise ValueError(f'{root} requires exactly one Kalshi paper pool')
-        rows = db.execute('SELECT * FROM events WHERE portfolio_id=? ORDER BY effective_at, sequence', (pools[0]['id'],))
-        return timestamp(pools[0]['created_at']), active_events([{**r, 'data': json.loads(r['data'])} for r in rows])
+        pools = db.execute('SELECT id, created_at, mode, venue FROM portfolios LEFT JOIN cash_pools USING(id)').fetchall()
+        if len(pools) != 1 or pools[0]['mode'] != 'paper' or not pools[0]['venue']:
+            raise ValueError(f'{root} requires exactly one paper pool')
+        pool = pools[0]
+        orders = db.execute('SELECT id, run_id, status, filled FROM orders WHERE portfolio_id=?', (pool['id'],)).fetchall()
+        rows = db.execute("""
+            SELECT * FROM events WHERE portfolio_id=? AND (type IN ('run','order','transaction','execution','correction')
+                OR (type='observation' AND json_extract(data,'$.kind') IN ('trial_complete','amend_intent','amend_acknowledged')))
+            ORDER BY effective_at, sequence""", (pool['id'],))
+        events = active_events([{**r, 'data': json.loads(r['data'])} for r in rows])
+        scans: Row = defaultdict(dict)
+        for run, reason, count in db.execute("""
+                SELECT run_id, coalesce(nullif(json_extract(data,'$.reason'),''),'unspecified'), count(*)
+                FROM events WHERE portfolio_id=? AND type='observation' AND json_extract(data,'$.kind')='scan_complete'
+                GROUP BY 1,2""", (pool['id'],)):
+            scans[run][reason] = count
+        first, last, seq = db.execute("""
+            SELECT min(effective_at), max(effective_at), max(sequence) FROM events WHERE portfolio_id=?""", (pool['id'],)).fetchone()
+        if events and (first < pool['created_at'] or last > events[-1]['effective_at'] or seq > events[-1]['sequence']):
+            raise ValueError('events outside the trial window')
+        return pool['venue'], timestamp(pool['created_at']), events, orders, scans
 
 
-def trial(root: Path, rate: Decimal) -> dict[str, Any]:
+def _execution(config: Row, rank: bool) -> Row:
+    settings = config['strategy']
+    if not isinstance(settings, dict):
+        raise ValueError('expected strategy settings')
+    legacy = ('execution_model', 'environment', 'manifest_sha256', 'clock', 'interval_ms', 'fee_model', 'fill_policy')
+    execution = {k: settings[k] for k in legacy if k in settings}
+    explicit = config.get('execution', {})
+    if not isinstance(explicit, dict) or any(execution[k] != explicit[k] for k in execution.keys() & explicit.keys()):
+        raise ValueError('invalid or conflicting execution settings')
+    execution.update(explicit)
+    unknown = config.keys() - {'dataset_sha256', 'strategy', 'execution', 'capital', 'latency_ms', 'event', 'universe'}
+    if unknown:
+        raise ValueError(f'unclassified trial settings: {sorted(unknown)}')
+    if rank:
+        for key, source in [('dataset_sha256', config), ('manifest_sha256', execution)]:
+            if not re.fullmatch('[0-9a-f]{64}', source.get(key, '')):
+                raise ValueError(f'expected {key} for ranking')
+        for key in ('execution_model', 'environment'):
+            if not isinstance(execution.get(key), str) or not execution[key].strip():
+                raise ValueError(f'expected execution setting {key}')
+        if not isinstance(execution.get('clock'), dict) or ('interval_ms' in execution and decimal(execution['interval_ms']) <= 0):
+            raise ValueError('invalid execution clock or interval')
+    return execution
+
+
+def _verify_trading(events: list[Row], orders: list[sqlite3.Row], run_id: str) -> None:
+    booked: dict[str, Decimal] = defaultdict(Decimal)
+    receipts: dict[str, Decimal] = defaultdict(Decimal)
+    fees: dict[str, Decimal] = defaultdict(Decimal)
+    prices: dict[str, Decimal] = defaultdict(Decimal)
+    for e in events:
+        d = e['data']
+        if e['type'] == 'execution':
+            if e['run_id'] != run_id or decimal(d['quantity']) <= 0 or not 0 <= decimal(d['yes_price']) <= 1:
+                raise ValueError('invalid execution receipt')
+            receipts[d['order_id']] += decimal(d['quantity'])
+            fees[d['order_id']] += decimal(d['fee'])
+            prices[d['order_id']] += decimal(d['yes_price']) * decimal(d['quantity'])
+        elif e['type'] == 'transaction' and d['reason'] != 'funding':
+            if d['reason'] not in ('fill', 'settlement') or len(d.get('legs', [])) != 1:
+                raise ValueError('expected only broker fills and settlements after funding')
+            leg, fee = d['legs'][0], decimal(d['fee'])
+            qty, price = decimal(leg['quantity_delta']), decimal(leg['price'])
+            if not 0 <= price <= 1 or decimal(d['cash_delta']) != -qty * price - fee:
+                raise ValueError('inconsistent trading cash flow')
+            if d['reason'] == 'fill':
+                if e['run_id'] != run_id:
+                    raise ValueError('fill belongs to another trial')
+                booked[d['order_id']] += abs(qty)
+                fees[d['order_id']] -= fee
+                prices[d['order_id']] -= abs(qty) * (price if leg['side'] == 'yes' else 1 - price)
+            elif qty >= 0:
+                raise ValueError('invalid settlement quantity')
+    if (any(o['run_id'] != run_id for o in orders) or booked != receipts
+            or any(abs(v) > Decimal('1e-15') for v in (*fees.values(), *prices.values()))
+            or booked != {o['id']: decimal(o['filled']) for o in orders if decimal(o['filled'])}):
+        raise ValueError('inconsistent order, receipt and fill quantities, prices or fees')
+
+
+def _risk(events: list[Row], start: datetime, end: datetime) -> tuple[State, Row]:
+    state = State()
+    peak_realized = drawdown = peak_cost = cost = dollar_seconds = Decimal(0)
+    previous = start
+    for at, group in groupby(events, key=lambda e: e['effective_at']):
+        changed = False
+        for event in group:
+            changed |= event['type'] == 'transaction'
+            state.apply(event)
+        if not changed:
+            continue
+        current = timestamp(at)
+        dollar_seconds += cost * decimal((current - previous).total_seconds())
+        cost = state.cost
+        peak_cost = max(peak_cost, cost)
+        peak_realized = max(peak_realized, state.realized)
+        drawdown = max(drawdown, peak_realized - state.realized)
+        previous = current
+    dollar_seconds += cost * decimal((end - previous).total_seconds())
+    first = start.astimezone(UTC)
+    midnight = first.replace(hour=0, minute=0, second=0, microsecond=0)
+    first_full = midnight + timedelta(days=int(first != midnight))
+    last = end.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    full_days = max(0, (last - first_full).days)
+    fills = (timestamp(e['effective_at']).astimezone(UTC) for e in events if e['type'] == 'execution')
+    active_days = {at.date() for at in fills if first_full <= at < last}
+    return state, {
+        'peak_inventory_cost': peak_cost, 'mean_inventory_cost': dollar_seconds / decimal((end - start).total_seconds()),
+        'max_realized_drawdown': drawdown, 'full_utc_days': full_days, 'full_utc_days_without_fills': full_days - len(active_days),
+    }
+
+
+def trial(root: Path, rate: Decimal, *, rank: bool = False) -> Row:
     """Return period evidence. Withhold P&L until a completed run is flat."""
-    start, events = _read(root)
+    venue, start, events, orders, scans = _read(root)
     starts = [e for e in events if e['type'] == 'run' and e['data']['status'] == 'started']
     ends = [e for e in events if e['type'] == 'observation' and e['data']['kind'] == 'trial_complete']
     if len(starts) != 1 or len(ends) != 1 or not starts[0]['run_id'] or starts[0]['run_id'] != ends[0]['run_id']:
         raise ValueError(f'{root} requires one completed trial')
-    run, end = starts[0]['data'], timestamp(ends[0]['effective_at'])
+    run_id, run, end = starts[0]['run_id'], starts[0]['data'], timestamp(ends[0]['effective_at'])
     config, samples = run['config'], ends[0]['data']['samples']
-    if samples < 2 or end <= start or timestamp(events[0]['effective_at']) < start or timestamp(events[-1]['effective_at']) > end:
+    if (type(samples) is not int or samples < 2 or end <= start or timestamp(events[0]['effective_at']) < start
+            or timestamp(events[-1]['effective_at']) > end or starts[0]['sequence'] >= ends[0]['sequence']):
         raise ValueError(f'{root} has an invalid observation window')
     if not config['dataset_sha256']:
         raise ValueError(f'{root} has no dataset identity')
+    universe = config.get('universe', config.get('event'))
+    identifiers = universe if isinstance(universe, list) else [universe]
+    if (not identifiers or any(not isinstance(i, str) or not i.strip() for i in identifiers)
+            or ('universe' in config and 'event' in config) or decimal(config['latency_ms']) < 0
+            or any(not isinstance(run.get(k), str) or not run[k].strip() for k in ('strategy', 'revision'))):
+        raise ValueError(f'{root} requires a universe, nonnegative latency, strategy and revision')
+    execution = _execution(config, rank)
     capital = decimal(config['capital'])
     transactions = [e for e in events if e['type'] == 'transaction']
     external = [e for e in transactions if decimal(e['data'].get('external_delta', 0))]
-    state = replay(events)
+    state, risk = _risk(events, start, end)
     if (capital <= 0 or len(external) != 1 or state.contributed != capital or external[0] != transactions[0]
-            or external[0]['data']['reason'] != 'funding' or decimal(external[0]['data']['cash_delta']) != capital):
+            or external[0]['data']['reason'] != 'funding' or decimal(external[0]['data']['cash_delta']) != capital
+            or any(e['data']['reason'] == 'funding' for e in transactions[1:])):
         raise ValueError(f'{root} requires a single initial funding matching capital')
+    if rank:
+        if (timestamp(starts[0]['effective_at']) != start or timestamp(external[0]['effective_at']) != start
+                or events[-1] != ends[0] or transactions[0]['data'].get('legs') or decimal(transactions[0]['data']['fee'])):
+            raise ValueError('expected cash funding at trial start and no events after completion')
+        _verify_trading(events, orders, run_id)
 
     def factor(at: datetime) -> Decimal:
-        return (1 + rate) ** (decimal((at - start).total_seconds()) / (365 * 86400))
+        return (1 + rate) ** (decimal((at - start).total_seconds()) / (365 * DAY))
 
-    flat = not (state.lots or state.prepaid or state.reservations)
-    reasons = Counter(e['data'].get('reason') or 'unspecified' for e in events
-                      if e['type'] == 'observation' and e['data']['kind'] == 'scan_complete'
-                      and e['run_id'] == starts[0]['run_id'])
+    pending = sum(o['status'] in ('pending', 'unknown', 'acknowledged') for o in orders)
+    flat = not (state.lots or state.prepaid or state.reservations or pending)
+    fills = [e['data'] for e in events if e['type'] == 'execution']
+    policies = {d.get('evidence', {}).get('policy') for d in fills}
     trading = [(timestamp(e['effective_at']), decimal(e['data']['cash_delta']) - decimal(e['data'].get('external_delta', 0)))
                for e in transactions]
+    days = decimal((end - start).total_seconds()) / DAY
     return {
         'dataset_sha256': config['dataset_sha256'], 'samples': samples, 'start': start.isoformat(), 'end': end.isoformat(),
         'seconds': (end - start).total_seconds(), 'strategy': run['strategy'], 'revision': run['revision'],
-        'run_id': starts[0]['run_id'], 'event': config['event'], 'settings': config['strategy'], 'latency_ms': config['latency_ms'],
-        'capital': capital, 'fees': state.fees, 'fills': sum(e['type'] == 'execution' for e in events),
-        'scan_reasons': dict(reasons),
+        'run_id': run_id, 'event': config.get('event'), 'settings': config['strategy'], 'latency_ms': config['latency_ms'],
+        'venue': venue, 'universe': universe, 'execution': execution, 'pending_orders': pending,
+        'capital': capital, 'fees': state.fees, 'fills': len(fills), 'fill_policies': sorted(policies, key=str),
+        'scan_reasons': scans.get(run_id, {}),
         'open_lots': len(state.lots), 'reserved': state.reserved, 'cash': state.cash, 'flat': flat,
         'net_pnl': state.cash - capital if flat else None,
         'discounted_pnl': sum(cash / factor(at) for at, cash in trading) if flat else None,
         'capital_cost': capital * (factor(end) - 1),
+        **({'sample_days': days, 'net_usd_per_day': (state.cash - capital) / days if flat else None,
+            'orders': len(orders), 'fill_notional': state.notional, **risk} if rank else {}),
     }
 
 
-def compare(roots: list[Path], rate: Decimal) -> dict[str, Any]:
-    """Compare period profit for trials with identical inputs and settings except capital."""
+def compare(roots: list[Path], rate: Decimal, *, rank: bool = False) -> Row:
+    """Compare allocations under one policy or rank policies at one allocation."""
     if not rate.is_finite() or rate < 0:
         raise ValueError('expected a finite nonnegative annual rate')
     if len(roots) < 2:
         raise ValueError('supply at least two trial directories')
-    rows = [trial(root, rate) for root in roots]
-    for key in ('dataset_sha256', 'event', 'start', 'end', 'samples', 'strategy', 'revision', 'settings', 'latency_ms'):
+    rows = [trial(root, rate, rank=rank) for root in roots]
+    controls = ('dataset_sha256', 'venue', 'universe', 'start', 'end', 'samples', 'latency_ms', 'execution')
+    for key in controls + (('capital',) if rank else ('strategy', 'revision', 'settings')):
         if any(row[key] != rows[0][key] for row in rows[1:]):
             raise ValueError(f'trials differ in {key}')
     if len({row['run_id'] for row in rows}) != len(rows):
         raise ValueError('trials must have distinct run IDs')
-    if len({row['capital'] for row in rows}) != len(rows):
+    if not rank and len({row['capital'] for row in rows}) != len(rows):
         raise ValueError('trials must have distinct capital allocations')
-    return {'annual_rate': rate, 'trials': rows, 'comparable': all(row['flat'] for row in rows),
-            'diagnostic': None if any(row['fills'] for row in rows) else 'no_fills'}
+    if len({tuple(row['fill_policies']) for row in rows if row['fills']}) > 1:
+        raise ValueError('trials differ in recorded fill policies')
+    comparable = all(row['flat'] for row in rows)
+    diagnostic = None if any(row['fills'] for row in rows) else 'no_fills'
+    if rank:
+        if not comparable:
+            diagnostic = 'unresolved'
+        if not diagnostic:
+            rows.sort(key=lambda row: row['net_usd_per_day'], reverse=True)
+        ranks: dict[Decimal, int] = {}
+        for position, row in enumerate(rows, start=1):
+            row['rank'] = None if diagnostic else ranks.setdefault(row['net_usd_per_day'], position)
+    return {'annual_rate': rate, 'trials': rows, 'comparable': comparable, 'diagnostic': diagnostic,
+            'implementation_sha256': {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                                      for p in (Path(__file__), Path(accounting.__file__))}}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directories', type=Path, nargs='+')
     parser.add_argument('--rate', default='0', help='annual effective rate as a fraction')
+    parser.add_argument('--rank', action='store_true', help='rank strategies by net trading USD/day at equal capital')
     args = parser.parse_args()
     try:
-        print(encode(compare(args.directories, decimal(args.rate))))
-    except (ValueError, ArithmeticError, KeyError, TypeError, sqlite3.Error, OSError) as exc:
+        print(encode(compare(args.directories, decimal(args.rate), rank=args.rank)))
+    except (ValueError, ArithmeticError, AttributeError, KeyError, TypeError, sqlite3.Error, OSError) as exc:
         parser.error(str(exc))
 
 

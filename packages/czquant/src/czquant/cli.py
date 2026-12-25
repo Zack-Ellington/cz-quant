@@ -38,6 +38,9 @@ def main() -> None:
     portfolio_inspect.add_argument('--events', type=int, default=0, metavar='N', help='include the last N ledger events')
     portfolio_delete = portfolio_actions.add_parser('delete', help='retire a flat portfolio; retain ledger history')
     portfolio_delete.add_argument('id')
+    archive = commands.add_parser('archive', help='verify a sealed Kalshi universe recording')
+    archive.add_argument('path', type=Path)
+    archive.add_argument('--freeze', type=Path, help='pin this sealed prefix in a new directory')
     monitor = commands.add_parser('monitor')
     monitor.add_argument('component', choices=['market','marks','account','polymarket','polymarket-us'])
     monitor.add_argument('--once', action='store_true')
@@ -144,6 +147,13 @@ def main() -> None:
         except (OSError, ValueError) as exc:
             strategy.error(str(exc))
     logging.basicConfig(level=logging.INFO)
+    if args.command == 'archive':
+        from .kalshi_archive import archive_info, freeze
+        try:
+            print(encode(freeze(args.path, args.freeze) if args.freeze else archive_info(args.path)))
+        except (ValueError, OSError) as exc:
+            archive.error(str(exc))
+        return
     if args.command == 'monitor':
         options = (args.tick_ms, args.refresh_seconds, args.event, args.record, args.samples, args.start, args.stop, args.clock_offset_ms,
                    args.clock_uncertainty_ms, args.retries, args.chunk_seconds, args.min_free_bytes, args.max_bytes)
@@ -157,6 +167,7 @@ def main() -> None:
         from .kalshi_recording import record
         if args.component == 'market' and args.event is None and args.record is not None:
             from .kalshi_collection import collect
+            logging.getLogger('httpx').setLevel(logging.WARNING)
             refresh = 600 if args.refresh_seconds is None else args.refresh_seconds
             if (args.record.suffix == '.jsonl' or args.samples is not None or not math.isfinite(refresh)
                     or refresh <= 0 or (args.retries or 0) < 0 or args.clock_offset_ms is not None
