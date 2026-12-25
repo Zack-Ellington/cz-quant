@@ -1,4 +1,4 @@
-"""Replay a recorded Kalshi event or universe into one isolated paper allocation."""
+"""Run Kalshi unwind on an existing portfolio or replay into a fresh paper ledger."""
 
 from __future__ import annotations
 
@@ -16,14 +16,14 @@ from arrival import ArrivalBooks
 from czquant import Broker, Store, gapgate
 from czquant.basket import classify, stranded
 from czquant.config import load_config
-from czquant.kalshi_market import KalshiMarket
+from czquant.kalshi_market import KalshiMarket, window
 from czquant.kalshi_tape import tape_info
 from czquant.kalshi_universe import KalshiUniverse, history_root
 from czquant.monitor import market_pass, record_trial_marks, universe_pass
 from czquant.paper import Paper
 from czquant.store import encode
 from feeds import OrderBookStore
-from paper_ws import GIT, REPO_ROOT, Quote
+from paper_ws import GIT, REPO_ROOT, Quote, run_service
 from unwind import UnwindConfig, UnwindEngine
 
 
@@ -309,12 +309,46 @@ def _approvals(value) -> dict[str, list[str]]:
     return result
 
 
+def _service(path: Path, market: dict, broker: dict, settings: dict) -> Path:
+    if market.get("venue") != "kalshi" or market.keys() - {"source", "venue", "feed", "start", "stop"}:
+        raise ValueError("market.source live requires venue kalshi and optional feed, start or stop")
+    mode = broker.get("mode")
+    if mode not in ("paper", "live") or "portfolio" not in broker:
+        raise ValueError("expected broker.mode paper or live and broker.portfolio")
+    allowed = {"mode", "portfolio", "latency_ms" if mode == "paper" else "dry_run"}
+    if broker.keys() - allowed:
+        raise ValueError(f"unexpected {mode} broker field for a persistent run")
+    managed = {"bankroll", "feed", "start", "stop", "live", "dry_run", "latency", "duration_minutes", "classes"}
+    unknown = settings.keys() - (UnwindConfig.__dataclass_fields__.keys() - managed) - {"approvals"}
+    if unknown:
+        raise ValueError(f"unknown service settings: {sorted(unknown)}")
+    approvals = _approvals(settings.pop("approvals")) if "approvals" in settings else None
+    holds = settings.get("hold_trades", [])
+    if not isinstance(holds, list) or not all(isinstance(t, str) and t.strip() for t in holds):
+        raise ValueError("hold_trades requires a list of trade IDs")
+    if "survival_table" not in settings and {"min_survival", "miss_loss_frac", "survival_prior"} & settings.keys():
+        raise ValueError("survival settings require a survival_table")
+    if "survival_table" in settings:
+        table = settings["survival_table"]
+        if not isinstance(table, str) or not table.strip() or not (path.parent / table).is_file():
+            raise ValueError("survival_table requires an existing file")
+        settings["survival_table"] = str((path.parent / table).resolve())
+    start, stop = window(market.get("start"), market.get("stop"))
+    cfg = UnwindConfig(feed=market.get("feed", "auto"), start=start, stop=stop, live=mode == "live",
+                       dry_run=broker.get("dry_run", False), **settings)
+    if "latency_ms" in broker:
+        cfg.latency = _number(broker["latency_ms"], "latency_ms") / 1000
+    return run_service(UnwindEngine, cfg, broker["portfolio"], approvals)
+
+
 def run(path: Path) -> Path:
-    """Validate a paper trial, replay its frozen dataset and return the new ledger directory."""
+    """Validate and run the selected service or isolated paper trial. Return its ledger directory."""
     doc = load_config(path)
     if set(doc) != {"market", "broker", "strategy"} or not all(isinstance(v, dict) for v in doc.values()):
         raise ValueError("expected market, broker and strategy mappings")
     market, broker, settings = doc["market"], doc["broker"], doc["strategy"]
+    if market.get("source") == "live":
+        return _service(path, market, broker, settings)
     if set(market) - {"source", "venue", "dataset", "start", "stop"} or market.get("source") != "replay":
         raise ValueError("expected market.source replay")
     if market.get("venue", "kalshi" if "dataset" in market else None) != "kalshi":

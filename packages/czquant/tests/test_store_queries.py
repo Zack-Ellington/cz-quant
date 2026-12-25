@@ -3,6 +3,18 @@ import pytest
 from czquant import Store
 
 
+@pytest.mark.parametrize("root", [None, "", "missing", "."])
+def test_open_existing_never_initializes_a_ledger(tmp_path, monkeypatch, root):
+    monkeypatch.chdir(tmp_path)
+    if root is None:
+        monkeypatch.delenv("STRATEGY_RUNS_DIR", raising=False)
+    else:
+        monkeypatch.setenv("STRATEGY_RUNS_DIR", root)
+    with pytest.raises(ValueError, match="STRATEGY_RUNS_DIR"):
+        Store.open_existing()
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize('pool', [None, 'a'])
 @pytest.mark.parametrize('kinds', [None, (), ('transaction',), ('observation',), ('transaction', 'observation')])
 @pytest.mark.parametrize('observations', [None, (), ('halt',)])
