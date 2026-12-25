@@ -22,10 +22,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
 from czquant import Broker, Store, basket, gapgate
 from czquant.accounting import active_events
+from czquant.accounts import active_pools
 from czquant.basket import classify as classify_legs
 from czquant.basket import ledger_verdicts, price_str
 from czquant.kalshi import Kalshi
@@ -40,7 +42,6 @@ from stream_venue import StreamVenue
 GIT = shutil.which("git") or "git"  # absolute path when available (ruff S607)
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-WS_RUNS = os.path.join(os.environ.get("STRATEGY_RUNS_DIR", os.path.join(REPO_ROOT, "runs")), "diagnostics", os.environ.get("CZQUANT_PORTFOLIO", "sum"))
 APPROVALS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "approvals.json")
 MIN_DAYS = 1 / 24
 APR_CAP = 1e6  # keeps the ledger valid JSON for very short holds
@@ -328,7 +329,7 @@ class TimedPaper(Paper):
 class Diagnostics:
     """Thread-local connections for diagnostics; one economic store for all strategies."""
     def __init__(self, broker):
-        self.root, self.portfolio, self.run = broker.store.root, broker.portfolio, broker.run_id
+        self.root, self.pool_id, self.run = broker.store.root, broker.pool_id, broker.run_id
         self._local = threading.local()
 
     def write(self, event_type, **fields):
@@ -338,7 +339,7 @@ class Diagnostics:
         if store is None:
             store = self._local.store = Store(self.root)
         record = {"kind": event_type, **fields}
-        store.append("observation", record, self.portfolio, self.run)
+        store.append("observation", record, self.pool_id, self.run)
         return record
 
     def close(self):
@@ -348,32 +349,67 @@ class Diagnostics:
             self._local.store = None
 
 
+def select_pool(store: Store, portfolio: str, live: bool) -> str:
+    """Resolve one active, tradable Kalshi pool in an explicitly selected portfolio."""
+    if not isinstance(portfolio, str) or not portfolio.strip():
+        raise ValueError("a portfolio ID is required")
+    group = next((g for g in store.reporting_portfolios() if g["id"] == portfolio), None)
+    if not group or group.get("retired_at"):
+        raise ValueError(f"unknown or retired portfolio {portfolio}; select a portfolio ID, not a pool ID")
+    pools = [p for p in active_pools(store) if p["id"] in group["pools"] and p["venue"] == "kalshi"
+             and not p["metadata"].get("reserve")]
+    if len(pools) != 1:
+        raise ValueError(f"portfolio {portfolio} requires exactly one active non-reserve Kalshi pool")
+    pool = pools[0]
+    mode = "live" if live else "paper"
+    if pool["mode"] != mode:
+        raise ValueError(f"portfolio {portfolio} requires a {mode} pool for this run")
+    if live:
+        sub = pool["metadata"].get("subaccount")
+        exchange = pool["metadata"].get("exchange_index", 0)
+        if type(sub) is not int or not 0 <= sub <= 63 or type(exchange) is not int or exchange != 0:
+            raise ValueError("live unwind requires a mapped Kalshi subaccount on exchange 0")
+    if Path(pool["id"]).name != pool["id"] or pool["id"] in (".", ".."):
+        raise ValueError("expected a pool ID usable as a diagnostics directory name")
+    return pool["id"]
+
+
 class Engine:
     strategy = "kalshi_sum_check"
     config_cls = Config
 
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, *, portfolio: str, approvals: dict[str, list[str]] | None = None):
         self.cfg = cfg
         self.run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
-        self.run_dir = os.path.join(WS_RUNS, self.run_id)
-        os.makedirs(self.run_dir, exist_ok=True)
-        self.account = Store()
-        portfolio = os.environ.get("CZQUANT_PORTFOLIO")
-        if not portfolio:
-            raise ValueError("Set CZQUANT_PORTFOLIO to an explicitly created cash pool")
+        if type(cfg.live) is not bool or type(cfg.dry_run) is not bool:
+            raise ValueError("live and dry_run must be booleans")
         if cfg.dry_run and not cfg.live:
             raise ValueError("dry_run requires live mode")
-        self.venue = StreamVenue(Kalshi(authenticated=False))
-        if cfg.live:
-            # Real taker IOC orders; fills are booked by `czquant monitor account`.
-            adapter = KalshiLive(Kalshi(authenticated=True), dry_run=cfg.dry_run)
-        else:
-            # Orders fill against the streamed books (REST when there is no stream).
-            adapter = TimedPaper(self.venue, latency=cfg.latency)
-        self.broker = Broker(self.account, portfolio, adapter, self.run_id)
-        if self.broker.mode != ("live" if cfg.live else "paper"):
-            raise ValueError(f"pool {portfolio} is a {self.broker.mode} pool; "
-                             f"{'--live needs a live pool' if cfg.live else 'paper runs need a paper pool'}")
+        self.account = Store.open_existing()
+        try:
+            with self.account.transaction():
+                pool_id = select_pool(self.account, portfolio, cfg.live)
+                self.venue = StreamVenue(Kalshi(authenticated=False))
+                if cfg.live:
+                    api = Kalshi(authenticated=not cfg.dry_run)
+                    if not cfg.dry_run and not api.key_id:
+                        raise ValueError("live execution requires Kalshi credentials")
+                    adapter = KalshiLive(api, dry_run=cfg.dry_run)
+                else:
+                    adapter = TimedPaper(self.venue, latency=cfg.latency)
+                self.broker = Broker(self.account, pool_id, adapter, self.run_id, venue="kalshi")
+                self.diagnostics = self.account.root / "diagnostics" / pool_id
+                self.run_dir = self.diagnostics / self.run_id
+                self.run_dir.mkdir(parents=True)
+                revision = subprocess.check_output([GIT, "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+                cfg.bankroll = float(self.broker.state().contributed)
+                self.approvals = load_approvals() if approvals is None else {k: set(v) for k, v in approvals.items()}
+                self.run_config = {**asdict(cfg), "portfolio": portfolio, "pool_id": pool_id,
+                                   "approvals": {k: sorted(v) for k, v in self.approvals.items()}}
+                self.broker.start(self.strategy, revision, self.run_config)
+        except Exception:
+            self.account.close()
+            raise
         self.ledger = Diagnostics(self.broker)
         # Basket legs are submitted concurrently, each thread with its own store
         # connection (SQLite connections can't cross threads); writes still serialize
@@ -384,11 +420,7 @@ class Engine:
         # between baskets, so a trade never waits to replay earlier ones.
         self._recorder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recorder")
         self._status_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="status")
-        revision = subprocess.check_output([GIT, "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
-        cfg.bankroll = float(self.broker.state().contributed)
-        self.broker.start(self.strategy, revision, asdict(cfg))
         self.store = self.venue.store = OrderBookStore(on_update=self._on_book, refill_seconds=cfg.refill_seconds)
-        self.approvals = load_approvals()
         self.discover_client = KalshiClient(max_rps=5)
         self.settle_client = KalshiClient(max_rps=2)
         self.fill_client = KalshiClient(max_rps=5)
@@ -441,7 +473,7 @@ class Engine:
             position["legs"].append({"ticker": lot["market"], "quantity": float(lot["quantity"])})
         # Only the observation kinds read below: heartbeats and other diagnostics grow
         # without bound and used to be reloaded on every heartbeat and every basket.
-        events = active_events(self.account.events(self.broker.portfolio, kinds=("transaction", "observation", "correction"),
+        events = active_events(self.account.events(self.broker.pool_id, kinds=("transaction", "observation", "correction"),
                                                    observations=("halt", "halt_cleared", "basket_settled")))
         # Halts and settled-trade verdicts: czquant.basket.ledger_verdicts, shared with every
         # strategy built from strategies/_template.
@@ -683,7 +715,7 @@ class Engine:
             started = time.monotonic()
             if started - checked_kill >= self.cfg.watchdog_seconds:
                 checked_kill = started
-                if await asyncio.to_thread(os.path.exists, os.path.join(WS_RUNS, "KILL")):
+                if await asyncio.to_thread((self.diagnostics / "KILL").exists):
                     self.halt("kill switch file present")
             await self._allocate()
             await asyncio.sleep(max(0.0, self.cfg.min_scan_seconds - (time.monotonic() - started)))
@@ -981,7 +1013,7 @@ class Engine:
     def _leg_broker(self) -> Broker:
         broker = getattr(self._leg_local, "broker", None)
         if broker is None:
-            broker = Broker(Store(self.account.root), self.broker.portfolio, self.broker.adapter, self.run_id)
+            broker = Broker(Store(self.account.root), self.broker.pool_id, self.broker.adapter, self.run_id)
             self._leg_local.broker = broker
         return broker
 
@@ -1073,8 +1105,8 @@ class Engine:
         self.feed = KalshiWSFeed(self.store) if use_ws else RestPollFeed(self.store, KalshiClient(max_rps=8))
         with open(os.path.join(self.run_dir, "run.json"), "w", encoding="utf-8") as f:  # noqa: ASYNC230 -- once, at startup
             json.dump({"run_id": self.run_id, "started": datetime.now(UTC).isoformat(),
-                       "feed": self.feed.mode, "config": asdict(c), "paper": not c.live}, f, indent=2)
-        self.ledger.write("run_start", feed=self.feed.mode, config=asdict(c), cash=self.cash,
+                       "feed": self.feed.mode, "config": self.run_config, "paper": not c.live}, f, indent=2)
+        self.ledger.write("run_start", feed=self.feed.mode, config=self.run_config, cash=self.cash,
                           resumed_positions=len(self.positions), realized=self.realized)
         self._resume()
         await asyncio.to_thread(self._warm_legs)
@@ -1102,6 +1134,7 @@ class Engine:
             self.ledger.close()
             self._leg_pool.shutdown(wait=True)
             self._recorder.shutdown(wait=True)
+            self._status_pool.shutdown(wait=True)
 
 
 def _duration(s):
@@ -1109,18 +1142,62 @@ def _duration(s):
     return int(h) * 60 + int(m)
 
 
+def run_service(engine_cls, cfg: Config, portfolio: str, approvals: dict[str, list[str]] | None = None) -> Path:
+    """Start a configured service in its market window and return the persistent ledger root."""
+    if not isinstance(portfolio, str) or not portfolio.strip():
+        raise ValueError("specify --portfolio or broker.portfolio")
+    if cfg.feed not in ("auto", "ws", "rest"):
+        raise ValueError("market.feed must be auto, ws or rest")
+    if not isinstance(cfg.exclude_series, str) or type(cfg.require_candidate_approval) is not bool:
+        raise ValueError("expected a series regex and a boolean require_candidate_approval")
+    try:
+        re.compile(cfg.exclude_series)
+    except re.error as exc:
+        raise ValueError("invalid exclude_series pattern") from exc
+    for key, value in asdict(cfg).items():
+        if key in {"feed", "live", "dry_run", "start", "stop", "classes", "require_candidate_approval",
+                   "exclude_series", "survival_table", "hold_trades"}:
+            continue
+        if key in {"min_apr", "max_apr", "max_days", "duration_minutes"} and value is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{key} must be a finite nonnegative number")
+        if key in {"max_sets", "max_open_events", "unwind_attempts"} and (type(value) is not int or value < 1):
+            raise ValueError(f"{key} requires a positive integer")
+        if key in {"max_event_frac", "max_total_frac", "reserve_frac", "min_survival", "miss_loss_frac", "unwind_slippage"} and value > 1:
+            raise ValueError(f"{key} exceeds one")
+        if key in {"discover_minutes", "settle_minutes", "heartbeat_seconds", "watchdog_seconds", "duration_minutes"} and not value:
+            raise ValueError(f"{key} must be positive")
+    if cfg.start is not None:
+        time.sleep(max(0.0, cfg.start - time.time()))
+    if cfg.stop is not None and time.time() >= cfg.stop:
+        raise ValueError("--stop must be in the future")
+    eng = engine_cls(cfg, portfolio=portfolio, approvals=approvals)
+    try:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+                            handlers=[logging.StreamHandler(), logging.FileHandler(eng.run_dir / "run.log")])
+        if cfg.live:
+            log.warning("LIVE%s portfolio %s, pool %s", " DRY RUN" if cfg.dry_run else "", portfolio, eng.broker.pool_id)
+        with contextlib.suppress(KeyboardInterrupt):
+            asyncio.run(eng.run())
+        return eng.account.root
+    finally:
+        eng.account.close()
+
+
 def main(argv=None, engine_cls=None, add_arguments=None):
     """Parse flags and run. Variants pass their Engine subclass and a hook for their own flags."""
     engine_cls = engine_cls or Engine
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    pre = argparse.ArgumentParser(add_help=False)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     pre.add_argument("--preset", choices=["low", "high"], default="low")
     preset, _ = pre.parse_known_args(argv)
     with open(os.path.join(os.path.dirname(__file__), "presets", preset.preset + ".json")) as f:
         d = engine_cls.config_cls(**json.load(f))
     p.add_argument("--preset", choices=["low", "high"], default=preset.preset)
     p.add_argument("--feed", choices=["auto", "ws", "rest"], default=d.feed)
-    p.add_argument("--bankroll", type=float, default=d.bankroll, help="paper capital in dollars (default 1000)")
+    p.add_argument("--portfolio", default=os.environ.get("CZQUANT_PORTFOLIO"), help="existing portfolio ID (or CZQUANT_PORTFOLIO)")
+    p.add_argument("--check-portfolio", action="store_true", help="verify portfolio selection without starting or authenticating")
     p.add_argument("--max-event-frac", type=float, default=d.max_event_frac, help="cap per event, share of bankroll (0.20)")
     p.add_argument("--max-total-frac", type=float, default=d.max_total_frac, help="cap on all open trades (1.0)")
     p.add_argument("--max-open-events", type=int, default=d.max_open_events)
@@ -1181,25 +1258,18 @@ def main(argv=None, engine_cls=None, add_arguments=None):
         p.error(str(exc))
     if stop is not None and a.duration is not None:
         p.error("--stop and --duration cannot be combined")
-    if start is not None:
-        time.sleep(max(0.0, start - time.time()))
-    if stop is not None and time.time() >= stop:
-        p.error("--stop must be in the future")
-    extra = {f: getattr(a, f) for f in engine_cls.config_cls.__dataclass_fields__
-             if f not in Config.__dataclass_fields__ and hasattr(a, f)}
-    cfg = engine_cls.config_cls(feed=a.feed, bankroll=a.bankroll, max_event_frac=a.max_event_frac, max_total_frac=a.max_total_frac,
-                 max_open_events=a.max_open_events, max_sets=a.max_sets, risk_free=a.risk_free, min_net=a.min_net,
-                 min_apr=a.min_apr, max_apr=a.max_apr,
-                 latency=a.latency, cooldown=a.cooldown, miss_cooldown=a.miss_cooldown, exclude_series=a.exclude_series, live=a.live, dry_run=a.dry_run, min_gap_age=a.min_gap_age, max_feed_lag=a.max_feed_lag, survival_table=a.survival_table, min_survival=a.min_survival, miss_loss_frac=a.miss_loss_frac, band=a.band, max_days=a.max_days, unknown_mid_gap=a.unknown_mid_gap,
-                 refill_seconds=a.refill_seconds, reserve_frac=a.reserve_frac, max_leg_skew=a.max_leg_skew,
-                 reserve_max_days=a.reserve_max_days, reserve_min_apr=a.reserve_min_apr, require_candidate_approval=not a.allow_unapproved_candidates,
-                 stale_seconds=a.stale_seconds, discover_minutes=a.discover, settle_minutes=a.settle,
-                 duration_minutes=a.duration, start=start, stop=stop, confirm_seconds=a.confirm, **extra)
-    eng = engine_cls(cfg)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-                        handlers=[logging.StreamHandler(), logging.FileHandler(os.path.join(eng.run_dir, "run.log"))])
-    with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(eng.run())
+    settings = {k: v for k, v in vars(a).items() if k in engine_cls.config_cls.__dataclass_fields__}
+    settings.update(require_candidate_approval=not a.allow_unapproved_candidates, discover_minutes=a.discover,
+                    settle_minutes=a.settle, duration_minutes=a.duration, start=start, stop=stop, confirm_seconds=a.confirm)
+    cfg = engine_cls.config_cls(**settings)
+    try:
+        if a.check_portfolio:
+            with contextlib.closing(Store.open_existing()) as store:
+                print(select_pool(store, a.portfolio, cfg.live))
+        else:
+            run_service(engine_cls, cfg, a.portfolio)
+    except (ValueError, OSError, KeyError) as exc:
+        p.error(str(exc))
 
 
 if __name__ == "__main__":

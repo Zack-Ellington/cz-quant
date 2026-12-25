@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Kalshi sum check with unwind on the cloud VM, streamed order books.
 # Paper by default. With --live (sum-live.service only) it sends real orders to the pool
-# named by CZQUANT_PORTFOLIO; that unit and its arguments are the operator's.
+# selected by --portfolio; that unit and its arguments are the operator's.
 # Started by sum-unwind.service through ~/sum-unwind-paper/cz-quant (paper) and by
 # sum-live.service through ~/sum-unwind/cz-quant (live), each its own deployed checkout.
 set -euo pipefail
@@ -10,7 +10,6 @@ REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 APP=$(cd "$REPO/../.." && pwd -P)
 STRAT=$REPO/strategies/kalshi-sum-check-unwind
 export STRATEGY_RUNS_DIR=${STRATEGY_RUNS_DIR:-$APP/runs}
-export CZQUANT_PORTFOLIO=${CZQUANT_PORTFOLIO:-kalshi-sum-check-unwind-v3}
 
 # The orderbook websocket needs a Kalshi key: KALSHI_API_KEY_ID plus KALSHI_PRIVATE_KEY_PATH.
 # Taken from $APP/kalshi.env if present, otherwise only the KALSHI_* lines of the VM's
@@ -47,10 +46,13 @@ if [[ -z $(git -C "$REPO" branch -r --contains "$SHA") ]]; then
   echo "$(date -u +%FT%TZ) $SHA is on no branch of origin; not starting" >&2
   exit 2
 fi
-mkdir -p "$STRATEGY_RUNS_DIR"
+if [[ ! -f $STRATEGY_RUNS_DIR/accounting.sqlite3 ]]; then
+  echo "missing portfolio ledger in $STRATEGY_RUNS_DIR" >&2
+  exit 2
+fi
 echo "$SHA" > "$STRATEGY_RUNS_DIR/commit.txt"
-echo "$(date -u +%FT%TZ) $SHA $CZQUANT_PORTFOLIO $*" >> "$STRATEGY_RUNS_DIR/commits.log"
-echo "$(date -u +%FT%TZ) starting $CZQUANT_PORTFOLIO at commit $SHA"
+echo "$(date -u +%FT%TZ) $SHA $*" >> "$STRATEGY_RUNS_DIR/commits.log"
+echo "$(date -u +%FT%TZ) starting sum unwind at commit $SHA"
 
 if ! .venv/bin/python -c 'import sys; from kalshi_client import load_credentials; sys.exit(0 if load_credentials()[1] else 1)'; then
   echo "$(date -u +%FT%TZ) no Kalshi key for the websocket; not starting" >&2
