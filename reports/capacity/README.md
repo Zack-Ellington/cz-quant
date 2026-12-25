@@ -45,8 +45,8 @@ without establishing sustainable profit. Check a separate held-out period.
 
 ## Eligibility and capital cost
 
-Open inventory, prepaid balances, pending orders or reservations give null P&L
-and suppress ranking for the whole group. If every trial has zero fills, flat
+Open inventory, prepaid balances, pending orders or reservations give null cash
+P&L and suppress cash ranking for the whole group. If every trial has zero fills, flat
 trials still report zero profit and remain comparable. The diagnostic is
 `no_fills` and ranks are null. In an active window, an idle strategy keeps
 its zero return in the ranking.
@@ -56,6 +56,27 @@ each trading cash flow to the start of the trial. Capital cost is the return
 forgone on the full allocation over that period. Both use the annual effective
 rate supplied by `--rate` (default zero) and a 365-day year. Keep these
 measurements separate to avoid charging capital twice.
+
+## Indicative closing values
+
+`--rank` also reports `marked_pnl` and `marked_usd_per_day`. Flat trials use
+closing cash. For open positions, the [shared valuation policy](../../docs/services/reporting.md)
+uses the closing midpoint or a final payout. `marked_pnl_low` and `marked_pnl_high`
+bound period P&L using the quote envelope. These are estimates. They do not
+guarantee executable prices, depth, exit fees or settlement proceeds.
+
+`marked_rank` orders the daily estimates only if every trial has a complete
+valuation and at least one trial traded. The report keeps the cash ranking
+separate. Check `marked_diagnostic` and each trial's `missing_marks` for absent,
+stale, crossed or conflicting quotes. A wide one-sided book can supply bounds
+without a midpoint. Pending orders, reservations and prepaid balances block
+both rankings.
+
+The report normalizes YES and NO settlement prices to a YES payout per
+ticker. Different payouts for the same ticker suppress both rankings with
+`conflicting_settlements`. An active quote or a different final payout for a
+ticker already settled in another trial suppresses the indicative ranking with
+`conflicting_marks`. The individual trial cash flows remain visible.
 
 ## Recording a trial for ranking
 
@@ -81,3 +102,10 @@ Use the broker for all fills and settlements. End the trial with
 observations and a positive elapsed time. Ranking checks orders, receipts,
 transaction cash flows and recorded fill policies. It relies on the runner
 to verify the recorded data and identify its execution model.
+
+For each held ticker, append a global `market` event before `trial_complete`
+with the same run ID and effective end time. Include `source: trial_close`,
+`ticker`, `market`, `book` and the original receipt time in `received` (Unix
+seconds). Use only data available by the end of the trial. References must
+agree across runs and be at most 120 seconds old. Ordinary fill snapshots
+cannot substitute for these records.

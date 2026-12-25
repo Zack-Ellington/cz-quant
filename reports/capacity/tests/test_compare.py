@@ -23,7 +23,7 @@ def ledger(root, monkeypatch, capital='100', *, run_id=None, settled=True, compl
         now = end
         if settled:
             db.append('transaction', {'reason': 'settlement', 'cash_delta': '1',
-                                      'legs': [{**leg, 'quantity_delta': -1}]}, 'trial')
+                                      'legs': [{**leg, 'quantity_delta': -1, 'price': '1'}]}, 'trial')
         if complete:
             broker.observe('trial_complete', {'samples': 2})
     return root
@@ -120,8 +120,8 @@ EXECUTION = {'execution_model': 'sampled-websocket-v1', 'environment': 'producti
              'clock': {'basis': 'local_receipt'}, 'interval_ms': 100}
 
 
-def candidate(root, *, name='basket', revision='rev', settings=None, execution=None, outcomes=('1',),
-              venue='kalshi', pending=False, days: float = 3, samples=12, run_id=None, **config):
+def candidate(root, *, name='basket', revision='rev', settings=None, execution=None, outcomes=('1',), tickers=('A', 'B'), side='bid',
+              venue='kalshi', pending=False, days: float = 3, samples=12, run_id=None, marks=(), **config):
     now = 1735689600
     with closing(Store(root, effective_time=lambda: now)) as db:
         db.create_pool('trial', venue, config.get('capital', '100'))
@@ -134,8 +134,8 @@ def candidate(root, *, name='basket', revision='rev', settings=None, execution=N
         broker.start(name, revision, controls)
         for i, outcome in enumerate(outcomes):
             now = 1735689600 + i * 86400
-            ticker = 'A' if venue == 'kalshi' else 'PM:A'
-            order = {'ticker': ticker, 'side': 'bid', 'price': '0.49', 'count': '1', 'client_order_id': str(i)}
+            ticker = tickers[i] if venue == 'kalshi' else 'PM:' + tickers[i]
+            order = {'ticker': ticker, 'side': side, 'price': '0.49', 'count': '1', 'client_order_id': str(i)}
             _, refusal = broker.record_basket([order])
             assert not refusal
             if pending:
@@ -146,14 +146,16 @@ def candidate(root, *, name='basket', revision='rev', settings=None, execution=N
             if outcome is not None:
                 broker.settle(next(iter(broker.state().lots)), outcome, {})
         now = 1735689600 + days * 86400
+        for mark in marks:
+            db.append('market', mark, run=broker.run_id)
         broker.observe('trial_complete', {'samples': samples})
     return root
 
 
 def test_rank_cli_uses_equal_capital_all_days_and_realized_drawdown(tmp_path, monkeypatch, capsys):
     roots = [candidate(tmp_path / 'a', outcomes=('1', '0')),
-             candidate(tmp_path / 'b', name='other', outcomes=('0',)),
-             candidate(tmp_path / 'c', revision='new', settings={'size': 2}, outcomes=('1', '1')),
+             candidate(tmp_path / 'b', name='other', tickers=('D',), outcomes=('0',)),
+             candidate(tmp_path / 'c', revision='new', settings={'size': 2}, tickers=('A', 'C'), outcomes=('1', '1')),
              candidate(tmp_path / 'd', settings={'size': 0}, outcomes=())]
     monkeypatch.setattr(sys, 'argv', ['compare.py', '--rank', *map(str, roots), '--rate', '0.05'])
     main()
@@ -242,6 +244,8 @@ def test_no_fills_gives_zero_profit_without_rank(tmp_path):
     result = compare(roots, Decimal(0), rank=True)
     assert result['comparable'] and result['diagnostic'] == 'no_fills'
     assert all(row['rank'] is None and row['net_usd_per_day'] == 0 for row in result['trials'])
+    assert result['marked_diagnostic'] == 'no_fills'
+    assert all(row['marked_rank'] is None for row in result['trials'])
 
 
 @pytest.mark.parametrize('sql, message', [
@@ -258,3 +262,132 @@ def test_corrupt_trial_evidence_fails_closed(tmp_path, sql, message):
         db.db.execute(sql)
     with pytest.raises(ValueError, match=message):
         compare(roots, Decimal(0), rank=True)
+
+
+END = 1735689600 + 3 * 86400
+QUOTE = {'source': 'trial_close', 'ticker': 'A', 'market': {'ticker': 'A', 'status': 'active'},
+         'book': {'yes': [[70, 1]], 'no': [[20, 1]]}, 'received': END - 120}
+
+
+def test_marked_rank_is_separate_from_flat_cash_results(tmp_path):
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[QUOTE])
+    b = candidate(tmp_path / 'b', tickers=('B',), outcomes=('0',))
+    c = candidate(tmp_path / 'c', outcomes=())
+    result = compare([a, b, c], Decimal('0.05'), rank=True)
+    assert not result['comparable'] and result['diagnostic'] == 'unresolved'
+    assert result['marked_comparable'] and result['marked_diagnostic'] is None
+    assert [row['marked_rank'] for row in result['trials']] == [1, 3, 2]
+    assert all(row['rank'] is None for row in result['trials'])
+    held, flat, idle = result['trials']
+    assert held['net_pnl'] is held['discounted_pnl'] is None
+    assert held['marked_pnl'] == Decimal('0.25') and held['marked_usd_per_day'] == Decimal('0.25') / 3
+    assert (held['marked_pnl_low'], held['marked_pnl_high']) == (Decimal('0.20'), Decimal('0.30'))
+    assert idle['marked_pnl'] == 0 and flat['marked_pnl'] == flat['net_pnl']
+    assert 'marked_pnl' not in compare([a, candidate(tmp_path / 'd', capital='250')], Decimal(0))['trials'][0]
+
+
+@pytest.mark.parametrize('change', [
+    {'source': 'paper'}, {'ticker': 'B'}, {'market': {'ticker': 'B', 'status': 'active'}},
+    {'received': END + 0.001}, {'received': END - 120.001}, {'received': None},
+    {'book': {'yes': [[81, 1]], 'no': [[20, 1]]}}, {'book': {'yes': [['bad', 3]]}},
+    {'market': {'status': 'closed'}}, {'market': {'status': 'finalized'}},
+    {'market': {'status': 'finalized', 'result': 'yes', 'settlement_value_dollars': '0'}},
+    {'market': {'status': 'settled', 'settlement_value_dollars': '1'}, 'received': END - 121},
+])
+def test_bad_terminal_reference_excludes_whole_group(tmp_path, change):
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[{**QUOTE, **change}])
+    b = candidate(tmp_path / 'b', tickers=('B',))
+    result = compare([a, b], Decimal(0), rank=True)
+    assert result['marked_diagnostic'] == 'incomplete_marks'
+    assert all(row['marked_rank'] is None for row in result['trials'])
+    assert result['trials'][0]['missing_marks'] == ['A']
+    assert result['trials'][0]['marked_pnl_low'] is None
+
+
+@pytest.mark.parametrize('alteration', [
+    "UPDATE events SET effective_at='2025-01-03T23:59:59.000000+00:00' WHERE type='market'",
+    "UPDATE events SET run_id='other' WHERE type='market'",
+    "UPDATE events SET portfolio_id='trial' WHERE type='market'",
+    "UPDATE events SET sequence=999 WHERE type='market'",
+])
+def test_reference_must_match_end_run_scope_and_precede_completion(tmp_path, alteration):
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[QUOTE])
+    with closing(Store(a)) as db:
+        db.db.execute(alteration)
+    b = candidate(tmp_path / 'b', tickers=('B',))
+    assert not compare([a, b], Decimal(0), rank=True)['marked_comparable']
+
+
+def test_terminal_quote_conflict_within_or_between_trials(tmp_path):
+    other = {**QUOTE, 'book': {'yes': [[5, 1]], 'no': [[90, 1]]}}
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[QUOTE])
+    b = candidate(tmp_path / 'b', outcomes=(None,), marks=[other])
+    c = candidate(tmp_path / 'c', outcomes=(None,), marks=[QUOTE, other])
+    for roots in ([a, b], [a, c]):
+        result = compare(roots, Decimal(0), rank=True)
+        assert not result['marked_comparable']
+        assert all(row['marked_rank'] is None for row in result['trials'])
+
+
+def test_unpriced_envelope_and_pending_orders_have_no_marked_rank(tmp_path):
+    wide = {**QUOTE, 'book': {'yes': [[45, 1]]}}
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[wide])
+    b = candidate(tmp_path / 'b', pending=True, marks=[QUOTE])
+    unpriced, pending = compare([a, b], Decimal(0), rank=True)['trials']
+    assert unpriced['marked_pnl_low'] == Decimal('-0.05') and unpriced['marked_pnl_high'] == Decimal('0.5')
+    assert unpriced['marked_pnl'] is pending['marked_pnl'] is pending['marked_pnl_low'] is None
+    assert unpriced['marked_rank'] is pending['marked_rank'] is None
+
+
+def test_fresh_final_payout_gets_identical_mark_bounds_without_settlement_transaction(tmp_path):
+    final = {**QUOTE, 'market': {'status': 'finalized', 'result': 'yes', 'settlement_value_dollars': '1'},
+             'received': END + 0.0000002, 'book': {}}
+    a = candidate(tmp_path / 'a', outcomes=(None,), marks=[final])
+    b = candidate(tmp_path / 'b')
+    result = compare([a, b], Decimal(0), rank=True)
+    held, flat = result['trials']
+    assert held['marked_pnl'] == held['marked_pnl_low'] == held['marked_pnl_high'] == flat['net_pnl']
+    assert held['marked_rank'] == flat['marked_rank'] == 1 and held['net_pnl'] is None
+
+
+@pytest.mark.parametrize('market', [
+    {'status': 'finalized', 'result': 'yes', 'settlement_value_dollars': '1'},
+    {'status': 'active'},
+])
+def test_settlement_conflicts_with_incompatible_mark_in_either_order(tmp_path, market):
+    settled = candidate(tmp_path / 'settled', outcomes=('0',))
+    held = candidate(tmp_path / 'held', outcomes=(None,), marks=[{**QUOTE, 'market': market}])
+    for roots in ([settled, held], [held, settled]):
+        result = compare(roots, Decimal(0), rank=True)
+        assert not result['marked_comparable'] and result['marked_diagnostic'] == 'conflicting_marks'
+        assert all(row['rank'] is row['marked_rank'] is None for row in result['trials'])
+
+
+def test_opposite_settlement_outcomes_disable_both_rankings(tmp_path):
+    settled_yes = candidate(tmp_path / 'yes', outcomes=('1',))
+    settled_no = candidate(tmp_path / 'no', side='ask', outcomes=('0',))
+    result = compare([settled_yes, settled_no], Decimal(0), rank=True)
+    assert not result['comparable'] and not result['marked_comparable']
+    assert result['diagnostic'] == result['marked_diagnostic'] == 'conflicting_settlements'
+    assert all(row['rank'] is row['marked_rank'] is None for row in result['trials'])
+    assert all(row['net_pnl'] is not None for row in result['trials'])
+    larger = candidate(tmp_path / 'larger', capital='200', outcomes=('0',))
+    allocations = compare([settled_yes, larger], Decimal(0))
+    assert not allocations['comparable'] and allocations['diagnostic'] == 'conflicting_settlements'
+
+
+def test_disagreeing_settlements_within_trial_are_invalid(tmp_path):
+    duplicate = candidate(tmp_path / 'conflict', outcomes=('1', '0'), tickers=('A', 'A'))
+    with pytest.raises(ValueError, match='conflicting settlement payouts'):
+        compare([candidate(tmp_path / 'a'), duplicate], Decimal(0), rank=True)
+
+
+def test_same_outcome_for_opposite_holdings_stays_comparable(tmp_path):
+    a = candidate(tmp_path / 'yes', outcomes=('0.25',))
+    b = candidate(tmp_path / 'no', side='ask', outcomes=('0.25',))
+    final = {**QUOTE, 'market': {'status': 'finalized', 'result': 'scalar', 'settlement_value_dollars': '0.2500'}}
+    c = candidate(tmp_path / 'held', outcomes=(None,), marks=[final])
+    flat = compare([a, b], Decimal(0), rank=True)
+    assert flat['comparable'] and [row['rank'] for row in flat['trials']] == [1, 2]
+    mixed = compare([a, b, c], Decimal(0), rank=True)
+    assert mixed['marked_comparable'] and [row['marked_rank'] for row in mixed['trials']] == [2, 1, 2]
