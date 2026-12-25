@@ -316,7 +316,6 @@ source = { virtual = "." }
 dependencies = [
     { name = "cryptography" },
     { name = "czquant" },
-    { name = "httpx" },
 ]
 
 [package.dev-dependencies]
@@ -330,7 +329,6 @@ dev = [
 requires-dist = [
     { name = "cryptography", specifier = ">=42" },
     { name = "czquant", editable = "../../packages/czquant" },
-    { name = "httpx", specifier = ">=0.28.1" },
 ]
 
 [package.metadata.requires-dev]

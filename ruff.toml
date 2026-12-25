@@ -39,3 +39,5 @@ ignore = [
 
 [lint.per-file-ignores]
 "**/tests/**" = ["S101", "S105", "S106", "S108"]
+# A library of test cases that strategies' tests import: its asserts are the tests.
+"packages/czquant/src/czquant/replay.py" = ["S101"]
