@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [tool.uv]
-# Plain scripts that reuse the sum-check strategy's feed (feeds.py, kalshi_client.py).
+# Plain scripts, not an installable package.
 package = false
 # OneDrive rejects the hardlinks uv uses by default, which leaves a half-built .venv.
 link-mode = "copy"
@@ -27,8 +27,6 @@ typeCheckingMode = "basic"
 venvPath = "."
 venv = ".venv"
 exclude = ["tests", ".venv"]
-# The recorder subclasses the sum-check trader's websocket feed instead of copying it.
-extraPaths = ["../../strategies/kalshi-sum-check-unwind"]
 
 [tool.pytest.ini_options]
-pythonpath = [".", "../../strategies/kalshi-sum-check-unwind"]
+pythonpath = ["."]

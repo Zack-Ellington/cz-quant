@@ -4,8 +4,8 @@
     for ts_us, ticker, book, rec in replay("~/tape", start, end, {"KXFOO-25-A"}):
         print(ts_us, ticker, book.top_yes, book.top_no)
 
-Books are the sum-check trader's own `feeds.LocalBook`, rebuilt with the same parsing
-(`feeds._levels`, `feeds._price`), so a replayed book matches what the live store held.
+Books are the live feed's own `czquant.kalshi_feed.LocalBook`, rebuilt with the same parsing
+(`snapshot_levels`, `delta_change`), so a replayed book matches what the live store held.
 Each hour file opens with a checkpoint of every book, so replay of a range reads only
 from the top of the hour containing `start` (silently) and yields from `start` on.
 """
@@ -16,9 +16,9 @@ from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
-import _strategy_path  # noqa: F401  (before feeds)
-from feeds import LocalBook, _levels, _price
 import json
+
+from czquant.kalshi_feed import LocalBook, delta_change, snapshot_levels
 
 from tape_format import files, iter_raw_lines
 
@@ -67,7 +67,7 @@ class Replayer:
         if typ in ("snapshot", "delta"):
             p = p["msg"]  # the websocket frame; book fields are in its msg
         if typ == "snapshot":
-            self.books.setdefault(ticker, LocalBook()).snapshot(_levels(p, "yes"), _levels(p, "no"))
+            self.books.setdefault(ticker, LocalBook()).snapshot(snapshot_levels(p, "yes"), snapshot_levels(p, "no"))
             return ticker
         if typ == "checkpoint":
             self.books.setdefault(ticker, LocalBook()).snapshot(
@@ -77,9 +77,7 @@ class Replayer:
             b = self.books.get(ticker)
             if b is None:  # the live feed ignores a change to a book it holds no snapshot of
                 return None
-            dollars = "price_dollars" in p
-            price = _price(p["price_dollars"] if dollars else p["price"], dollars)
-            b.apply_delta(p["side"], price, float(p["delta_fp"] if "delta_fp" in p else p["delta"]))
+            b.apply_delta(*delta_change(p))
             return ticker
         if typ == "gap":  # the feed dropped this book; it is unknown until the next snapshot
             self.books.pop(ticker, None)

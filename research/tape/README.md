@@ -15,19 +15,19 @@ rebuild books at millisecond resolution.
 
 ## How it records
 
-`record.py` subclasses the sum-check trader's own `feeds.KalshiWSFeed`
-(`strategies/kalshi-sum-check-unwind/feeds.py`, unchanged) and its `OrderBookStore`.
+`record.py` subclasses `czquant.kalshi_feed.KalshiWSFeed`, the feed the sum-check trader
+uses, and its `OrderBookStore`.
 The feed calls the store's `snapshot()`/`delta()` for exactly the messages it accepts
 (sequence checked, live subscription, a delta only onto a held book). The recording store
 writes the websocket frame verbatim at that point, so the tape holds what the live store
 applied, with no second parse. The feed's sequence-gap resubscriptions and its reconnects
 are written as `gap`, `resubscribe`, `connect` and `disconnect` events. Credentials come
-from `kalshi_client.load_credentials()` (environment only). The run script sources the
+from `KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY_PATH` (environment only). The run script sources the
 `KALSHI_*` lines the same way `deploy/sum-unwind/run.sh` does.
 
 **Markets.** By default it records every active market of the events the sum-check discovery
 scans: mutually exclusive, two or more active legs, series not matched by the trader's
-`EXCLUDE_SERIES`. It skips the trader's price-band and class filters, so the tape also
+`EXCLUDE_SERIES` (`record.py` keeps its own copy of that list). It skips the trader's price-band and class filters, so the tape also
 covers events that are not near an arb today. `--series S` (repeatable) adds every open
 market of a series. `--category C` restricts to categories. `--exclude REGEX` replaces
 the exclusion list. The universe is refreshed every `--refresh-minutes` (default 10). New
@@ -78,7 +78,7 @@ and deletes older day directories. It checks once an hour.
 from tape_reader import replay, best
 
 for ts_us, ticker, book, rec in replay("~/tape", "2026-12-21T22:00", "2026-12-21T23:00", {"KXFOO-A"}):
-    bid, ask = best(book)          # book is feeds.LocalBook: .yes/.no {price: qty}, .top_yes/.top_no
+    bid, ask = best(book)          # book is kalshi_feed.LocalBook: .yes/.no {price: qty}, .top_yes/.top_no
 ```
 
 `replay()` applies records in arrival order with the trader's own `LocalBook` and parsing
@@ -107,8 +107,8 @@ read the VM's own `stats:` log line (every 5 min, `interval_cpu_pct`) after inst
 
 Where the CPU goes (cProfile and a microbenchmark of `handle()` with 105k synthetic frames):
 
-- **Recording itself is small:** the trader's `KalshiWSFeed.handle()` costs ~25 µs a frame.
-  Recording adds ~11 µs (gzip 1) or ~21 µs (gzip 6). At 2,000 frames/s that is about 2% of a core.
+- **Recording itself is small:** the trader's `KalshiWSFeed.handle()` costs ~25 Âµs a frame.
+  Recording adds ~11 Âµs (gzip 1) or ~21 Âµs (gzip 6). At 2,000 frames/s that is about 2% of a core.
 - **The rest is the feed and its upkeep, which the trader pays too at its smaller scale:**
   JSON parsing (mostly the ~50k snapshots at every connect), TLS reads and asyncio on Windows.
   Discovery reads every open event over REST every 10 minutes, with a new TLS handshake per

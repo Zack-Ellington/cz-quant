@@ -1,12 +1,11 @@
 """Record raw Kalshi order-book websocket traffic to the tape (see tape_format.py).
 
-The websocket is the sum-check trader's own `feeds.KalshiWSFeed`, subclassed: every
+The websocket is `czquant.kalshi_feed.KalshiWSFeed`, the feed the traders use, subclassed: every
 message the feed accepts into its book store is written as it arrived, and its
-sequence-gap resubscriptions and reconnects are written as events. The trader's code
-is not changed.
+sequence-gap resubscriptions and reconnects are written as events.
 
 Markets: every open market of the events the sum-check discovery looks at (mutually
-exclusive, two or more active legs, series not in its EXCLUDE_SERIES), plus all open
+exclusive, two or more active legs, series not in EXCLUDE_SERIES), plus all open
 markets of each --series, refreshed every --refresh-minutes.
 
     uv run python record.py --root ~/tape [--series KXFED --series KXCPI] [--keep-days 90]
@@ -25,18 +24,39 @@ import subprocess
 import time
 from pathlib import Path
 
-import _strategy_path  # noqa: F401  (before feeds)
-from feeds import KalshiWSFeed, OrderBookStore
-from kalshi_client import KalshiClient
+from czquant.kalshi import Kalshi
+from czquant.kalshi_feed import KalshiWSFeed, OrderBookStore
 from tape_format import TapeWriter, free_space_guard, now_us, prune, raw_line, record, recover
 
 log = logging.getLogger("tape")
 
 
-def default_exclude() -> str:
-    from paper_ws import EXCLUDE_SERIES  # the trader's own list, so the two never drift
+REST_URL = "https://api.elections.kalshi.com/trade-api/v2"  # the exchange the websocket is on
+# Copied from kalshi-sum-check-unwind/paper_ws.py: projects never import each other. When the
+# trader's list changes, change this one too, or pass --exclude.
+EXCLUDE_SERIES = (r"^KX(ATP|WTA|ITF|DAVIS|UNITEDCUP|CS2|DOTA|LOL|VALORANT|R6|OW|COD|RL)"
+                  r"|^KX(EPL|SERIEA|LALIGA|BUNDES|LIGUE|UCL|UEL|UECL|MLS|SOCCER|FACUP|EFL|EREDIV|LIGAMX|BRASIL"
+                  r"|SAUDI|COPA|ARGPREM|SCOTPREM|PORT|TURK|NBA|WNBA|NCAAMB|NCAAWB|EUROLEAGUE|NBL|CBA|NFL|NCAAF"
+                  r"|NHL|KHL|AHL|SHL|MLB|NPB|KBO).*(GAME|MATCH)$")
 
-    return EXCLUDE_SERIES
+
+class EventLister:
+    """Open events with their markets, at most `max_rps` pages a second."""
+
+    def __init__(self, api: Kalshi, max_rps: float):
+        self.api, self.pause = api, 1.0 / max_rps
+
+    def iter_open_events(self, series_ticker: str | None = None):
+        params = {"status": "open", "with_nested_markets": "true", "limit": 200}
+        if series_ticker:
+            params["series_ticker"] = series_ticker
+        while True:
+            page = self.api.get("/events", params)
+            yield from page.get("events") or []
+            if not page.get("cursor"):
+                return
+            params["cursor"] = page["cursor"]
+            time.sleep(self.pause)
 
 
 class RecordingStore(OrderBookStore):
@@ -86,10 +106,10 @@ class RecordingStore(OrderBookStore):
 class RecordingFeed(KalshiWSFeed):
     """KalshiWSFeed that writes what it applies, and its gap and reconnect events."""
 
-    def __init__(self, writer, credentials=None, **kw):
+    def __init__(self, writer, credentials, **kw):
         self.writer = writer
         store = RecordingStore(writer, on_stream=self._stream_event)
-        super().__init__(store, credentials=credentials, **kw)
+        super().__init__(store, credentials, **kw)
         self.rstore = store
 
     @property
@@ -121,7 +141,7 @@ class RecordingFeed(KalshiWSFeed):
             self.put(record("resubscribe", t, {"old_sid": sid}))
 
 
-def discover(client: KalshiClient, exclude: str, extra_series: list[str], categories: set[str]) -> set[str]:
+def discover(client: EventLister, exclude: str, extra_series: list[str], categories: set[str]) -> set[str]:
     tickers = set()
     for ev in client.iter_open_events():
         if categories and (ev.get("category") or "") not in categories:
@@ -154,8 +174,9 @@ class Recorder:
         for f in recover(self.root):
             log.warning("recovered crashed part file into %s", f)
         self.writer = TapeWriter(self.root, compresslevel=args.compresslevel, on_rotate=self._checkpoint)
-        self.feed = RecordingFeed(self.writer)
-        self.client = KalshiClient(max_rps=args.max_rps)
+        api = Kalshi(base_url=REST_URL)
+        self.feed = RecordingFeed(self.writer, (api.key_id, api.key))
+        self.client = EventLister(api, args.max_rps)
         self.sha = commit()
         self.started = time.time()
         self.stop = asyncio.Event()
@@ -177,7 +198,7 @@ class Recorder:
         return out
 
     async def universe_loop(self):
-        exclude = default_exclude() if self.args.exclude is None else self.args.exclude
+        exclude = EXCLUDE_SERIES if self.args.exclude is None else self.args.exclude
         if self.args.also_exclude:
             exclude = "|".join(f"(?:{x})" for x in [exclude, *self.args.also_exclude] if x)
         while True:
@@ -254,7 +275,7 @@ def parse_args(argv=None):
     p.add_argument("--root", default=os.environ.get("TAPE_ROOT", "~/tape"), help="tape directory")
     p.add_argument("--series", action="append", default=[], help="also record every open market of this series")
     p.add_argument("--category", action="append", default=[], help="only events in this category (repeatable)")
-    p.add_argument("--exclude", default=None, help="series regex to skip (default: the sum-check's EXCLUDE_SERIES)")
+    p.add_argument("--exclude", default=None, help="series regex to skip (default: EXCLUDE_SERIES)")
     p.add_argument("--also-exclude", action="append", default=[],
                    help="series regex to skip in addition to --exclude (repeatable)")
     p.add_argument("--refresh-minutes", type=float, default=10.0)

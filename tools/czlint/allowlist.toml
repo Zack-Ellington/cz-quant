@@ -202,6 +202,15 @@ added = "2026-12-24"
 
 [[allow]]
 rule = "CZ009"
+path = "research/tape/record.py"
+key = "pyright:reportIncompatibleVariableOverride"
+count = 1
+reason = "The recording store turns the feed's stream_since attribute into a property to notice connects and drops."
+owner = "Zack-Ellington"
+added = "2026-12-25"
+
+[[allow]]
+rule = "CZ009"
 path = "strategies/2026-midterm-dependence-arbitrage/src/strategy/checks.py"
 key = "noqa:E731"
 count = 2

@@ -3,11 +3,12 @@ import gzip
 import json
 import os
 from datetime import datetime, timezone
+from typing import Any, cast
 
 import pytest
 
 import tape_format as tf
-from record import RecordingFeed, discover
+from record import EXCLUDE_SERIES, EventLister, RecordingFeed, discover
 from tape_reader import Replayer, best, records, replay
 
 H = 3_600_000_000
@@ -237,13 +238,26 @@ class FakeClient:
                "markets": [{"ticker": "R1", "status": "active"}, {"ticker": "R2", "status": "active"}]}
 
 
-def test_discover_matches_sum_check_universe():
-    from record import default_exclude
+def test_event_lister_follows_every_page_and_paces_itself(monkeypatch):
+    calls, naps = [], []
 
-    c = FakeClient()
-    assert discover(c, default_exclude(), [], set()) == {"P1", "P2"}  # type: ignore[arg-type]
-    assert discover(c, default_exclude(), ["KXEXTRA"], set()) == {"P1", "P2", "X1"}  # type: ignore[arg-type]
-    assert discover(c, default_exclude(), [], {"Sports"}) == set()  # type: ignore[arg-type]
+    class Api:
+        def get(self, path, params):
+            calls.append((path, dict(params)))
+            return {"events": [{"n": len(calls)}], "cursor": "next" if len(calls) == 1 else ""}
+
+    monkeypatch.setattr("record.time.sleep", naps.append)
+    assert list(EventLister(cast(Any, Api()), 2.0).iter_open_events("KXFED")) == [{"n": 1}, {"n": 2}]
+    assert [p.get("cursor") for _, p in calls] == [None, "next"]
+    assert all(path == "/events" and p["series_ticker"] == "KXFED" for path, p in calls)
+    assert naps == [0.5]
+
+
+def test_discover_matches_sum_check_universe():
+    c = cast(Any, FakeClient())
+    assert discover(c, EXCLUDE_SERIES, [], set()) == {"P1", "P2"}
+    assert discover(c, EXCLUDE_SERIES, ["KXEXTRA"], set()) == {"P1", "P2", "X1"}
+    assert discover(c, EXCLUDE_SERIES, [], {"Sports"}) == set()
 
 
 def test_free_space_guard_deletes_oldest_then_stops(tmp_path):

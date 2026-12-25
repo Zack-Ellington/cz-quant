@@ -37,7 +37,7 @@ fi
 mkdir -p "$TAPE_ROOT" "$APP/logs"
 echo "$(date -u +%FT%TZ) $SHA $*" >> "$APP/commits.log"
 echo "$(date -u +%FT%TZ) starting tape recorder at commit $SHA into $TAPE_ROOT"
-if ! .venv/bin/python -c 'import _strategy_path, sys; from kalshi_client import load_credentials; sys.exit(0 if load_credentials()[1] else 1)'; then
+if ! .venv/bin/python -c 'import sys; from czquant.kalshi import Kalshi; sys.exit(0 if Kalshi().key else 1)'; then
   echo "$(date -u +%FT%TZ) no Kalshi key for the websocket; not starting" >&2; exit 2
 fi
 exec .venv/bin/python record.py --root "$TAPE_ROOT" "$@"
