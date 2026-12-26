@@ -2,7 +2,9 @@
 import json
 from dataclasses import asdict
 
+import latency
 import pytest
+import rolling
 import runner
 import trader
 from czquant import Store
@@ -37,6 +39,9 @@ def test_yaml_resolves_relative_pair_and_existing_portfolio(tmp_path, monkeypatc
 
 @pytest.mark.parametrize('old,new', [
     ('portfolio: game', 'portfolio: missing'),
+    ('portfolio: game', 'portfolio: k'),
+    ('portfolio: game', 'portfolio: {kalshi: k, polymarket_us: u}'),
+    ('portfolio: game', 'portfolio: null'),
     ('pair_index: 0', 'pair_index: -1'),
     ('pair_index: 0', 'pair_index: 10'),
     ('mode: paper', 'mode: live'),
@@ -118,3 +123,49 @@ def test_config_accepts_streaming_execution_settings(tmp_path, monkeypatch):
     assert cfg.execution_websocket and cfg.profit_slippage
     assert cfg.quote_max_age == 1.5 and cfg.interval_seconds == 0.1
     store.close()
+
+
+@pytest.mark.parametrize('problem', ['retired', 'reserve', 'wrong_venue', 'extra'])
+def test_portfolio_must_be_an_active_pair_of_trading_pools(tmp_path, monkeypatch, problem):
+    store, path = prepare(tmp_path, monkeypatch)
+    if problem == 'retired':
+        store.append('observation', {'kind': 'portfolio_retired', 'portfolio': 'game'})
+    elif problem == 'reserve':
+        store.db.execute("UPDATE portfolios SET metadata=? WHERE id='k'", (json.dumps({'reserve': True}),))
+    else:
+        store.create_pool('p', 'polymarket', '10')
+        store.create_portfolio('other', ['k', 'p'] if problem == 'wrong_venue' else ['k', 'p', 'u'])
+        path.write_text(path.read_text().replace('portfolio: game', 'portfolio: other'))
+    with pytest.raises(ValueError, match='portfolio'):
+        runner.load_experiment(str(path))
+    store.close()
+
+
+def test_rolling_refuses_pool_mapping_before_discovery(tmp_path, monkeypatch):
+    store, path = prepare(tmp_path, monkeypatch)
+    path.write_text('portfolio: {kalshi: k, polymarket_us: u}\nmode: paper\nrolling: {}\n')
+    monkeypatch.setattr(rolling, 'Kalshi', lambda **kwargs: pytest.fail('must not start discovery'))
+    with pytest.raises(SystemExit):
+        rolling.main(['--config', str(path)])
+    store.close()
+
+
+@pytest.mark.parametrize('portfolio', ['game', {'kalshi': 'k', 'polymarket_us': 'u'}])
+def test_latency_resolves_current_and_archived_configs(tmp_path, monkeypatch, portfolio):
+    store, path = prepare(tmp_path, monkeypatch)
+    path.write_text(json.dumps({'portfolio': portfolio}))
+    calls = []
+    monkeypatch.setattr(latency, 'read', lambda db, pools, after: calls.append(set(pools)) or [])
+    latency.main(['--config', str(path)])
+    assert calls == [{'k', 'u'}]
+    store.close()
+
+
+def test_mistyped_ledger_path_does_not_initialize_a_new_store(tmp_path, monkeypatch):
+    store, path = prepare(tmp_path, monkeypatch)
+    store.close()
+    missing = tmp_path / 'staet'
+    monkeypatch.setenv('STRATEGY_RUNS_DIR', str(missing))
+    with pytest.raises(ValueError, match='STRATEGY_RUNS_DIR'):
+        runner.load_experiment(str(path))
+    assert not missing.exists()

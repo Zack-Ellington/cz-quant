@@ -1,4 +1,4 @@
-"""Conditional valuation of a frozen Kalshi replay using its original market evidence."""
+"""Conditional valuation of a Kalshi replay using its original market evidence."""
 
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -7,7 +7,7 @@ from typing import Any
 
 from czquant import report
 from czquant.accounting import State
-from czquant.kalshi_universe import KalshiUniverse
+from czquant.kalshi_universe import KalshiUniverse, history_root
 from czquant.report import timestamp
 from czquant.store import decimal
 from market_evidence import consistent
@@ -27,23 +27,32 @@ def factor(rate: Decimal, first: datetime, last: datetime) -> Decimal:
 class ClosingUniverse:
     """Share one archive replay at one exclusive cutoff across all comparison trials."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path | None):
         self.path = path
         self.market: KalshiUniverse | None = None
         self.catalog: dict[str, Row] = {}
 
-    def load(self, row: Row, start: datetime, end: datetime) -> KalshiUniverse:
+    def load(self, row: Row, start: datetime, end: datetime, saved: str | None) -> KalshiUniverse:
         execution = row['execution']
         if row['venue'] != 'kalshi' or execution['execution_model'] != 'sampled-websocket-v1':
             raise ValueError('unwind settlement requires a Kalshi universe replay')
         if self.market is None:
-            market = KalshiUniverse.replay(self.path, stop=end)
+            if 'history_session' in execution:
+                market = KalshiUniverse.replay_range(self.path or history_root(saved), start=start, stop=end,
+                                                     session=execution['history_session'])
+            elif self.path is not None:
+                market = KalshiUniverse.replay(self.path, stop=end)
+            else:
+                raise ValueError('legacy settlement requires an archive')
             if not market.advance():
                 raise ValueError('no market observations before cutoff')
             market.advance_to(end.timestamp())
             self.market = market
             self.catalog = {event['event_ticker']: event for event in market.events}
         info = self.market.info
+        if 'history_session' in execution and (execution['history_session'] != info['session']
+                or self.market.start != start.timestamp() or row['settings'].get('start') != start.timestamp()):
+            raise ValueError('settlement requires the matching session and market.start')
         if (row['dataset_sha256'] != info['sha256'] or
                 any(execution.get(key) != info[key] for key in ('manifest_sha256', 'environment', 'interval_ms', 'clock'))):
             raise ValueError('settlement archive does not match the trial')
@@ -52,10 +61,11 @@ class ClosingUniverse:
             raise ValueError('settlement requires a matching explicit market.stop and covered window')
         return self.market
 
-    def value(self, row: Row, state: State, trading: list[tuple[datetime, Decimal]], rate: Decimal) -> Row:
+    def value(self, row: Row, state: State, trading: list[tuple[datetime, Decimal]], rate: Decimal,
+              saved: str | None) -> Row:
         """Discount actual cash flows, projected payments and residual inventory to the trial start."""
         start, end = timestamp(row['start']), timestamp(row['end'])
-        market = self.load(row, start, end)
+        market = self.load(row, start, end, saved)
         flows, residual = project(list(state.lots.values()), self.catalog, end)
         for ticker, payout in row['settled_yes_payouts'].items():
             evidence = market.market(ticker)

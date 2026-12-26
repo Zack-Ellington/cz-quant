@@ -31,12 +31,12 @@ settled that leg as NO with a zero YES payout.
 ## Replay a recording
 
 Use a sealed [Kalshi market recording](../../docs/services/market-monitor.md).
-Keep the recording directory or JSONL file and its manifest together outside
-the checkout. Each trial creates a new isolated paper pool and accounting
-ledger. Paths resolve relative to the YAML.
-
-For a multi-event trial, set `market.dataset` to the archive directory
-containing `universe.json`. The same CLI accepts a single event recording.
+Set `KALSHI_HISTORY_DIR` to the [recording root](../../docs/services/market-monitor.md#replay-a-date-range).
+Choose a window within one continuous session. Collection can continue.
+Each trial uses a fresh paper ledger with its own capital and rejects
+`broker.portfolio`. Output paths resolve relative to the YAML.
+For an explicit archive or single-event recording, `market.dataset` still
+accepts a path relative to the YAML.
 All events in one trial compete for the same cash. The strategy ranks
 visible opportunities by descending APR, with event ticker as the tie
 breaker. After each basket it rechecks depth, risk limits, open slots
@@ -47,7 +47,9 @@ with their original receipt times. Only actual payouts and fills change cash.
 ```yaml
 market:
   source: replay
-  dataset: event.jsonl
+  venue: kalshi
+  start: "2026-12-25T22:59:20Z"
+  stop: "2026-12-25T23:00:50Z"
 broker:
   mode: paper
   capital: 100
@@ -73,10 +75,10 @@ uv run --locked --project reports/capacity python reports/capacity/compare.py \
   "$TRIAL_DIR/trial-100" "$TRIAL_DIR/trial-1000" --rate 0.05
 ```
 
-Optional `market.start` and `market.stop` accept ISO timestamps with a UTC
-offset. Start is inclusive. Stop is exclusive. A growing or interrupted
-universe archive requires an explicit `market.stop` within its sealed
-coverage. Use a window with at least two observations. A trial starts flat
+Date-range replay requires `market.start` and `market.stop` as ISO timestamps
+with a UTC offset. Start is inclusive. Stop is exclusive. Only explicit
+dataset paths support omitted bounds. A growing or interrupted universe
+archive always requires a stop within sealed coverage. Use a window with at least two observations. A trial starts flat
 with the books available at that instant. The trial clock advances through gap timers,
 order arrivals, repair attempts and reconciliation. Settlement requires a
 recorded final payout. An unresolved position remains open. A truncated
@@ -124,21 +126,71 @@ hash is logged. With that table, `strategy.miss_loss_frac` defaults to 0.024.
 
 ## Run the service
 
-Use a separate paper cash pool, so this strategy's results can be compared with
-the base sum check and the retry variant.
+The service reads current market data and resumes an existing portfolio. Use
+one active Kalshi trading pool in the selected mode. Other venues stay untouched.
+The broker reads capital and open positions from that pool at each startup.
+Set [STRATEGY_RUNS_DIR](../../docs/cli.md#state-directory) before creating or
+selecting a portfolio. Run the following commands from the repository root.
 
-```bash
-uv sync
-uv run czquant pool sum-unwind --venue kalshi --cash 1000
-export STRATEGY_RUNS_DIR=... CZQUANT_PORTFOLIO=sum-unwind
-uv run python unwind.py --preset low --feed rest
+For a new paper allocation, save this as `portfolio.yaml` outside the checkout.
+If you already have a Kalshi paper pool, use its string ID in `pools` instead
+of the new pool definition to retain its history.
+
+```yaml
+id: sum-paper
+pools:
+  - id: sum-paper-kalshi
+    venue: kalshi
+    cash: 1000
 ```
 
-Every flag of the base trader works here (`--help` lists them). The engine is a
-local copy of the base strategy's modules, presets and `approvals.json`; edit
-them here without affecting the base strategy.
+Create the portfolio once. Save a separate `service.yaml` in the same directory.
+This configuration simulates fills with a 20 ms latency using public REST books.
 
-Paper and live services accept optional `--start` and `--stop` timestamps with
+```yaml
+market:
+  source: live
+  venue: kalshi
+  feed: rest
+broker:
+  mode: paper
+  portfolio: sum-paper
+  latency_ms: 20
+strategy:
+  max_sets: 500
+  max_event_frac: 0.20
+  reserve_frac: 0.30
+  min_gap_age: 0.05
+```
+
+```bash
+uv run --locked czquant portfolios create --config "$EXPERIMENT_DIR/portfolio.yaml"
+uv run --locked czquant strategy kalshi-sum-check-unwind --config "$EXPERIMENT_DIR/service.yaml"
+```
+
+On restart, run only the second command. `market.feed` defaults to `auto` and
+also accepts `ws` or `rest`. The paper latency defaults to 300 ms. Strategy
+settings include the sizing and entry parameters above, `unwind_slippage`,
+`unwind_delay`, `unwind_attempts` and a list of `hold_trades` IDs. A
+`survival_table` path resolves relative to the config. By default the service
+reads `approvals.json`. An explicit `strategy.approvals` replaces that list.
+
+**Real orders require explicit live mode.** Select a separately mapped
+[live allocation](../../docs/services/kalshi-broker.md#live-cash-pools) on
+exchange 0, set `broker.mode: live`, remove `latency_ms` and supply that
+portfolio ID. Use `broker.dry_run: true` to record requests without sending
+orders. Live execution otherwise requires credentials and can trade immediately.
+Keep the independent [account monitor](../../docs/services/account-monitor.md)
+running for live fills and settlements. Run `czquant monitor marks` for paper
+settlements.
+
+For direct service flags, run `uv run --locked python unwind.py --help` from
+this strategy directory. Supply `--portfolio sum-paper` or set
+`CZQUANT_PORTFOLIO` to the portfolio ID. Add `--check-portfolio` to print the
+resolved pool without opening a feed or submitting orders. The direct CLI
+defaults to paper. Only `--live` selects live execution.
+
+Use optional `market.start` and `market.stop` (or `--start` and `--stop`) with
 UTC offsets. The process waits until start before opening the service. At stop
 it blocks new baskets and lets active orders and their repairs finish. Use
 either `--stop` or `--duration`. Independent monitors must continue while

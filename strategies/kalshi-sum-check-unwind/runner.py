@@ -1,4 +1,4 @@
-"""Replay a recorded Kalshi event or universe into one isolated paper allocation."""
+"""Run Kalshi unwind on an existing portfolio or replay into a fresh paper ledger."""
 
 from __future__ import annotations
 
@@ -16,14 +16,14 @@ from arrival import ArrivalBooks
 from czquant import Broker, Store, gapgate
 from czquant.basket import classify, stranded
 from czquant.config import load_config
-from czquant.kalshi_market import KalshiMarket
+from czquant.kalshi_market import KalshiMarket, window
 from czquant.kalshi_tape import tape_info
-from czquant.kalshi_universe import KalshiUniverse
+from czquant.kalshi_universe import KalshiUniverse, history_root
 from czquant.monitor import market_pass, record_trial_marks, universe_pass
 from czquant.paper import Paper
 from czquant.store import encode
 from feeds import OrderBookStore
-from paper_ws import GIT, REPO_ROOT, Quote
+from paper_ws import GIT, REPO_ROOT, Quote, run_service
 from unwind import UnwindConfig, UnwindEngine
 
 
@@ -309,14 +309,50 @@ def _approvals(value) -> dict[str, list[str]]:
     return result
 
 
+def _service(path: Path, market: dict, broker: dict, settings: dict) -> Path:
+    if market.get("venue") != "kalshi" or market.keys() - {"source", "venue", "feed", "start", "stop"}:
+        raise ValueError("market.source live requires venue kalshi and optional feed, start or stop")
+    mode = broker.get("mode")
+    if mode not in ("paper", "live") or "portfolio" not in broker:
+        raise ValueError("expected broker.mode paper or live and broker.portfolio")
+    allowed = {"mode", "portfolio", "latency_ms" if mode == "paper" else "dry_run"}
+    if broker.keys() - allowed:
+        raise ValueError(f"unexpected {mode} broker field for a persistent run")
+    managed = {"bankroll", "feed", "start", "stop", "live", "dry_run", "latency", "duration_minutes", "classes"}
+    unknown = settings.keys() - (UnwindConfig.__dataclass_fields__.keys() - managed) - {"approvals"}
+    if unknown:
+        raise ValueError(f"unknown service settings: {sorted(unknown)}")
+    approvals = _approvals(settings.pop("approvals")) if "approvals" in settings else None
+    holds = settings.get("hold_trades", [])
+    if not isinstance(holds, list) or not all(isinstance(t, str) and t.strip() for t in holds):
+        raise ValueError("hold_trades requires a list of trade IDs")
+    if "survival_table" not in settings and {"min_survival", "miss_loss_frac", "survival_prior"} & settings.keys():
+        raise ValueError("survival settings require a survival_table")
+    if "survival_table" in settings:
+        table = settings["survival_table"]
+        if not isinstance(table, str) or not table.strip() or not (path.parent / table).is_file():
+            raise ValueError("survival_table requires an existing file")
+        settings["survival_table"] = str((path.parent / table).resolve())
+    start, stop = window(market.get("start"), market.get("stop"))
+    cfg = UnwindConfig(feed=market.get("feed", "auto"), start=start, stop=stop, live=mode == "live",
+                       dry_run=broker.get("dry_run", False), **settings)
+    if "latency_ms" in broker:
+        cfg.latency = _number(broker["latency_ms"], "latency_ms") / 1000
+    return run_service(UnwindEngine, cfg, broker["portfolio"], approvals)
+
+
 def run(path: Path) -> Path:
-    """Validate a paper trial, replay its frozen dataset and return the new ledger directory."""
+    """Validate and run the selected service or isolated paper trial. Return its ledger directory."""
     doc = load_config(path)
     if set(doc) != {"market", "broker", "strategy"} or not all(isinstance(v, dict) for v in doc.values()):
         raise ValueError("expected market, broker and strategy mappings")
     market, broker, settings = doc["market"], doc["broker"], doc["strategy"]
-    if set(market) - {"source", "dataset", "start", "stop"} or market.get("source") != "replay" or "dataset" not in market:
-        raise ValueError("expected market.source replay and market.dataset")
+    if market.get("source") == "live":
+        return _service(path, market, broker, settings)
+    if set(market) - {"source", "venue", "dataset", "start", "stop"} or market.get("source") != "replay":
+        raise ValueError("expected market.source replay")
+    if market.get("venue", "kalshi" if "dataset" in market else None) != "kalshi":
+        raise ValueError("expected market.venue kalshi")
     if set(broker) != {"mode", "capital", "output", "latency_ms"} or broker["mode"] != "paper":
         raise ValueError("expected broker.mode paper with capital, output and latency_ms")
     capital = _number(broker["capital"], "capital")
@@ -341,11 +377,15 @@ def run(path: Path) -> Path:
             raise ValueError(f"{key} exceeds one")
     settings.setdefault("miss_loss_frac", 0.024)
     cfg = UnwindConfig(feed="replay", bankroll=capital, latency=latency / 1000, confirm_seconds=0, **settings)
-    if not all(isinstance(p, str) and p.strip() for p in (market["dataset"], broker["output"])):
+    if not all(isinstance(p, str) and p.strip() for p in (market.get("dataset", "."), broker["output"])):
         raise ValueError("dataset and output must be paths")
-    dataset = (path.parent / market["dataset"]).resolve()
+    dataset = (path.parent / market["dataset"]).resolve() if "dataset" in market else history_root()
     output = (path.parent / broker["output"]).resolve()
-    if (dataset / "universe.json").is_file():
+    if "dataset" not in market or (dataset.is_dir() and not (dataset / "manifest.json").is_file()
+                                   and {"start", "stop"} <= market.keys()):
+        source = KalshiUniverse.replay_range(dataset, start=market.get("start"), stop=market.get("stop"))
+        info = source.info
+    elif (dataset / "universe.json").is_file():
         source = KalshiUniverse.replay(dataset, start=market.get("start"), stop=market.get("stop"))
         info = source.info
         if not info["complete"] and source.stop is None:
@@ -373,21 +413,28 @@ def run(path: Path) -> Path:
     try:
         account.create_pool("trial", "kalshi", str(capital))
         policy = {k: v for k, v in asdict(cfg).items() if k not in {"bankroll", "latency"}}
+        model: dict[str, object]
         if isinstance(source, KalshiUniverse):
             event = "__universe__"
-            policy.update(execution_model="sampled-websocket-v1", interval_ms=info["interval_ms"])
+            model = {"execution_model": "sampled-websocket-v1", "interval_ms": info["interval_ms"]}
             paper = Paper(source, latency=0, fee_schedule=lambda m: source.series[m["series_ticker"]])
         else:
             event = source.event["event_ticker"]
-            policy.update(execution_model="exchange-arrival-v1" if venue else "sampled-rest-v1")
+            model = {"execution_model": "exchange-arrival-v1" if venue else "sampled-rest-v1"}
             paper = Paper(venue or source, latency=0, fee_schedule=lambda _: source.series)
         execution = Broker(account, "trial", paper)
         if any(approvals.values()):
             policy["approvals"] = approvals
-        policy.update(clock=info.get("clock"), environment=info["environment"], manifest_sha256=info["manifest_sha256"],
-                      survival_table=table_digest)
-        execution.start(Trial.strategy, revision, {"dataset_sha256": info["sha256"], "capital": capital, "latency_ms": latency,
-                        "event": event, "strategy": policy})
+        policy["survival_table"] = table_digest
+        model.update(clock=info.get("clock"), environment=info["environment"], manifest_sha256=info["manifest_sha256"])
+        config = {"dataset_sha256": info["sha256"], "capital": capital, "latency_ms": latency, "strategy": policy}
+        if isinstance(source, KalshiUniverse) and "range_start" in info:
+            model.update(history_session=info["session"], history_version=1)
+            config.update(universe=event, history_root=str(dataset), execution=model)
+        else:
+            config["event"] = event
+            policy.update(model)
+        execution.start(Trial.strategy, revision, config)
         trial = Trial(source, execution, cfg, end, venue, survival, approvals)
         asyncio.run(trial.replay())
         if isinstance(source, KalshiMarket) and tape_info(dataset) != info:

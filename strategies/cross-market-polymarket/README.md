@@ -78,10 +78,17 @@ portfolio with distinct pools; changing only the experiment ID does not isolate
 capital. The resolved pool IDs and full selected pair are recorded with each run.
 
 An inline pair object can replace pair_file and pair_index. The complete
-[game-a JSON example](../../experiments/example/game-a.example.json) shows that shape, including
-the alternative portfolio mapping from venue names to existing pool IDs.
-Use runner.py --config for both YAML and JSON; once in the config requests a single scan.
+[game-a JSON example](../../experiments/example/game-a.example.json) shows that shape.
+Use `runner.py --config` for both YAML and JSON. Set `once: true` for a single scan.
 For YAML inline pairs, quote resolves_at so it remains a string.
+
+Both `runner.py` and `rolling.py` require a portfolio ID. To reuse pools from
+an older config, select their existing portfolio. If they have no group,
+use `czquant portfolios create --config FILE.yaml` with a new ID and the two
+existing pool IDs, for example `{id: game-a, pools: [game-a-kalshi, game-a-us]}`.
+This groups the existing balances without funding them again. Set
+`portfolio: game-a` in the strategy config. The read-only `latency.py`
+report also accepts archived configs that map venues to pool IDs.
 
 Scan diagnostics retain the books used for a selected basket. The independent
 [cross-market dashboard](../../reports/cross-market/) reads them without

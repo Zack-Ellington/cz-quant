@@ -1,9 +1,6 @@
 {
   "id": "game-a",
-  "portfolio": {
-    "kalshi": "game-a-kalshi",
-    "polymarket_us": "game-a-us"
-  },
+  "portfolio": "game-a",
   "mode": "paper",
   "pair": {
     "kalshi_event": "REPLACE_KALSHI_EVENT_A",

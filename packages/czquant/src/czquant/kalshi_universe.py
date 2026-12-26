@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -10,7 +11,16 @@ from pathlib import Path
 from .basket import Book
 from .kalshi_archive import archive_info, rows
 from .kalshi_catalog import Row, active_tickers
+from .kalshi_history import history
 from .kalshi_market import Boundary, KalshiDepth, window
+
+
+def history_root(saved: str | None = None) -> Path:
+    """Locate the local Kalshi recordings, allowing a moved archive to override a saved path."""
+    root = os.environ.get("KALSHI_HISTORY_DIR", saved)
+    if not root or not root.strip():
+        raise ValueError("set KALSHI_HISTORY_DIR to the local Kalshi recording directory")
+    return Path(root).expanduser().resolve()
 
 
 class KalshiUniverse:
@@ -43,6 +53,17 @@ class KalshiUniverse:
         """Freeze the current verified archive prefix and select a half-open window within its coverage."""
         info = archive_info(Path(path))
         return cls(rows(Path(path), manifest=info), info, start, stop)
+
+    @classmethod
+    def replay_range(cls, root: str | Path, *, start: Boundary, stop: Boundary,
+                     session: str | None = None) -> KalshiUniverse:
+        """Replay one verified session over [start, stop), including prior evidence for opening state."""
+        first, last = window(start, stop)
+        if first is None or last is None:
+            raise ValueError("Kalshi replay requires market.start and market.stop")
+        observations, info = history(Path(root), datetime.fromtimestamp(first, UTC), datetime.fromtimestamp(last, UTC),
+                                     session=session)
+        return cls(observations, info, start, stop)
 
     def now(self) -> float:
         if self._now is None:

@@ -7,6 +7,7 @@ import pytest
 from compare import compare, main
 from czquant import Broker, Store, store
 from czquant.kalshi_archive import Archive, archive_info
+from czquant.kalshi_universe import KalshiUniverse
 
 
 def ledger(root, monkeypatch, capital='100', *, run_id=None, settled=True, complete=True,
@@ -428,6 +429,30 @@ def universe(path, *, extra_at=0, fresh=False, evidence=None):
     info = archive_info(path)
     execution = {**EXECUTION, 'clock': info['clock'], 'manifest_sha256': info['manifest_sha256']}
     return {'dataset_sha256': info['sha256'], 'execution': execution, 'settings': {'stop': end}}
+
+
+def test_range_report_finds_recording_by_identity_and_dates(tmp_path, monkeypatch):
+    directory = tmp_path / 'history'
+    cfg = universe(directory)
+    info = KalshiUniverse.replay_range(directory, start='2025-01-01T00:00:00Z', stop='2025-01-04T00:00:00Z').info
+    cfg.update(history_root=str(directory), dataset_sha256=info['sha256'], name='kalshi_sum_check_unwind')
+    cfg['execution'].update(history_session=info['session'], history_version=1, manifest_sha256=info['manifest_sha256'])
+    cfg['settings']['start'] = info['range_start']
+    full = candidate(tmp_path / 'full', outcomes=(None, None), **cfg)
+    idle = candidate(tmp_path / 'idle', outcomes=(), **cfg)
+    monkeypatch.delenv('KALSHI_HISTORY_DIR', raising=False)
+    original = compare([full, idle], Decimal('0.05'), rank=True)
+    assert original['projected_comparable'] and original['trials'][1]['projected_pnl'] == 0
+    moved = directory.rename(tmp_path / 'moved')
+    universe(directory)
+    with pytest.raises(ValueError, match='continuous sealed'):
+        compare([full, idle], Decimal('0.05'), rank=True)
+    monkeypatch.setenv('KALSHI_HISTORY_DIR', str(tmp_path))
+    assert compare([full, idle], Decimal('0.05'), rank=True) == original
+    cfg['execution']['manifest_sha256'] = 'a' * 64
+    bad = candidate(tmp_path / 'bad', outcomes=(), **cfg)
+    with pytest.raises(ValueError, match='does not match'):
+        compare([full, bad], Decimal('0.05'), rank=True, unwind_settlement=moved)
 
 
 def test_unwind_cli_discounts_actual_fills_and_future_payment_only(tmp_path, monkeypatch, capsys):

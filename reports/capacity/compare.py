@@ -16,7 +16,7 @@ from typing import Any
 import market_evidence
 import settlement
 import unwind_baskets
-from czquant import accounting, kalshi_universe, report
+from czquant import accounting, kalshi_archive, kalshi_history, kalshi_universe, report
 from czquant.accounting import State, active_events
 from czquant.report import timestamp
 from czquant.store import decimal, encode
@@ -26,7 +26,7 @@ from settlement import days as elapsed_days
 Row = dict[str, Any]
 
 
-def _read(root: Path, rank: bool) -> tuple[str, datetime, list[Row], list[sqlite3.Row], Row, list[Row]]:
+def _read(root: Path) -> tuple[str, datetime, list[Row], list[sqlite3.Row], Row, list[Row]]:
     uri = (root.resolve() / 'accounting.sqlite3').as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
@@ -52,7 +52,7 @@ def _read(root: Path, rank: bool) -> tuple[str, datetime, list[Row], list[sqlite
         if events and (first < pool['created_at'] or last > events[-1]['effective_at'] or seq > events[-1]['sequence']):
             raise ValueError('events outside the trial window')
         marks = []
-        if rank and events:
+        if events:
             end = events[-1]
             marks = [json.loads(r[0]) for r in db.execute("""
                 SELECT data FROM events WHERE type='market' AND portfolio_id IS NULL
@@ -72,6 +72,13 @@ def _execution(config: Row, rank: bool) -> Row:
         raise ValueError('invalid or conflicting execution settings')
     execution.update(explicit)
     unknown = config.keys() - {'dataset_sha256', 'strategy', 'execution', 'capital', 'latency_ms', 'event', 'universe'}
+    if {'history_session', 'history_version'} & execution.keys() or 'history_root' in config:
+        session = execution.get('history_session')
+        if (not isinstance(session, str) or not session.strip() or type(execution.get('history_version')) is not int
+                or execution['history_version'] != 1 or not isinstance(config.get('history_root'), str)
+                or not Path(config['history_root']).is_absolute()):
+            raise ValueError('invalid Kalshi history identity or location')
+        unknown.discard('history_root')
     if unknown:
         raise ValueError(f'unclassified trial settings: {sorted(unknown)}')
     if rank:
@@ -218,8 +225,7 @@ def _marked(state: State, pending: int, refs: list[Row], end: datetime, capital:
 
 def trial(root: Path, rate: Decimal, *, rank: bool = False, universe: ClosingUniverse | None = None) -> Row:
     """Return period evidence and withhold confirmed profit until a completed run is flat."""
-    strict = rank or universe is not None
-    venue, start, events, orders, scans, marks = _read(root, strict)
+    venue, start, events, orders, scans, marks = _read(root)
     starts = [e for e in events if e['type'] == 'run' and e['data']['status'] == 'started']
     ends = [e for e in events if e['type'] == 'observation' and e['data']['kind'] == 'trial_complete']
     if len(starts) != 1 or len(ends) != 1 or not starts[0]['run_id'] or starts[0]['run_id'] != ends[0]['run_id']:
@@ -237,6 +243,9 @@ def trial(root: Path, rate: Decimal, *, rank: bool = False, universe: ClosingUni
             or ('universe' in config and 'event' in config) or decimal(config['latency_ms']) < 0
             or any(not isinstance(run.get(k), str) or not run[k].strip() for k in ('strategy', 'revision'))):
         raise ValueError(f'{root} requires a universe, nonnegative latency, strategy and revision')
+    auto = run['strategy'] == 'kalshi_sum_check_unwind' and 'history_root' in config
+    project = auto or (universe is not None and universe.path is not None)
+    strict = rank or project
     execution = _execution(config, strict)
     capital = decimal(config['capital'])
     transactions = [e for e in events if e['type'] == 'transaction']
@@ -276,8 +285,9 @@ def trial(root: Path, rate: Decimal, *, rank: bool = False, universe: ClosingUni
         **({'sample_days': days, 'net_usd_per_day': (state.cash - capital) / days if flat else None,
             'orders': len(orders), 'fill_notional': state.notional, **risk} if strict else {}),
     }
-    if universe is not None:
-        result.update(universe.value(result, state, trading, rate))
+    if project:
+        closing_market = universe or ClosingUniverse(None)
+        result.update(closing_market.value(result, state, trading, rate, config.get('history_root')))
     return result
 
 
@@ -295,7 +305,7 @@ def compare(roots: list[Path], rate: Decimal, *, rank: bool = False, unwind_sett
         raise ValueError('expected a finite nonnegative annual rate')
     if len(roots) < 2:
         raise ValueError('supply at least two trial directories')
-    universe = ClosingUniverse(unwind_settlement) if unwind_settlement else None
+    universe = ClosingUniverse(unwind_settlement)
     rows = [trial(root, rate, rank=rank, universe=universe) for root in roots]
     controls = ('dataset_sha256', 'venue', 'universe', 'start', 'end', 'samples', 'latency_ms', 'execution')
     for key in controls + (('capital',) if rank else ('strategy', 'revision', 'settings')):
@@ -328,8 +338,9 @@ def compare(roots: list[Path], rate: Decimal, *, rank: bool = False, unwind_sett
             diagnostic = 'unresolved'
         _rank(rows, 'net_usd_per_day', 'rank', diagnostic)
     sources = [__file__, accounting.__file__, report.__file__, market_evidence.__file__]
-    if universe is not None:
-        sources.extend([settlement.__file__, unwind_baskets.__file__, kalshi_universe.__file__])
+    if all('projected_pnl' in row for row in rows):
+        sources.extend([settlement.__file__, unwind_baskets.__file__, kalshi_universe.__file__,
+                        kalshi_archive.__file__, kalshi_history.__file__])
         marked.update(_projected(rows, rank, inconsistent))
     return {'annual_rate': rate, 'trials': rows, 'comparable': comparable, 'diagnostic': diagnostic, **marked,
             'implementation_sha256': {Path(p).name: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sources}}
@@ -364,7 +375,7 @@ def main() -> None:
     parser.add_argument('--rate', default='0', help='annual effective rate as a fraction')
     parser.add_argument('--rank', action='store_true', help='rank strategies by net trading USD/day at equal capital')
     parser.add_argument('--unwind-settlement', type=Path, metavar='ARCHIVE',
-                        help='project complete Kalshi baskets from the matching frozen universe')
+                        help='override the Kalshi history directory or supply the archive for a legacy trial')
     args = parser.parse_args()
     try:
         print(encode(compare(args.directories, decimal(args.rate), rank=args.rank, unwind_settlement=args.unwind_settlement)))

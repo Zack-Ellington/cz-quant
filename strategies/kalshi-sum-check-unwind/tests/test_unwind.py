@@ -53,11 +53,10 @@ def test_complete_sets_are_kept_and_no_legs_are_bought_back_higher():
 
 def test_repair_retries_the_unsold_remainder_and_records_it(tmp_path, monkeypatch):
     monkeypatch.setenv("STRATEGY_RUNS_DIR", str(tmp_path))
-    monkeypatch.setenv("CZQUANT_PORTFOLIO", "unwind")
-    monkeypatch.setattr(paper_ws, "WS_RUNS", str(tmp_path / "diagnostics"))
     store = Store(tmp_path)
     store.create_pool("unwind", "kalshi")
-    engine = UnwindEngine(UnwindConfig(unwind_delay=0))
+    store.create_portfolio("basket", ["unwind"])
+    engine = UnwindEngine(UnwindConfig(unwind_delay=0), portfolio="basket")
     engine.universe = {"E": {"eligible": False, "tickers": ["MIL", "TB"]}}
     sent = []
 
@@ -78,11 +77,10 @@ def test_repair_retries_the_unsold_remainder_and_records_it(tmp_path, monkeypatc
 
 def _engine(tmp_path, monkeypatch):
     monkeypatch.setenv("STRATEGY_RUNS_DIR", str(tmp_path))
-    monkeypatch.setenv("CZQUANT_PORTFOLIO", "unwind")
-    monkeypatch.setattr(paper_ws, "WS_RUNS", str(tmp_path / "diagnostics"))
     store = Store(tmp_path)
     store.create_pool("unwind", "kalshi")
-    return store, UnwindEngine(UnwindConfig(unwind_delay=0))
+    store.create_portfolio("basket", ["unwind"])
+    return store, UnwindEngine(UnwindConfig(unwind_delay=0), portfolio="basket")
 
 
 def test_pricing_nets_the_depth_the_paper_venue_already_gave_us(tmp_path, monkeypatch):
@@ -739,6 +737,7 @@ def test_stale_stream_blocks_orders(tmp_path, monkeypatch):
 
 class _LiveApi:
     """Kalshi create_order replies: every IOC fills completely at its limit."""
+    key_id = "fixture"
     def __init__(self, fill=True):
         self.sent, self.fill = [], fill
 
@@ -751,23 +750,22 @@ class _LiveApi:
 
 def _live_engine(tmp_path, monkeypatch, api, dry_run=False):
     monkeypatch.setenv("STRATEGY_RUNS_DIR", str(tmp_path))
-    monkeypatch.setenv("CZQUANT_PORTFOLIO", "live")
-    monkeypatch.setattr(paper_ws, "WS_RUNS", str(tmp_path / "diagnostics"))
     real = paper_ws.Kalshi
     monkeypatch.setattr(paper_ws, "Kalshi", lambda authenticated=False, **k: api if authenticated else real(authenticated=False))
     store = Store(tmp_path)
     store.create_pool("live", "kalshi", mode="live", subaccount=3)
     store.append("transaction", {"reason": "funding", "cash_delta": "100", "external_delta": "100", "legs": []}, "live")
-    engine = UnwindEngine(UnwindConfig(unwind_delay=0, live=True, dry_run=dry_run))
+    store.create_portfolio("basket", ["live"])
+    engine = UnwindEngine(UnwindConfig(unwind_delay=0, live=True, dry_run=dry_run), portfolio="basket")
     return store, engine
 
 
 def test_live_mode_needs_a_live_pool_and_paper_a_paper_pool(tmp_path, monkeypatch):
     _store, _ = _engine(tmp_path / "p", monkeypatch)
     with pytest.raises(ValueError, match="live pool"):
-        UnwindEngine(UnwindConfig(live=True))
+        UnwindEngine(UnwindConfig(live=True), portfolio="basket")
     with pytest.raises(ValueError, match="requires live"):
-        UnwindEngine(UnwindConfig(dry_run=True))
+        UnwindEngine(UnwindConfig(dry_run=True), portfolio="basket")
 
 
 def test_live_orders_go_to_kalshi_and_record_exact_costs(tmp_path, monkeypatch):

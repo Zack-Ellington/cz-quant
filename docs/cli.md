@@ -31,15 +31,19 @@ uv run --locked czquant strategy --help
 uv run --locked czquant strategy cross-market-polymarket --config experiments/my-run/config.yaml
 ```
 
-The launcher passes the absolute config path to the selected strategy. A relative
-`--runs-dir` or `STRATEGY_RUNS_DIR` is resolved from the caller's directory.
+The launcher passes the absolute config path to the selected strategy. It resolves
+relative `--runs-dir`, `STRATEGY_RUNS_DIR` and [`KALSHI_HISTORY_DIR`](services/market-monitor.md#replay-a-date-range)
+paths from the caller's directory.
 The launcher opens no ledger. The runner owns config validation, input paths,
 mode selection and execution. The cross-market runner resolves `pair_file`
 relative to its config.
 
-To replay a [recorded Kalshi event](services/market-monitor.md#record-and-replay-a-kalshi-event),
-use the [unwind trial config](../strategies/kalshi-sum-check-unwind/README.md#replay-a-recording).
-This runner accepts only paper replay. It creates a new isolated ledger.
+The [unwind service](../strategies/kalshi-sum-check-unwind/README.md#run-the-service)
+uses `market.source: live` for current data and `broker.portfolio` for an existing
+portfolio ID. Select `broker.mode: paper` for simulated execution. Explicit
+`broker.mode: live` can place real orders. To replay a recorded Kalshi event or
+universe, use the [paper trial config](../strategies/kalshi-sum-check-unwind/README.md#replay-a-recording)
+with `market.source: replay`. Each replay creates an isolated ledger.
 
 ```bash
 uv run --locked czquant strategy kalshi-sum-check-unwind --config "$TRIAL_DIR/100.yaml"
