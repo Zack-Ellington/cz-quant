@@ -16,6 +16,7 @@ standalone tape recorder of PR 57 (`tape-recorder.service`).
 
 ## Sessions, gaps and disk
 
+- It records every book change (`--tick-ms 0`), not net changes per 100 ms.
 - A session is one connection. It ends at UTC midnight, on a disconnect or on a sequence gap.
   systemd starts the next session 5 seconds later in a new directory. Nothing is recorded until
   discovery and the opening snapshots finish. Never replay across two sessions.
