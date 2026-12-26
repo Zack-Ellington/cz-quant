@@ -42,6 +42,8 @@ the most any tested size earned.
   combinations are mostly noise.
 - Most baskets pay weeks after the tape ends, so cash rarely comes back within it. A pool keeps
   filling up, and a longer tape would favour larger pools and shorter baskets more than this one.
+- The strategy halts for review when a complete basket settles at a loss. The replay counts
+  these halts and trades on, as if each were cleared at once.
 - Replayed orders do not move other traders. Large pools' results are the least reliable.
 - Expected settlement times and rules are as published on the fetch date, not at the time.
 - The live run is on an older commit (a6c8680) with somewhat different entry rules.

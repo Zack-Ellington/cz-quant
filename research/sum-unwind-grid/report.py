@@ -23,14 +23,14 @@ def describe(s: Row) -> str:
 
 
 def _ranking(rows: list[Row], live: Row, top: int = 15) -> list[str]:
-    out = ["| # | Settings | APR on pool | Without best event | Robust score | Baskets (events) | Cash used | Blocked gaps |",
-           "|---:|---|---:|---:|---:|---:|---:|---:|"]
+    out = ["| # | Settings | APR on pool | Without best event | Robust score | Baskets (events) | Losing baskets (halts) | Cash used | Blocked gaps |",
+           "|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
     for i, r in enumerate(rows, 1):
         if i > top and r["settings"] != live:
             continue
         name = describe(r["settings"]) + (" **(live now)**" if r["settings"] == live else "")
         out.append(f"| {i} | {name} | {_pct(r['apr'])} | {_pct(r['without_best_event'])} | {_pct(r['robust'])} | "
-                   f"{r['baskets']} ({r['events']}) | {r['mean_deployed']:.0%} | {r['missed']['gaps']} |")
+                   f"{r['baskets']} ({r['events']}) | {r['losers']} ({r['halts']}) | {r['mean_deployed']:.0%} | {r['missed']['gaps']} |")
     return out
 
 

@@ -11,6 +11,7 @@ import rank
 import tape_filter
 import trial
 from grid import AXES, LIVE, combinations
+from report import write
 
 T0 = 1798000000.0
 
@@ -91,8 +92,10 @@ def test_a_gap_is_traded_with_fees_and_paid_when_the_event_settles(tmp_path):
 
 def test_a_listed_outcome_that_does_not_happen_is_a_loss(tmp_path):
     meta = meta_of(event("KXT-1", closes=T0 + 300, settled=T0 + 400, values=("0.0000", "0.0000", "0.0000")))
-    (t,) = trial.run(trial.Script(tape(tmp_path, meta, gap_lines())), 100, SETTINGS)["trades"]
+    result = trial.run(trial.Script(tape(tmp_path, meta, gap_lines())), 100, SETTINGS)
+    (t,) = result["trades"]
     assert t["profit"] == pytest.approx(-t["cost"], abs=1e-3)
+    assert result["halts"] == 1
 
 
 def test_a_gap_that_closes_before_the_order_arrives_misses_a_leg(tmp_path):
@@ -169,6 +172,14 @@ def test_as_of_hides_the_future():
     assert [s["result"] for s in seen] == ["", "", "yes"]
 
 
+def test_a_market_added_between_refreshes_waits_for_the_next_one(tmp_path):
+    e = event("KXT-1")
+    e["markets"].append(market("KXT-1", "Late", opens=T0 + 50))
+    reduced = tape(tmp_path, meta_of(e), [*gap_lines(), line(T0, "checkpoint", "KXT-1-Late", {"yes": [], "no": []})])
+    result = trial.run(trial.Script(reduced), 100, SETTINGS)
+    assert not result["truncated"] and not result["halts"]
+
+
 def test_score_spreads_profit_and_counts_idle_cash():
     t = {"event": "E", "at": T0, "pays": T0 + 10 * 86400, "profit": 1.0, "carry": 1.0, "cost": 20.0, "repairs": 0}
     run = {"capital": 100, "start": T0, "stop": T0 + 86400, "trades": [t], "gaps": []}
@@ -192,3 +203,15 @@ def test_feasible_respects_cash_and_never_beats_the_books():
     assert tape_filter.feasible(cheap, 1, 30) and not tape_filter.feasible(fair, 1, 30)
     assert not tape_filter.feasible(cheap, 1, 30, 0.5)
     assert tape_filter.feasible(cheap, 1, 30, math.inf)
+
+
+def test_report_names_the_live_settings_and_the_pool_sizes(tmp_path):
+    source = tape(tmp_path, meta_of(event("KXT-1"), event("KXU-1")), gap_lines() + gap_lines("KXU-1", at=200))
+    script = trial.Script(source)
+    runs = [{**trial.run(script, 100, {k: v for k, v in s.items() if v is not None}), "settings": s}
+            for s in (LIVE, {**LIVE, "reserve_frac": 0.15})]
+    curve = rank.pool_curve([{**trial.run(script, c, SETTINGS), "settings": LIVE} for c in (20, 100, 1000)])
+    ranked = rank.table(runs, AXES)
+    write(tmp_path, source, ranked, [(LIVE, curve)], (1000, ranked), LIVE)
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "(live now)" in text and "| $1,000 |" in text and "## Best settings with $1,000" in text

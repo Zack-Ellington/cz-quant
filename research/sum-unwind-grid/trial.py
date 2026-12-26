@@ -14,15 +14,19 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
+from functools import cache
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import catalog  # first: puts the strategy's modules on the path
+import runner
 from czquant import Broker, Store, gapgate
-from czquant.basket import Book
 from czquant.kalshi_universe import KalshiUniverse
 from czquant.paper import Paper
 from paper_ws import settle_estimate
+from pricing import Book
 from runner import Trial
 from tape_filter import Tape
 from unwind import UnwindConfig
@@ -32,8 +36,14 @@ Row = dict[str, Any]
 CATALOG, FRAME, LIFE, READY, BEAT = "catalog", "frame", "lifecycle", "ready", "heartbeat"
 
 
-def _levels(sides: dict[str, int]) -> list[list[str]]:
-    return [[p, f"{q / 100:.2f}"] for p, q in sides.items()]
+@cache
+def _price(text: str) -> tuple[Decimal, float]:
+    return Decimal(text), float(text)
+
+
+@cache
+def _size(hundredths: int) -> tuple[Decimal, float]:
+    return Decimal(f"{hundredths / 100:.2f}"), float(f"{hundredths / 100:.2f}")
 
 
 class Script:
@@ -53,24 +63,17 @@ class Script:
 
     def _build(self) -> Iterator[Row]:
         tape = self.tape
-        owner = {m["ticker"]: n for n, e in tape.events.items() for m in e["markets"]}
         books: dict[str, dict[str, dict[str, int]]] = {}
         shown: set[str] = set()    # events in the latest catalog
+        listed: set[str] = set()   # and their markets: one created since is unknown until the next refresh
         wanted: set[str] = set()   # tickers a frame may name
-        seq = 0
 
         def frame(at: float, ticker: str, kind: str, payload: Any) -> Row:
-            nonlocal seq
-            seq += 1
+            # Whole hundredths of a contract, as (side, price, size now) after this update.
             if kind == "book":
-                msg = {"market_ticker": ticker, "yes_dollars_fp": _levels(payload["yes"]),
-                       "no_dollars_fp": _levels(payload["no"])}
-                body = {"type": "orderbook_snapshot", "sid": 1, "seq": seq, "msg": msg}
-            else:
-                side, price, change = payload
-                body = {"type": "orderbook_delta", "sid": 1, "seq": seq, "msg": {
-                    "market_ticker": ticker, "side": side, "price_dollars": price, "delta_fp": f"{change / 100:.2f}"}}
-            return {"kind": FRAME, "at": at, "frame": body}
+                return {"kind": FRAME, "at": at, "ticker": ticker, "book": payload}
+            side, price, _ = payload
+            return {"kind": FRAME, "at": at, "ticker": ticker, "level": (side, price, books[ticker][side].get(price, 0))}
 
         def quotes(event: Row) -> dict[str, tuple[str, str]]:
             out = {}
@@ -93,6 +96,7 @@ class Script:
                 if n not in shown and (not active or not active <= books.keys()):
                     continue
                 shown.add(n)
+                listed.update(m["ticker"] for m in now["markets"])
                 events.append(now)
             if not events:
                 return
@@ -103,7 +107,7 @@ class Script:
                     if m["status"] == "active" and t not in wanted:
                         wanted.add(t)
                         if t in books:
-                            yield frame(at, t, "book", books[t])
+                            yield frame(at, t, "book", {s: dict(v) for s, v in books[t].items()})
             if opening:
                 yield {"kind": READY, "at": at}
 
@@ -153,7 +157,7 @@ class Script:
                     yield frame(at, t, k, p)
             elif opened and kind == 0:
                 t, msg = item
-                if owner[t] in shown:
+                if t in listed:
                     yield {"kind": LIFE, "at": at, "msg": msg}
             elif opened:
                 yield {"kind": BEAT, "at": at}
@@ -174,20 +178,41 @@ class Market(KalshiUniverse):
 
     def __init__(self, script: Script):
         self.script = script
+        self.plain: dict[str, dict[str, dict[float, float]]] = {}  # the same depth in floats
         info = {"start": script.rows[0]["at"], "end": script.stop + 1, "clock": {}}
         super().__init__(script.fresh(), info, None, None)
         self.stop = script.stop
 
-    def snapshot(self, tickers: list[str]) -> dict[str, Book]:
-        """As the stock method, without a round trip through strings."""
-        out = {}
-        for t in tickers:
-            if t in self._received and self._markets[t]["status"] == "active":
-                depth = self._depth.books[t]  # pyright: ignore[reportOptionalMemberAccess]
-                yes = sorted([(float(p), float(q)) for p, q in depth["yes"].items()], reverse=True)
-                asks = sorted([(round(1 - float(p), 6), float(q)) for p, q in depth["no"].items()])
-                out[t] = Book(yes, asks, self._received[t])
-        return out
+    def _apply(self, row: Row) -> None:
+        """Book updates come parsed; everything else takes the stock path."""
+        if row["kind"] != FRAME:
+            super()._apply(row)
+            return
+        if self._depth is None:
+            raise ValueError("missing catalog")
+        t, exact = row["ticker"], self._depth.books
+        if "book" in row:
+            sides = row["book"]
+            exact[t] = {s: {_price(p)[0]: _size(q)[0] for p, q in v.items()} for s, v in sides.items()}
+            self.plain[t] = {s: {_price(p)[1]: _size(q)[1] for p, q in v.items()} for s, v in sides.items()}
+        else:
+            side, price, size = row["level"]
+            (p, fp), levels, plain = _price(price), exact[t][side], self.plain[t][side]
+            if size:
+                levels[p], plain[fp] = _size(size)
+            else:
+                levels.pop(p, None)
+                plain.pop(fp, None)
+        self._received[t] = row["at"]
+        self.changed.add(t)
+        if t in self._unseen:
+            self._unseen.remove(t)
+            if not self._unseen:
+                self.discovery = True
+                self.refresh = None
+
+    def tradable(self, ticker: str) -> bool:
+        return ticker in self._received and self._markets[ticker]["status"] == "active"
 
     def lag(self) -> float | None:
         return math.inf if self.script.blocked(self.now()) else 0.0
@@ -208,21 +233,86 @@ class Gap:
 PRICE_REASONS = {"no_edge", "below_min_net", "below_risk_free", "below_min_apr", "above_max_apr", "capital_limit"}
 
 
+_used: WeakKeyDictionary[Store, tuple[int, dict[str, list[tuple[str, Decimal, float | None]]]]] = WeakKeyDictionary()
+
+
+def _quick_pass(store: Store, source: Market) -> Row:
+    """`universe_pass`, skipped when no used depth would change and no settlement is due."""
+    writes = store.db.total_changes
+    known = _used.get(store)
+    if known is None or known[0] != writes:
+        rows: dict[str, list[tuple[str, Decimal, float | None]]] = {}
+        if store.db.execute("SELECT 1 FROM sqlite_master WHERE name='consumed'").fetchone():
+            for market, side, price, absent in store.db.execute("SELECT market, side, price, absent_since FROM consumed"):
+                rows.setdefault(market, []).append((side, Decimal(price), absent))
+        known = _used[store] = (writes, rows)
+    due = source.discovery
+    now = source.now()
+    for t in known[1].keys() & source.changed:
+        depth = source._depth.books[t] if source._depth is not None and source.tradable(t) else {"yes": {}, "no": {}}  # noqa: SLF001
+        for side, price, absent in known[1][t]:
+            due = due or (absent is not None if price in depth[side] else absent is None or now - absent >= 300)
+    return STOCK_PASS(store, source) if due else {"settled": 0, "errors": []}
+
+
+STOCK_PASS = runner.universe_pass
+runner.universe_pass = _quick_pass
+
+
 class GridTrial(Trial):
     """The replay trial, keeping scan notes in memory instead of one ledger write each."""
 
     gaps: list[Gap]
-    seen: Counter
+
+    def __init__(self, *args: Any, **kw: Any):
+        super().__init__(*args, **kw)
+        self.gaps, self.open = [], {}
+        self.halts: list[str] = []
+        self.parsed: dict[str, Book] = {}
+        stock = self.store.book
+
+        def book(ticker: str) -> Book | None:
+            """Parsed once per change; depth our own fills used always takes the stock path."""
+            if self.store.consumed.get(ticker):
+                return stock(ticker)
+            if ticker not in self.parsed or ticker not in self.store.books:
+                found = stock(ticker)
+                if found is None:
+                    return None
+                self.parsed[ticker] = found
+            return self.parsed[ticker]
+
+        self.store.book = book  # pyright: ignore[reportAttributeAccessIssue]
+
+    def _snapshot(self, tickers: list[str]) -> None:
+        """The stock step, sharing the market's live levels. Nothing reads them between an
+        advance and this call, and nothing here writes to them."""
+        market = self.market
+        assert isinstance(market, Market)
+        for t in tickers:
+            self.parsed.pop(t, None)
+            if not market.tradable(t):
+                self.store.books.pop(t, None)
+                continue
+            mine, live = self.store.books[t], market.plain[t]
+            mine.yes, mine.no = live["yes"], live["no"]
+            mine.top_yes, mine.top_no = max(mine.yes, default=0.0), max(mine.no, default=0.0)
+            mine.moved = True
+            mine.updated = mine.snapshot_at = market.received(t)
+            self.store._changed(t)  # noqa: SLF001 -- as the stock snapshot does: ages depth our fills used
+
+    def halt(self, reason: str) -> None:
+        """Counted, not obeyed: live, a person reviews and clears it, and a grid cell that
+        stopped at its first loss would say nothing about the rest of the tape."""
+        self.halts.append(reason)
 
     def _log_opp(self, q) -> None:
-        if not hasattr(self, "gaps"):
-            self.gaps, self.open = [], {}
         gap = Gap(q.event, self._now(), q.net, q.capital, q.apr, q.days)
         self.gaps.append(gap)
         self.open[q.event] = gap
 
     def _record_scan(self, event: str, reason: str) -> None:
-        gap = getattr(self, "open", {}).get(event)
+        gap = self.open.get(event)
         if gap is None:
             return
         if event not in self.episodes and event not in self.opps:
@@ -315,7 +405,6 @@ def run(script: Script, capital: float, settings: Row, *, latency_ms: float = 76
         table = gapgate.SurvivalTable(survival, cfg.survival_prior) if survival else gapgate.SurvivalTable()
         cfg.start, cfg.stop = None, script.stop
         trial = GridTrial(market, broker, cfg, script.stop, None, table, {"events": [], "series": []})
-        trial.gaps, trial.open = [], {}
         truncated = False
         try:
             asyncio.run(trial.replay())
@@ -333,7 +422,7 @@ def run(script: Script, capital: float, settings: Row, *, latency_ms: float = 76
         account.close()
         shutil.rmtree(root, ignore_errors=True)
     return {"capital": capital, "settings": settings, "start": script.start, "stop": script.stop, "trades": trades,
-            "gaps": gaps, "truncated": truncated, "halted": trial.halted, "seconds": round(time.perf_counter() - began, 2)}
+            "gaps": gaps, "truncated": truncated, "halts": len(trial.halts), "seconds": round(time.perf_counter() - began, 2)}
 
 
 def load_survival(path: Path) -> Row:

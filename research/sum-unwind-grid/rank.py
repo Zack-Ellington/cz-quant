@@ -59,7 +59,7 @@ def score(run: Row) -> Row:
             "without_best_event": (total - max([0.0, *by_event.values()])) * annual,
             "without_best_day": (total - max([0.0, *by_day.values()])) * annual,
             "deployed_apr": total / used * 365 if used else 0.0, "mean_deployed": used / days / capital,
-            "baskets": len(run["trades"]), "events": len(by_event), "losers": sum(t["profit"] < 0 for t in run["trades"]),
+            "halts": run.get("halts", 0), "baskets": len(run["trades"]), "events": len(by_event), "losers": sum(t["profit"] < 0 for t in run["trades"]),
             "repairs": sum(t["repairs"] > 0 for t in run["trades"]), "missed": missed(run)}
 
 
