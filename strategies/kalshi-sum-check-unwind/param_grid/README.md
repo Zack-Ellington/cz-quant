@@ -36,6 +36,11 @@ until it pays; losses from selling back a partial basket count at once. The orde
 cash, and the gaps that cash or a limit blocked. "Enough" is the smallest pool whose
 baskets pay, once all have paid, 95% of the most any tested size makes.
 
+**Checked against the full recording.** On 46 minutes with all 7.7M rows, and on all of
+2026-12-22 with six times longer tails, the reduced tape gave the same trades, sizes and
+profits. Entry times moved by 3 to 30 ms, because the engine looks at most every 5 ms and
+which moment it looks at depends on the updates before it.
+
 ## Limits
 
 - Four days in Christmas week, with few independent events. Differences between nearby

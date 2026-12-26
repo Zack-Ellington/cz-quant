@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from czquant import Broker, Store, gapgate
-from czquant.basket import stranded, stranded_orders
+from czquant.basket import reconcile_lots
 from czquant.kalshi_universe import KalshiUniverse
 from czquant.paper import Paper
 from feeds import OrderBookStore
@@ -31,6 +31,7 @@ from unwind import UnwindConfig
 from param_grid import catalog
 from param_grid.tape_filter import Tape
 
+log = logging.getLogger("param_grid")
 REFRESH = 600.0  # the trader's discovery interval
 Row = dict[str, Any]
 CATALOG, FRAME, LIFE, READY, BEAT = "catalog", "frame", "lifecycle", "ready", "heartbeat"
@@ -303,13 +304,12 @@ class GridTrial(Trial):
         finally:
             self._tracked = tracked
 
-    async def reconcile(self):
-        """The stock step when a leftover leg has a buyer. Without one the stock step books another
-        dead order every minute, and each order check rereads them all: hours for a long replay."""
-        for order in stranded_orders(stranded(self.broker.state().lots, self._held_trades()), self.cfg.unwind_slippage):
-            if self._buyer(order):
-                return await super().reconcile()
-        return []
+    async def reconcile(self) -> list[Row]:
+        """The stock step, leaving out legs nobody bids for. It would book a dead order for each of
+        them every minute, and each order check rereads them all: hours for a long replay."""
+        return await reconcile_lots(self.broker.state().lots, self._held_trades(), slippage=self.cfg.unwind_slippage,
+                                    held=lambda o: self._held(o) if self._buyer(o) else Decimal(0),
+                                    submit=self.submit_legs, observe=self.broker.observe, logger=log)
 
     def _buyer(self, order: Row) -> bool:
         market, limit = self.market, Decimal(order["price"])
@@ -428,6 +428,7 @@ def run(script: Script, capital: float, settings: Row, *, latency_ms: float = 76
     """Replay one combination from a flat pool. Returns its baskets, gaps and block reasons."""
     logging.getLogger("czquant").setLevel(logging.ERROR)
     logging.getLogger("paper_ws").setLevel(logging.ERROR)
+    log.setLevel(logging.ERROR)
     began = time.perf_counter()
     root = Path(tempfile.mkdtemp(prefix="grid-", dir=scratch))
     market = Market(script)
