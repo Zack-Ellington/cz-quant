@@ -27,9 +27,6 @@ from .kalshi_stream import _public_frame, depth_connection, environment
 
 log = logging.getLogger(__name__)
 
-# Messages held while a burst or a catalog refresh delays processing. The websockets default (16)
-# makes the reading and processing threads wait on each other for nearly every message.
-_RECEIVE_QUEUE = 65536
 # Opening snapshots requested but not yet received. Asking for more while behind makes Kalshi
 # end the connection with error 25.
 _MAX_REQUESTED = 5000
@@ -132,7 +129,7 @@ def _collect(api: Kalshi, archive: Archive, worker: Executor, interval_ms: int, 
         raise ValueError("no active markets")
     clock = _session_clock()
     archive.write(*catalog.record(clock()))
-    with depth_connection(api, max_queue=_RECEIVE_QUEUE) as socket, _writer(archive) as append:
+    with depth_connection(api) as socket, _writer(archive) as append:
         subscription = requested = 0
         subscribed: set[str] = set()
         missing = wanted.copy()

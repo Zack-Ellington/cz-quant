@@ -62,7 +62,7 @@ def stream(tmp_path, monkeypatch):
         assert (method, path) == ("GET", "/trade-api/ws/v2")
         return {"test": "signed"}
 
-    def connect(url, additional_headers, max_size, max_queue):
+    def connect(url, additional_headers, max_size):
         assert url == "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
         assert additional_headers == {"test": "signed"}
         return nullcontext(socket)

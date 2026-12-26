@@ -102,8 +102,7 @@ def monitor(tmp_path, monkeypatch):
         assert not authenticated
         return venue
 
-    def connect(url, additional_headers, max_size, max_queue):
-        assert max_queue >= 10_000  # a burst must not stop the socket from reading
+    def connect(url, additional_headers, max_size):
         assert "demo" in url and additional_headers == {"test": "signed"}
         return nullcontext(sockets.pop(0))
 

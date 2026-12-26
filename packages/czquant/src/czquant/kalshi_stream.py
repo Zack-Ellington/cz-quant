@@ -9,10 +9,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from websockets.sync.client import connect
-
 from .kalshi import Kalshi
 from .kalshi_market import KalshiDepth, event_details
+from .kalshi_socket import connect
 from .kalshi_tape import Tape
 
 log = logging.getLogger(__name__)
@@ -47,11 +46,8 @@ def environment(base: str) -> str:
     return "demo" if "demo" in _HOSTS[base] else "production"
 
 
-def depth_connection(api: Kalshi, *, max_queue: int = 16):
-    """Open an authenticated market-data socket on the selected official endpoint.
-
-    max_queue bounds the messages buffered in memory before the socket stops reading.
-    """
+def depth_connection(api: Kalshi):
+    """Open an authenticated market-data socket on the selected official endpoint."""
     if api.base not in _HOSTS:
         raise ValueError("Kalshi streaming requires an official production or demo API endpoint")
     signer = Kalshi(authenticated=True)
@@ -61,8 +57,7 @@ def depth_connection(api: Kalshi, *, max_queue: int = 16):
         signer.http.close()
     if not headers:
         raise ValueError("Kalshi streaming requires credentials for the public depth subscription")
-    return connect(f"wss://{_HOSTS[api.base]}{_PATH}", additional_headers=headers, max_size=2**24,
-                   max_queue=max_queue)
+    return connect(f"wss://{_HOSTS[api.base]}{_PATH}", additional_headers=headers, max_size=2**24)
 
 
 def record_depth(api: Kalshi, ticker: str, tape: Tape, interval: float,
