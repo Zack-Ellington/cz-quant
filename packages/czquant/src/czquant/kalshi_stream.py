@@ -9,10 +9,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from websockets.sync.client import connect
-
 from .kalshi import Kalshi
 from .kalshi_market import KalshiDepth, event_details
+from .kalshi_socket import connect
 from .kalshi_tape import Tape
 
 log = logging.getLogger(__name__)
@@ -31,8 +30,7 @@ _PUBLIC = {
 }
 
 
-def _public_frame(raw: str | bytes) -> dict[str, Any]:
-    data = json.loads(raw)
+def _public_frame(data: dict[str, Any]) -> dict[str, Any]:
     if data["type"] not in ("subscribed", "ok", "orderbook_snapshot", "orderbook_delta"):
         raise ValueError("Kalshi depth subscription failed or returned an unexpected message")
     frame = {k: data[k] for k in ("type", "id", "sid", "seq", "sending_ts_ms") if k in data}
@@ -97,7 +95,7 @@ def record_depth(api: Kalshi, ticker: str, tape: Tape, interval: float,
                 raise TimeoutError("incomplete Kalshi depth subscription")
             raw = socket.recv(timeout=wait)
             read_ms = time.time() * 1000
-            frame = _public_frame(raw)
+            frame = _public_frame(json.loads(raw))
             if frame["type"] == "orderbook_snapshot" and frame.get("sending_ts_ms") is not None:
                 tape.opening_clock(request_ms, frame["sending_ts_ms"], read_ms)
             depth.apply(frame)
@@ -140,7 +138,7 @@ def record_depth(api: Kalshi, ticker: str, tape: Tape, interval: float,
                 at = timestamp()
                 if stop is not None and at >= stop:
                     return
-                frame = _public_frame(raw)
+                frame = _public_frame(json.loads(raw))
                 depth.apply(frame)
                 tape.write({"v": 1, "at": at, "frame": frame})
                 frames += 1
