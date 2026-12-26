@@ -210,6 +210,17 @@ def test_rank_requires_common_replay_evidence(tmp_path, changes, message):
         compare([a, b], Decimal(0), rank=True)
 
 
+@pytest.mark.parametrize('interval, valid', [(0, True), (-1, False)])
+def test_rank_accepts_real_time_recordings(tmp_path, interval, valid):
+    execution = {**EXECUTION, 'interval_ms': interval}
+    paths = [candidate(tmp_path / name, execution=execution) for name in 'ab']
+    if valid:
+        compare(paths, Decimal(0), rank=True)
+    else:
+        with pytest.raises(ValueError, match='interval'):
+            compare(paths, Decimal(0), rank=True)
+
+
 def test_cannot_compare_capital_under_different_execution_assumptions(tmp_path):
     a = candidate(tmp_path / 'a')
     b = candidate(tmp_path / 'b', capital='250', execution={**EXECUTION, 'fee_model': 'other'})

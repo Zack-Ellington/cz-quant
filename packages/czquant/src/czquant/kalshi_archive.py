@@ -80,7 +80,7 @@ class Archive:
 
     def __init__(self, path: Path, *, environment: str, interval_ms: int, chunk_seconds: float,
                  min_free_bytes: int, max_bytes: int):
-        if (not environment or type(interval_ms) is not int or interval_ms <= 0
+        if (not environment or type(interval_ms) is not int or interval_ms < 0
                 or not math.isfinite(chunk_seconds) or chunk_seconds <= 0
                 or type(min_free_bytes) is not int or min_free_bytes < 0 or type(max_bytes) is not int or max_bytes <= 0):
             raise ValueError("invalid Kalshi archive settings")

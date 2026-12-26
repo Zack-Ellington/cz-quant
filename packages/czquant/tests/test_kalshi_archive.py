@@ -51,6 +51,12 @@ def test_rotate_once_without_synthetic_frames_and_pin_online_prefix(tmp_path):
         pytest.fail("cannot overwrite an existing recording")
 
 
+@pytest.mark.parametrize("interval", [-1, 0.0, None])
+def test_invalid_interval_rejected(tmp_path, interval):
+    with pytest.raises(ValueError, match="settings"):
+        archive(tmp_path / "bad", interval_ms=interval)
+
+
 def test_interrupt_preserves_prefix_but_never_claims_completion(tmp_path):
     path = tmp_path / "session"
     with pytest.raises(ConnectionError), archive(path) as writer:

@@ -139,6 +139,15 @@ def test_capture_includes_all_eligible_events_before_strategy_filters(monitor):
     assert records[-1]["kind"] == "ready"
 
 
+@pytest.mark.parametrize("args, interval", [([], 100), (["--tick-ms", "0"], 0)])
+def test_real_time_updates_are_requested_only_when_selected(monitor, args, interval):
+    run, path, _, sockets = monitor
+    socket = sockets[0]
+    run("--once", *args)
+    assert socket.sent[1]["update_interval_ms"] == interval
+    assert archive_info(path)["interval_ms"] == interval
+
+
 def test_cli_can_pin_sealed_market_data_during_collection(monitor, tmp_path, monkeypatch, capsys):
     run, path, _, _ = monitor
     run("--once")

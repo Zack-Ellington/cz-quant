@@ -31,8 +31,13 @@ Kalshi [combines price-level changes](https://docs.kalshi.com/websockets/orderbo
 over 100 ms by default for this command. Choose `--tick-ms 1000` for
 lower traffic. The net changes arrive in sequence. Intermediate prices,
 cancellations and their exact order inside a flush cannot be reconstructed.
-Use this archive for sampled scenarios. It cannot validate sub-interval
+Use such an archive for sampled scenarios. It cannot validate sub-interval
 execution, including a 50 ms age threshold.
+
+Choose `--tick-ms 0` to record every change in real time. Studies of gaps
+shorter than 100 ms need this mode. It takes more traffic and disk space.
+The manifest records the choice as `interval_ms`. Queue position and actual
+executions still cannot be inferred from public depth.
 
 With retries enabled, each connection starts a fresh session under
 `CAPTURE`. Receipt times use elapsed monotonic time from a UTC anchor.
