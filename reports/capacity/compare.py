@@ -88,7 +88,7 @@ def _execution(config: Row, rank: bool) -> Row:
         for key in ('execution_model', 'environment'):
             if not isinstance(execution.get(key), str) or not execution[key].strip():
                 raise ValueError(f'expected execution setting {key}')
-        if not isinstance(execution.get('clock'), dict) or ('interval_ms' in execution and decimal(execution['interval_ms']) <= 0):
+        if not isinstance(execution.get('clock'), dict) or ('interval_ms' in execution and decimal(execution['interval_ms']) < 0):
             raise ValueError('invalid execution clock or interval')
     return execution
 

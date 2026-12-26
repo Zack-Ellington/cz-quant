@@ -21,9 +21,12 @@ DEFAULT_CHUNK_SECONDS = 3600
 DEFAULT_MIN_FREE_BYTES = 1 << 30
 DEFAULT_MAX_BYTES = 10 << 30
 
+_COMPACT = json.JSONEncoder(allow_nan=False, separators=(",", ":")).encode
+_CANONICAL = json.JSONEncoder(allow_nan=False, separators=(",", ":"), sort_keys=True).encode
+
 
 def _encode(row: Row, *, canonical: bool = False) -> bytes:
-    return (json.dumps(row, allow_nan=False, separators=(",", ":"), sort_keys=canonical) + "\n").encode()
+    return ((_CANONICAL if canonical else _COMPACT)(row) + "\n").encode()
 
 
 def _manifest(path: Path) -> Path:
