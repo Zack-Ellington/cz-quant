@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from czquant import cli, kalshi_catalog, kalshi_collection, kalshi_stream
-from czquant.kalshi_archive import archive_info, rows
+from czquant.kalshi_archive import _line, archive_info, rows
 from czquant.kalshi_universe import KalshiUniverse
 
 
@@ -109,6 +109,7 @@ def monitor(tmp_path, monkeypatch):
 
     signer = SimpleNamespace(headers=lambda *args: {"test": "signed"}, http=venue.http)
     monkeypatch.setattr(kalshi_collection, "Kalshi", public)
+    monkeypatch.setattr(kalshi_collection, "_catalog_worker", lambda: ThreadPoolExecutor(1))
     monkeypatch.setattr(kalshi_stream, "Kalshi", lambda authenticated: signer)
     monkeypatch.setattr(kalshi_stream, "connect", connect)
     monkeypatch.setattr(kalshi_collection, "time", clock)
@@ -160,6 +161,41 @@ def test_cli_can_pin_sealed_market_data_during_collection(monitor, tmp_path, mon
         cli.main()
 
 
+def test_subscriptions_wait_for_requested_snapshots(monitor, monkeypatch):
+    run, path, venue, sockets = monitor
+    monkeypatch.setattr(kalshi_collection, "_MAX_REQUESTED", 0)
+    venue.events = [event("A", count=1200)]
+    socket = sockets[0]
+    send, late = socket.send, []
+
+    def delayed(raw):
+        send(raw)
+        if len(socket.sent) == 2:  # hold back the first batch's snapshots for a second
+            late.extend(socket.pending)
+            socket.pending.clear()
+
+    receive = socket.recv
+
+    def recv(timeout):
+        if late and socket.clock.now >= 101:
+            assert len(socket.sent) == 2
+            socket.pending[:0] = late
+            late.clear()
+        return receive(timeout)
+
+    monkeypatch.setattr(socket, "send", delayed)
+    monkeypatch.setattr(socket, "recv", recv)
+    run("--once")
+    assert [len(p["market_tickers"]) for p in socket.sent[1:]] == [500, 500, 200]
+    assert archive_info(path)["complete"]
+
+
+def test_catalog_row_encoded_elsewhere_matches_the_archive_format():
+    body = {"kind": "catalog", "events": [event("A")], "series": {"S": {}}}
+    catalog = kalshi_collection._Catalog(_line(body), ["A"], frozenset())
+    assert catalog.record(100.25)[1] == _line({**body, "at": 100.25})
+
+
 def test_wait_for_all_batches_before_ready(monitor):
     run, path, venue, sockets = monitor
     socket = sockets[0]
@@ -197,19 +233,19 @@ def test_catalog_refresh_adds_markets_preserves_settlement_and_records_lifecycle
     venue.events = [event("A")]
 
     @contextmanager
-    def executor(workers):
-        with ThreadPoolExecutor(workers) as pool:
-            def submit(fn, *args):
-                if fn is kalshi_collection.discover:
+    def executor():
+        with ThreadPoolExecutor(1) as pool:
+            def submit(fn, first, *args):
+                if not first:
                     venue.events = [event("C")]
-                    result = fn(*args)
+                    result = fn(first, *args)
                     socket.clock.sleep(catalog_delay)
                     return SimpleNamespace(done=lambda: True, result=lambda: result)
-                return pool.submit(fn, *args)
+                return pool.submit(fn, first, *args)
 
             yield SimpleNamespace(submit=submit)
 
-    monkeypatch.setattr(kalshi_collection, "ThreadPoolExecutor", executor)
+    monkeypatch.setattr(kalshi_collection, "_catalog_worker", executor)
     run("--refresh-seconds", "3", "--stop", "1970-01-01T00:01:46+00:00")
     records = list(rows(path))
     if catalog_delay:

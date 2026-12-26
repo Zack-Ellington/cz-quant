@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from itertools import batched
+from multiprocessing import get_context
 from pathlib import Path
 from queue import Full, Queue
+from threading import Event
 
 import httpx
 from websockets.exceptions import ConnectionClosed
 
 from .kalshi import Kalshi
-from .kalshi_archive import Archive
+from .kalshi_archive import Archive, _line
 from .kalshi_catalog import Row, active_tickers, discover
 from .kalshi_market import SequenceGap, window
 from .kalshi_stream import _public_frame, depth_connection, environment
@@ -26,30 +30,76 @@ log = logging.getLogger(__name__)
 # Messages held while a burst or a catalog refresh delays processing. The websockets default (16)
 # makes the reading and processing threads wait on each other for nearly every message.
 _RECEIVE_QUEUE = 65536
+# Opening snapshots requested but not yet received. Asking for more while behind makes Kalshi
+# end the connection with error 25.
+_MAX_REQUESTED = 5000
+
+
+@dataclass(frozen=True)
+class _Catalog:
+    """One discovery result, encoded where it was collected."""
+
+    body: bytes
+    events: list[str]
+    active: frozenset[str]
+
+    def record(self, at: float) -> tuple[Row, bytes]:
+        """Return the summary checked by the archive and the full row stamped with its receipt time."""
+        return ({"kind": "catalog", "at": at, "events": self.events, "series": {}},
+                self.body[:-2] + b',"at":' + json.dumps(at).encode() + b"}\n")
+
+
+_tracked: list[Row] = []  # events followed through settlement, kept in the catalog process
+
+
+def _load_catalog(first: bool, stop: float | None) -> _Catalog:
+    api = Kalshi(authenticated=False)
+    try:
+        catalog = discover(api, [] if first else _tracked, stop)
+    finally:
+        api.http.close()
+    _tracked[:] = catalog["events"]
+    return _Catalog(_line(catalog), [e["event_ticker"] for e in _tracked], frozenset(active_tickers(_tracked)))
+
+
+def _catalog_process() -> None:
+    if hasattr(os, "nice"):
+        os.nice(5)  # recording comes first when the CPU is short
+    logging.basicConfig(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+def _catalog_worker() -> Executor:
+    """Parsing and encoding the catalog takes seconds of CPU. In this process it would delay every message."""
+    return ProcessPoolExecutor(1, mp_context=get_context("spawn"), initializer=_catalog_process)
 
 
 @contextmanager
-def _writer(archive: Archive) -> Iterator[Callable[[Row], None]]:
-    pending: Queue[Row | None] = Queue(65536)
+def _writer(archive: Archive) -> Iterator[Callable[..., None]]:
+    pending: Queue[tuple[Row, bytes | None] | None] = Queue(65536)
+    closing = Event()
 
     def consume() -> None:
         while (item := pending.get()) is not None:
-            archive.write(item)
+            archive.write(*item)
+            if pending.empty():
+                closing.wait(0.05)  # write in batches: waking for each message slows the reader
 
     with ThreadPoolExecutor(1) as executor:
         writing = executor.submit(consume)
 
-        def append(row: Row) -> None:
+        def append(row: Row, line: bytes | None = None) -> None:
             if writing.done():
                 writing.result()
             try:
-                pending.put_nowait(row)
+                pending.put_nowait((row, line))
             except Full as exc:
                 raise SequenceGap("capture writer is behind") from exc
 
         try:
             yield append
         finally:
+            closing.set()
             while not writing.done():
                 try:
                     pending.put(None, timeout=0.1)
@@ -74,16 +124,16 @@ def _session_clock() -> Callable[[], float]:
     return read
 
 
-def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
+def _collect(api: Kalshi, archive: Archive, worker: Executor, interval_ms: int, refresh: float,
              stop: float | None, once: bool) -> None:
-    catalog = discover(api, [], stop)
-    wanted = active_tickers(catalog["events"])
+    catalog = worker.submit(_load_catalog, True, stop).result()
+    wanted = set(catalog.active)
     if not wanted:
         raise ValueError("no active markets")
     clock = _session_clock()
-    archive.write({**catalog, "at": clock()})
-    with depth_connection(api, max_queue=_RECEIVE_QUEUE) as socket, ThreadPoolExecutor(1) as worker, _writer(archive) as append:
-        subscription = 0
+    archive.write(*catalog.record(clock()))
+    with depth_connection(api, max_queue=_RECEIVE_QUEUE) as socket, _writer(archive) as append:
+        subscription = requested = 0
         subscribed: set[str] = set()
         missing = wanted.copy()
         ready = False
@@ -107,7 +157,7 @@ def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
                 return
             if missing and now >= deadline:
                 raise TimeoutError(f"missing {len(missing)} opening snapshots")
-            if now >= send_at:
+            if now >= send_at and requested <= _MAX_REQUESTED:
                 batch = next(batches, ())
                 if batch:
                     subscription += 1
@@ -115,6 +165,7 @@ def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
                                             "params": {"channels": ["orderbook_delta"], "market_tickers": batch,
                                                        "update_interval_ms": interval_ms}}))
                     subscribed.update(batch)
+                    requested += len(batch)
                     send_at = now + 0.15
                 else:
                     send_at = float("inf")
@@ -124,11 +175,11 @@ def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
                     append({"kind": "heartbeat", "at": now})
                 heartbeat = now + 5
             if ready and now >= refresh_at and pending is None and not missing:
-                pending = worker.submit(discover, api, catalog["events"], stop)
+                pending = worker.submit(_load_catalog, False, stop)
             if pending is not None and pending.done():
                 catalog = pending.result()
                 pending = None
-                wanted = active_tickers(catalog["events"])
+                wanted = set(catalog.active)
                 missing = wanted - subscribed
                 batches = iter(batched(sorted(missing), 500))
                 send_at = now
@@ -138,8 +189,8 @@ def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
                 if stop is not None and received >= stop:
                     append({"at": stop, "kind": "heartbeat"})
                     return
-                append({**catalog, "at": received})
-            wait = min(heartbeat, send_at, now + 0.5, stop or float("inf")) - clock()
+                append(*catalog.record(received))
+            wait = min(heartbeat, send_at if requested <= _MAX_REQUESTED else now + 0.5, now + 0.5, stop or float("inf")) - clock()
             if wait <= 0:
                 continue
             try:
@@ -182,7 +233,9 @@ def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
                 ticker = msg["market_ticker"]
                 if ticker not in subscribed or (ticker in missing and kind != "orderbook_snapshot"):
                     raise SequenceGap("unexpected book or delta before snapshot")
-                missing.discard(ticker)
+                if ticker in missing:
+                    missing.remove(ticker)
+                    requested -= 1
             append({"at": at, "kind": "frame", "frame": frame})
             if not ready and not missing:
                 ready = True
@@ -208,8 +261,8 @@ def collect(path: Path, *, interval_ms: int, refresh: float, start: str | None, 
         try:
             log.info("recording %s tick_ms=%d", output, interval_ms)
             with Archive(output, environment=environment(api.base), interval_ms=interval_ms, chunk_seconds=chunk_seconds,
-                         min_free_bytes=min_free_bytes, max_bytes=max_bytes) as archive:
-                _collect(api, archive, interval_ms, refresh, last, once)
+                         min_free_bytes=min_free_bytes, max_bytes=max_bytes) as archive, _catalog_worker() as worker:
+                _collect(api, archive, worker, interval_ms, refresh, last, once)
             log.info("sealed %s", output)
             return
         except (SequenceGap, ConnectionClosed, ConnectionError, TimeoutError, httpx.TransportError) as exc:

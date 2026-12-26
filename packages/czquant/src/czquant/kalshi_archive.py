@@ -151,12 +151,15 @@ class Archive:
             finally:
                 os.close(fd)
 
-    def write(self, row: Row) -> None:
-        """Append an unchanged observation, stopping the session on storage or continuity errors."""
+    def write(self, row: Row, line: bytes | None = None) -> None:
+        """Append an unchanged observation, stopping the session on storage or continuity errors.
+
+        line is the full row already encoded, when row only summarizes it.
+        """
         if not self._active:
             raise ValueError("Kalshi archive is closed or interrupted")
         self._active = False
-        line = _line(row)
+        line = _line(row) if line is None else line
         now = time.monotonic()
         if now - self._checked >= 1:
             self._free = shutil.disk_usage(self.path).free
