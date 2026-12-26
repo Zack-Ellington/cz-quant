@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from czquant import Broker, Store, gapgate
+from czquant.basket import stranded, stranded_orders
 from czquant.kalshi_universe import KalshiUniverse
 from czquant.paper import Paper
 from feeds import OrderBookStore
@@ -301,6 +302,26 @@ class GridTrial(Trial):
             super()._universe_poll(market)
         finally:
             self._tracked = tracked
+
+    async def reconcile(self):
+        """The stock step when a leftover leg has a buyer. Without one the stock step books another
+        dead order every minute, and each order check rereads them all: hours for a long replay."""
+        for order in stranded_orders(stranded(self.broker.state().lots, self._held_trades()), self.cfg.unwind_slippage):
+            if self._buyer(order):
+                return await super().reconcile()
+        return []
+
+    def _buyer(self, order: Row) -> bool:
+        market, limit = self.market, Decimal(order["price"])
+        if not isinstance(market, Market):
+            return True
+        side = "no" if order["side"] == "bid" else "yes"
+        used: dict[Decimal, Decimal] = {}
+        if self.account.db.execute("SELECT 1 FROM sqlite_master WHERE name='consumed'").fetchone():
+            used = {Decimal(p): Decimal(q) for p, q in self.account.db.execute(
+                "SELECT price, quantity FROM consumed WHERE market=? AND side=?", (order["ticker"], side))}
+        return any(size > used.get(price, 0) and (1 - price <= limit if side == "no" else price >= limit)
+                   for price, size in market.depth(order["ticker"])[side].items())
 
     def _depth_due(self, market: Market) -> bool:
         """Has a price whose depth our fills used left the book, returned, or been gone 5 minutes?"""

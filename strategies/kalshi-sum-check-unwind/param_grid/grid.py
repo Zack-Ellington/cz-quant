@@ -40,6 +40,7 @@ AXES = {"min_apr": MIN_APR, "reserve_frac": RESERVE, "reserve_min_apr": RESERVE_
         "reserve_max_days": RESERVE_DAYS, "max_event_frac": EVENT_FRAC, "min_net": MIN_NET}
 LIVE = {"min_apr": None, "reserve_frac": 0.30, "reserve_min_apr": 1.0, "reserve_max_days": 7.0,
         "max_event_frac": 0.20, "min_net": 0.10}
+TAPES = [25, 50, 100, 250]  # largest basket in dollars; anything larger uses every row
 POOLS = [50, 100, 150, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 7500, 10000, 20000, 50000]
 
 
@@ -86,6 +87,11 @@ def _run(job: tuple[float, float, Row]) -> Row:
             "key": key(capital, settings)}
 
 
+def bucket(cash: float) -> float:
+    """Pools of similar size share a tape: one cut for more cash holds everything a smaller one needs."""
+    return next((c for c in TAPES if cash <= c), math.inf)
+
+
 def _name(cash: float) -> str:
     return f"tape-{cash:g}.pkl"
 
@@ -109,7 +115,7 @@ class Grid:
     def prepare(self, cash: float) -> None:
         path = self.out / _name(cash)
         if not path.exists():
-            small = shrink(self.tape, cash) if math.isfinite(cash) else self.tape
+            small = shrink(self.tape, cash)
             path.write_bytes(pickle.dumps(small, protocol=5))
             print(f"{time.strftime('%H:%M:%S')} {path.name}: {len(small.rows):,} rows, {len(small.events)} events", flush=True)
 
@@ -118,9 +124,7 @@ class Grid:
         todo = []
         for capital, settings in jobs:
             if key(capital, settings) not in self.done:
-                cash = capital * settings["max_event_frac"]
-                # one tape per pool size: the largest basket any tested setting allows
-                todo.append((capital * max(EVENT_FRAC) if cash <= capital * max(EVENT_FRAC) else cash, capital, settings))
+                todo.append((bucket(capital * max(EVENT_FRAC)), capital, settings))
         todo.sort(key=lambda j: j[0])
         for cash in sorted({j[0] for j in todo}):
             self.prepare(cash)

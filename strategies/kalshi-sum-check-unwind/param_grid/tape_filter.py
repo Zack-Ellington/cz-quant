@@ -36,7 +36,8 @@ from paper_ws import settle_estimate
 from param_grid import catalog
 from param_grid.priority import lower
 
-TAIL = 30.0        # seconds kept after a gap closes
+TAIL = 30.0        # seconds a scan keeps after a gap closes
+REPLAY_TAIL = 5.0  # and a replay: the arrival and three repairs a second apart
 CADENCE = 60.0     # seconds between kept books outside windows
 MAX_LAG = 0.5      # the trader's max_feed_lag, fixed in the grid
 SETTLE_IN = 60.0   # after a reconnect, books are rebuilt one by one: block entries this long
@@ -280,7 +281,7 @@ def index(meta: Row) -> tuple[dict[str, str], dict[str, Event]]:
 
 
 def scan(frames: Iterable[Frame], meta: Row, *, everything: bool = False, slack: float = 0.0,
-         cash: float = math.inf) -> Scan:
+         cash: float = math.inf, tail: float = TAIL) -> Scan:
     """Reduce one readable stretch. `everything` keeps every row of every event, to check the reduction.
 
     slack is the clock's offset less its uncertainty (seconds): lag = now - (sent + slack)."""
@@ -308,7 +309,7 @@ def scan(frames: Iterable[Frame], meta: Row, *, everything: bool = False, slack:
                 e.dirty.clear()
             e.until = math.inf
         elif e.until == math.inf:
-            e.until = at + TAIL
+            e.until = at + tail
 
     for at, sent, ticker, kind, payload in frames:
         if first:
@@ -372,7 +373,8 @@ def scan(frames: Iterable[Frame], meta: Row, *, everything: bool = False, slack:
         if kind == "checkpoint":
             books.set(ticker, payload)
             continue
-        if at >= e.turn or not e.legs:
+        turned = at >= e.turn or not e.legs
+        if turned:  # the legs may have changed, so what was near before says nothing
             e.refresh(at)
         if kind == "delta":
             if ticker not in books.books:
@@ -391,7 +393,7 @@ def scan(frames: Iterable[Frame], meta: Row, *, everything: bool = False, slack:
             out.entry[name] = at
             for t in e.legs:
                 keep(out.quiet, name, at, t, "book", books.copy(t))
-        if moved:
+        if moved or turned:
             e.near = books.near(e.legs, e.fee)
         if e.near or everything or e.until == math.inf:
             pending[name] = e
@@ -466,10 +468,10 @@ def merge(scans: list[Scan], meta: Row, everything: bool = False) -> Tape:
                 {"files": len(scans), "raw_rows": sum(s.rows for s in scans), "everything": everything})
 
 
-def shrink(tape: Tape, cash: float) -> Tape:
+def shrink(tape: Tape, cash: float, tail: float = REPLAY_TAIL) -> Tape:
     """The same recording for baskets of at most `cash` dollars: fewer prices matter to a small pool."""
     meta = {"events": tape.events, "series": tape.series}
-    small = merge([scan(((at, None, t, kind, p) for at, t, kind, p in tape.rows), meta, cash=cash)], meta)
+    small = merge([scan(((at, None, t, kind, p) for at, t, kind, p in tape.rows), meta, cash=cash, tail=tail)], meta)
     return Tape(tape.start, tape.end, small.rows, {n: tape.entry[n] for n in small.events if n in tape.entry},
                 tape.stale, small.events, small.series, {**tape.note, "cash": cash})
 

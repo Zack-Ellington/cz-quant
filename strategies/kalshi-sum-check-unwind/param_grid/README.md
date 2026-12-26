@@ -7,8 +7,7 @@ combinations at the live $100 pool, then sweeps the pool size for the best ones 
 ones, and repeats the grid at the size where cash stops binding.
 
 **Status (2026-12-26): the first run is in progress; results will be added here.** Nothing here
-changes the live run. The run uses commit d55d5c1, from before this code moved beside the
-strategy; both versions give identical results on four recorded hours.
+changes the live run.
 
 ## Data
 
@@ -21,8 +20,8 @@ strategy; both versions give identical results on four recorded hours.
 ## Method
 
 1. `tape_filter.py scan` reads each hour once and keeps the books of events that at some moment
-   had a basket passing the loosest settings tested, with 30 s before and after. All other
-   events are never traded by any combination. Times when the feed was behind are kept too.
+   had a basket passing the loosest settings tested, and 30 s after (replays use 5 s, enough
+   for the arrival and the repairs). All other events are never traded by any combination. Times when the feed was behind are kept too.
 2. `trial.py` replays that through the strategy's `Trial` and czquant's `Paper` venue: same entry rules,
    fees, fills against the book when the order arrives (76 ms, measured from the PC), and
    repairs. `fast_quote.py` is a vectorised `basket.best_quote`, tested equal to the original.

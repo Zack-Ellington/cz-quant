@@ -178,6 +178,30 @@ def test_a_market_added_between_refreshes_waits_for_the_next_one(tmp_path):
     assert not result["truncated"] and not result["halts"]
 
 
+def test_a_market_that_opens_during_a_gap_ends_it_until_its_book_arrives(tmp_path):
+    e = event("KXT-1")
+    e["markets"].append(market("KXT-1", "Late", opens=T0 + 101))
+    lines = [*gap_lines(), delta(T0 + 102, "KXT-1-A", "yes", 0.05, 10)]  # does not move the best price
+    reduced = tape(tmp_path, meta_of(e), lines)
+    assert [t["event"] for t in trial.run(trial.Script(reduced), 100, SETTINGS)["trades"]] == ["KXT-1"]
+
+
+def test_a_leftover_leg_without_buyers_is_offered_only_when_one_appears(tmp_path, monkeypatch):
+    lines = gap_lines(close=0.09)
+    # The long basket misses A and holds B and Tie, whose bids all vanish before the repair.
+    for leg, price in (("B", 0.28), ("Tie", 0.38)):
+        lines += [delta(T0 + 100.1, f"KXT-1-{leg}", "yes", price, -100), delta(T0 + 300, f"KXT-1-{leg}", "yes", price, 100)]
+    script = trial.Script(tape(tmp_path, meta_of(event("KXT-1")), lines))
+
+    def outcome():
+        return [{k: v for k, v in t.items() if k != "id"} for t in trial.run(script, 100, SETTINGS)["trades"]]
+
+    got = outcome()
+    assert got[0]["sets"] == 0 and got[0]["repairs"] and got[0]["profit"] < 0  # sold back once the bids returned
+    monkeypatch.setattr(trial.GridTrial, "_buyer", lambda self, order: True)  # the stock way: ask every minute
+    assert outcome() == got
+
+
 def test_score_spreads_profit_and_counts_idle_cash():
     t = {"event": "E", "at": T0, "pays": T0 + 10 * 86400, "profit": 1.0, "carry": 1.0, "cost": 20.0, "repairs": 0}
     run = {"capital": 100, "start": T0, "stop": T0 + 86400, "trades": [t], "gaps": []}
