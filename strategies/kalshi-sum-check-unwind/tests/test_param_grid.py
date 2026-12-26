@@ -2,12 +2,13 @@
 import gzip
 import json
 import math
+import pickle
 import random
 from datetime import UTC, datetime
 
 import pytest
 from param_grid import catalog, rank, tape_filter, trial
-from param_grid.grid import AXES, LIVE, combinations
+from param_grid.grid import AXES, LIVE, candidates, combinations
 from param_grid.report import write
 
 T0 = 1798000000.0
@@ -237,3 +238,26 @@ def test_report_names_the_live_settings_and_the_pool_sizes(tmp_path):
     write(tmp_path, source, ranked, [(LIVE, curve)], (1000, ranked), LIVE)
     text = (tmp_path / "report.md").read_text(encoding="utf-8")
     assert "(live now)" in text and "| $1,000 |" in text and "## Best settings with $1,000" in text
+
+
+def test_packed_book_round_trips():
+    for book in ({"yes": {0.4: 12.5, 0.39: 3.0}, "no": {0.55: 1.0}}, {"yes": {}, "no": {0.01: 7.0, 0.02: 8.0}}, {"yes": {}, "no": {}}):
+        back = trial._unpack(trial._pack(book))
+        assert back == book
+        assert [list(v) for v in back.values()] == [list(v) for v in book.values()]
+
+
+def test_replaying_a_script_leaves_it_unchanged(tmp_path):
+    script = trial.Script(tape(tmp_path, meta_of(event("KXT-1")), gap_lines()))
+    (tmp_path / "script.pkl").write_bytes(pickle.dumps(script))
+    copy = tape_filter.unpickle(tmp_path / "script.pkl")
+    first = trial.run(script, 100, SETTINGS)["trades"]
+    assert first
+    for again in (script, copy):  # ids are random
+        assert [{**t, "id": ""} for t in trial.run(again, 100, SETTINGS)["trades"]] == [{**t, "id": ""} for t in first]
+
+
+def test_cash_sweep_takes_one_setting_per_minimum_apr_and_the_live_one():
+    ranked = [{"settings": {**LIVE, "min_apr": a, "min_net": n}} for a, n in
+              [(0.35, 0.05), (0.35, 0.1), (1.0, 0.05), (0.2, 0.1), (0.1, 0.1), (None, 0.1)]]
+    assert candidates(ranked) == [ranked[0]["settings"], ranked[2]["settings"], ranked[3]["settings"], LIVE]

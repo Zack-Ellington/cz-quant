@@ -9,10 +9,11 @@ import math
 import shutil
 import tempfile
 import time
+from array import array
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from functools import cache
@@ -56,36 +57,56 @@ def _ask(no_bid: float) -> float:
 Depth = dict[str, dict[float, float]]
 
 
+def _pack(book: Depth) -> bytes:
+    yes, no = book["yes"], book["no"]
+    return array("d", [len(yes), *yes, *yes.values(), *no, *no.values()]).tobytes()
+
+
+def _unpack(packed: bytes) -> Depth:
+    a = array("d", packed)
+    y = 1 + int(a[0])
+    n = 2 * y - 1
+    half = (len(a) - n) // 2
+    return {"yes": dict(zip(a[1:y], a[y:n], strict=True)), "no": dict(zip(a[n:n + half], a[n + half:], strict=True))}
+
+
 class Script:
-    """The tape as universe rows, built once per process and replayed by every trial."""
+    """The tape as universe rows, built once and replayed by every trial.
+
+    Most of the tape is whole books. Held as dictionaries they took 5 GB in every worker, so a
+    frame is kept as (time, ticker, level or packed book) and becomes a row when it is replayed.
+    """
 
     def __init__(self, tape: Tape, start: float | None = None, stop: float | None = None):
-        self.tape, self.series = tape, tape.series
+        self.tape, self.series = replace(tape, rows=[]), tape.series  # the rows below replace them
         self.start = tape.start if start is None else start
         self.stop = tape.end if stop is None else stop
         self.stale = tape.stale
         self._ends = [a for a, _ in tape.stale]
-        self.rows = list(self._build())
+        self.rows: list[Row | tuple[float, str, Any]] = list(self._build(tape))
+
+    @property
+    def opens(self) -> float:
+        first = self.rows[0]
+        return first[0] if isinstance(first, tuple) else first["at"]
 
     def blocked(self, at: float) -> bool:
         i = bisect_right(self._ends, at) - 1
         return i >= 0 and at < self.stale[i][1]
 
-    def _build(self) -> Iterator[Row]:
-        tape = self.tape
+    def _build(self, tape: Tape) -> Iterator[Row | tuple[float, str, Any]]:
         books: dict[str, dict[str, dict[str, int]]] = {}
         shown: set[str] = set()    # events in the latest catalog
         listed: set[str] = set()   # and their markets: one created since is unknown until the next refresh
         wanted: set[str] = set()   # tickers a frame may name
 
-        def frame(at: float, ticker: str, kind: str, payload: Any) -> Row:
+        def frame(at: float, ticker: str, kind: str, payload: Any) -> tuple[float, str, Any]:
             # A whole book, or (side, price, size after this update).
             if kind == "book":
                 book = {s: {_price(p): _size(q) for p, q in v.items()} for s, v in payload.items()}
-                return {"kind": FRAME, "at": at, "ticker": ticker, "book": book}
+                return at, ticker, _pack(book)
             side, price, _ = payload
-            return {"kind": FRAME, "at": at, "ticker": ticker,
-                    "level": (side, _price(price), _size(books[ticker][side].get(price, 0)))}
+            return at, ticker, (side, _price(price), _size(books[ticker][side].get(price, 0)))
 
         def quotes(event: Row) -> dict[str, tuple[str, str]]:
             out = {}
@@ -96,7 +117,7 @@ class Script:
                     out[m["ticker"]] = (f"{bid:.4f}", f"{1 - no:.4f}")
             return out
 
-        def refresh(at: float, opening: bool = False) -> Iterator[Row]:
+        def refresh(at: float, opening: bool = False) -> Iterator[Row | tuple[float, str, Any]]:
             events = []
             for n, e in tape.events.items():
                 if n not in shown and tape.entry.get(n, math.inf) > at:
@@ -179,7 +200,13 @@ class Script:
     def fresh(self) -> Iterator[Row]:
         """The rows, with catalogs copied: the universe writes statuses into them."""
         for row in self.rows:
-            if row["kind"] == CATALOG:
+            if isinstance(row, tuple):
+                at, ticker, item = row
+                if isinstance(item, bytes):
+                    yield {"kind": FRAME, "at": at, "ticker": ticker, "book": _unpack(item)}  # a new book every time
+                else:
+                    yield {"kind": FRAME, "at": at, "ticker": ticker, "level": item}
+            elif row["kind"] == CATALOG:
                 yield {**row, "events": [{**e, "markets": [{**m} for m in e["markets"]]} for e in row["events"]]}
             else:
                 yield row
@@ -191,7 +218,7 @@ class Market(KalshiUniverse):
     def __init__(self, script: Script):
         self.script = script
         self.live: dict[str, Depth] = {}  # current depth; the stock text and Decimal form is made on request
-        info = {"start": script.rows[0]["at"], "end": script.stop + 1, "clock": {}}
+        info = {"start": script.opens, "end": script.stop + 1, "clock": {}}
         super().__init__(script.fresh(), info, None, None)
         self.stop = script.stop
 
@@ -205,7 +232,7 @@ class Market(KalshiUniverse):
         t = row["ticker"]
         if "book" in row:
             self._depth.books[t] = {}  # present, as the stock class checks; `depth` has the levels
-            self.live[t] = {s: v.copy() for s, v in row["book"].items()}
+            self.live[t] = row["book"]
         else:
             side, price, size = row["level"]
             if size:

@@ -16,7 +16,7 @@ import math
 import pickle
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import product
 from multiprocessing import Pool
 from pathlib import Path
@@ -25,7 +25,7 @@ from typing import Any
 from param_grid import fast_quote, rank
 from param_grid.priority import lower
 from param_grid.report import write as write_report
-from param_grid.tape_filter import Tape, read_tape_file, shrink
+from param_grid.tape_filter import Tape, read_tape_file, shrink, unpickle
 from param_grid.trial import SHARED, Script, run
 
 Row = dict[str, Any]
@@ -82,7 +82,7 @@ def _run(jobs: list[tuple[float, float, Row]]) -> list[Row]:
     scripts, memo, out = _worker.scripts, {}, []
     if cash not in scripts:
         scripts.clear()
-        scripts[cash] = Script(read_tape_file(_worker.folder / _name(cash)))
+        scripts[cash] = unpickle(_worker.folder / f"script-{cash:g}.pkl")
     for _, capital, settings in jobs:
         clean = {k: v for k, v in settings.items() if v is not None}
         result = run(scripts[cash], capital, clean, latency_ms=LATENCY_MS, survival=_worker.survival, memo=memo)
@@ -95,16 +95,14 @@ def bucket(cash: float) -> float:
     return next((c for c in TAPES if cash <= c), math.inf)
 
 
-def _name(cash: float) -> str:
-    return f"tape-{cash:g}.pkl"
-
-
 class Grid:
     def __init__(self, tape: Path, survival: Path | None, out: Path, workers: int):
         self.out, self.workers = out, workers
         self.survival = json.loads(survival.read_text()) if survival else None
         out.mkdir(parents=True, exist_ok=True)
-        self.tape: Tape = read_tape_file(tape)
+        self.source = tape
+        full = read_tape_file(tape)
+        self.tape: Tape = replace(full, rows=[])  # what the report needs; the rows are read again for a new cut
         self.done = {}
         self.store = out / "runs.jsonl"
         if self.store.exists():
@@ -116,10 +114,14 @@ class Grid:
                 self.done[r["key"]] = r
 
     def prepare(self, cash: float) -> None:
-        path = self.out / _name(cash)
+        """Cut the tape for this pool size and store its replay, which every worker loads."""
+        path = self.out / f"script-{cash:g}.pkl"
         if not path.exists():
-            small = shrink(self.tape, cash)
-            path.write_bytes(pickle.dumps(small, protocol=5))
+            small = shrink(read_tape_file(self.source), cash)
+            tmp = path.with_suffix(".tmp")
+            with tmp.open("wb") as f:
+                pickle.dump(Script(small), f, protocol=5)
+            tmp.replace(path)
             print(f"{time.strftime('%H:%M:%S')} {path.name}: {len(small.rows):,} rows, {len(small.events)} events", flush=True)
 
     def run(self, label: str, jobs: list[tuple[float, Row]]) -> list[Row]:
@@ -149,13 +151,23 @@ class Grid:
         return [self.done[key(c, s)] for c, s in jobs]
 
 
+def candidates(ranked: list[Row], count: int = 3) -> list[Row]:
+    """Settings worth a cash sweep: the best one at each of the best minimum APRs, and the live ones.
+
+    The top of the ranking is a cluster of near-copies that trade alike; the minimum APR is what
+    separates groups.
+    """
+    best: dict[Any, Row] = {}
+    for r in ranked:
+        best.setdefault(r["settings"]["min_apr"], r["settings"])
+    tested = list(best.values())[:count]
+    return tested if LIVE in tested else [*tested, LIVE]
+
+
 def everything(grid: Grid) -> None:
     combos = list(combinations())
     small = rank.table(grid.run("settings at $100", [(100, s) for s in combos]), AXES)
-    distinct = {(r["robust"], r["apr"], r["baskets"]): r["settings"] for r in reversed(small)}  # many settings trade alike
-    tested = [distinct[k] for k in sorted(distinct, reverse=True)[:3]]
-    if LIVE not in tested:
-        tested.append(LIVE)
+    tested = candidates(small)
     curves = [(s, rank.pool_curve(grid.run(f"cash pool {i + 1}/{len(tested)}", [(c, s) for c in POOLS])))
               for i, s in enumerate(tested)]
     write_report(grid.out, grid.tape, small, curves, None, LIVE)

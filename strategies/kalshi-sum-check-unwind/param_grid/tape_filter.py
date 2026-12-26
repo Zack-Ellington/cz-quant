@@ -500,17 +500,17 @@ def _job(args: tuple[Path, Path, Path]) -> str:
             f"stale {sum(b - a for a, b in result.stale):.1f}s")
 
 
-def _unpickle(path: Path) -> Any:
+def unpickle(path: Path) -> Any:
     return pickle.loads(path.read_bytes())  # noqa: S301 -- working files this study wrote
 
 
 def read_tape_file(path: Path) -> Tape:
-    return _unpickle(path)
+    return unpickle(path)
 
 
 def _load(path: Path, names: set[str] | None = None) -> Scan:
     """One hour's scan; with names, only those events' rows (the rest is most of the memory)."""
-    result: Scan = _unpickle(path)
+    result: Scan = unpickle(path)
     if names is not None:
         for store in (result.windows, result.head, result.quiet):
             for n in store.keys() - names:
