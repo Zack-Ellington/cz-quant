@@ -18,6 +18,15 @@ from typing import Any
 from .kalshi_tape import Row, _encode
 
 
+def _line(row: Row) -> bytes:
+    """Encode a row. A full catalog exceeds 100 MB, so its events are encoded one at a time:
+    a single json.dumps would hold the interpreter lock for seconds and stall the socket."""
+    if row["kind"] != "catalog" or not isinstance(row.get("events"), list):
+        return _encode(row)
+    head, tail = _encode({**row, "events": []}).split(b'"events":[]', 1)
+    return head + b'"events":[' + b",".join(_encode(e)[:-1] for e in row["events"]) + b"]" + tail
+
+
 class _Coverage:
     def __init__(self):
         self.start: float | None = None
@@ -147,7 +156,7 @@ class Archive:
         if not self._active:
             raise ValueError("Kalshi archive is closed or interrupted")
         self._active = False
-        line = _encode(row)
+        line = _line(row)
         now = time.monotonic()
         if now - self._checked >= 1:
             self._free = shutil.disk_usage(self.path).free

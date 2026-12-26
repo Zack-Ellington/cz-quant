@@ -6,7 +6,9 @@ import os
 from types import SimpleNamespace
 
 import pytest
+from czquant import kalshi_archive
 from czquant.kalshi_archive import Archive, archive_info, freeze, rows
+from czquant.kalshi_tape import _encode
 
 
 def archive(path, **kwargs):
@@ -55,6 +57,14 @@ def test_rotate_once_without_synthetic_frames_and_pin_online_prefix(tmp_path):
 def test_invalid_interval_rejected(tmp_path, interval):
     with pytest.raises(ValueError, match="settings"):
         archive(tmp_path / "bad", interval_ms=interval)
+
+
+@pytest.mark.parametrize("events", [[], [{"event_ticker": "E", "title": 'é "events":[] x', "markets": [{"ticker": "T"}]},
+                                         {"event_ticker": "F", "markets": []}]])
+def test_catalog_is_encoded_in_pieces_without_changing_its_bytes(events):
+    for row in ({"kind": "catalog", "events": events, "series": {"S": {"events": []}}, "at": 1.5},
+                {"at": 1.5, "kind": "catalog", "events": events, "series": {}}):
+        assert kalshi_archive._line(row) == _encode(row)
 
 
 def test_interrupt_preserves_prefix_but_never_claims_completion(tmp_path):

@@ -23,6 +23,10 @@ from .kalshi_stream import _public_frame, depth_connection, environment
 
 log = logging.getLogger(__name__)
 
+# Messages held while a burst or a catalog refresh delays processing. The websockets default (16)
+# makes the reading and processing threads wait on each other for nearly every message.
+_RECEIVE_QUEUE = 65536
+
 
 @contextmanager
 def _writer(archive: Archive) -> Iterator[Callable[[Row], None]]:
@@ -78,7 +82,7 @@ def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
         raise ValueError("no active markets")
     clock = _session_clock()
     archive.write({**catalog, "at": clock()})
-    with depth_connection(api) as socket, ThreadPoolExecutor(1) as worker, _writer(archive) as append:
+    with depth_connection(api, max_queue=_RECEIVE_QUEUE) as socket, ThreadPoolExecutor(1) as worker, _writer(archive) as append:
         subscription = 0
         subscribed: set[str] = set()
         missing = wanted.copy()
@@ -166,7 +170,7 @@ def _collect(api: Kalshi, archive: Archive, interval_ms: int, refresh: float,
                 continue
             if kind not in ("ok", "subscribed", "orderbook_delta", "orderbook_snapshot"):
                 raise ValueError(f"unexpected Kalshi depth message type={kind}")
-            frame = _public_frame(raw)
+            frame = _public_frame(data)
             if type(frame.get("sid")) is not int or type(frame.get("seq")) is not int:
                 raise SequenceGap("missing sequence")
             if seq is not None and (frame["sid"] != sid or frame["seq"] != seq + 1):

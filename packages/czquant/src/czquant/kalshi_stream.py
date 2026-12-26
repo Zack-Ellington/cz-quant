@@ -31,8 +31,7 @@ _PUBLIC = {
 }
 
 
-def _public_frame(raw: str | bytes) -> dict[str, Any]:
-    data = json.loads(raw)
+def _public_frame(data: dict[str, Any]) -> dict[str, Any]:
     if data["type"] not in ("subscribed", "ok", "orderbook_snapshot", "orderbook_delta"):
         raise ValueError("Kalshi depth subscription failed or returned an unexpected message")
     frame = {k: data[k] for k in ("type", "id", "sid", "seq", "sending_ts_ms") if k in data}
@@ -48,8 +47,11 @@ def environment(base: str) -> str:
     return "demo" if "demo" in _HOSTS[base] else "production"
 
 
-def depth_connection(api: Kalshi):
-    """Open an authenticated market-data socket on the selected official endpoint."""
+def depth_connection(api: Kalshi, *, max_queue: int = 16):
+    """Open an authenticated market-data socket on the selected official endpoint.
+
+    max_queue bounds the messages buffered in memory before the socket stops reading.
+    """
     if api.base not in _HOSTS:
         raise ValueError("Kalshi streaming requires an official production or demo API endpoint")
     signer = Kalshi(authenticated=True)
@@ -59,7 +61,8 @@ def depth_connection(api: Kalshi):
         signer.http.close()
     if not headers:
         raise ValueError("Kalshi streaming requires credentials for the public depth subscription")
-    return connect(f"wss://{_HOSTS[api.base]}{_PATH}", additional_headers=headers, max_size=2**24)
+    return connect(f"wss://{_HOSTS[api.base]}{_PATH}", additional_headers=headers, max_size=2**24,
+                   max_queue=max_queue)
 
 
 def record_depth(api: Kalshi, ticker: str, tape: Tape, interval: float,
@@ -97,7 +100,7 @@ def record_depth(api: Kalshi, ticker: str, tape: Tape, interval: float,
                 raise TimeoutError("incomplete Kalshi depth subscription")
             raw = socket.recv(timeout=wait)
             read_ms = time.time() * 1000
-            frame = _public_frame(raw)
+            frame = _public_frame(json.loads(raw))
             if frame["type"] == "orderbook_snapshot" and frame.get("sending_ts_ms") is not None:
                 tape.opening_clock(request_ms, frame["sending_ts_ms"], read_ms)
             depth.apply(frame)
@@ -140,7 +143,7 @@ def record_depth(api: Kalshi, ticker: str, tape: Tape, interval: float,
                 at = timestamp()
                 if stop is not None and at >= stop:
                     return
-                frame = _public_frame(raw)
+                frame = _public_frame(json.loads(raw))
                 depth.apply(frame)
                 tape.write({"v": 1, "at": at, "frame": frame})
                 frames += 1
