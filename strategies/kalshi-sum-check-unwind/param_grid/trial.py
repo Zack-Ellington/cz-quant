@@ -19,11 +19,12 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-from czquant import Broker, Store, gapgate
+from czquant import Broker, Store, basket, gapgate
 from czquant.basket import reconcile_lots
 from czquant.kalshi_universe import KalshiUniverse
 from czquant.paper import Paper
 from feeds import OrderBookStore
+from paper_ws import Quote
 from pricing import Book
 from runner import Trial
 from unwind import UnwindConfig
@@ -38,13 +39,21 @@ CATALOG, FRAME, LIFE, READY, BEAT = "catalog", "frame", "lifecycle", "ready", "h
 
 
 @cache
-def _price(text: str) -> tuple[Decimal, float]:
-    return Decimal(text), float(text)
+def _price(text: str) -> float:
+    return float(text)
 
 
 @cache
-def _size(hundredths: int) -> tuple[Decimal, float]:
-    return Decimal(f"{hundredths / 100:.2f}"), float(f"{hundredths / 100:.2f}")
+def _size(hundredths: int) -> float:
+    return float(f"{hundredths / 100:.2f}")
+
+
+@cache
+def _ask(no_bid: float) -> float:
+    return round(1 - no_bid, 6)
+
+
+Depth = dict[str, dict[float, float]]
 
 
 class Script:
@@ -70,11 +79,13 @@ class Script:
         wanted: set[str] = set()   # tickers a frame may name
 
         def frame(at: float, ticker: str, kind: str, payload: Any) -> Row:
-            # Whole hundredths of a contract, as (side, price, size now) after this update.
+            # A whole book, or (side, price, size after this update).
             if kind == "book":
-                return {"kind": FRAME, "at": at, "ticker": ticker, "book": payload}
+                book = {s: {_price(p): _size(q) for p, q in v.items()} for s, v in payload.items()}
+                return {"kind": FRAME, "at": at, "ticker": ticker, "book": book}
             side, price, _ = payload
-            return {"kind": FRAME, "at": at, "ticker": ticker, "level": (side, price, books[ticker][side].get(price, 0))}
+            return {"kind": FRAME, "at": at, "ticker": ticker,
+                    "level": (side, _price(price), _size(books[ticker][side].get(price, 0)))}
 
         def quotes(event: Row) -> dict[str, tuple[str, str]]:
             out = {}
@@ -108,7 +119,7 @@ class Script:
                     if m["status"] == "active" and t not in wanted:
                         wanted.add(t)
                         if t in books:
-                            yield frame(at, t, "book", {s: dict(v) for s, v in books[t].items()})
+                            yield frame(at, t, "book", books[t])
             if opening:
                 yield {"kind": READY, "at": at}
 
@@ -179,7 +190,7 @@ class Market(KalshiUniverse):
 
     def __init__(self, script: Script):
         self.script = script
-        self.plain: dict[str, dict[str, dict[float, float]]] = {}  # the same depth in floats
+        self.live: dict[str, Depth] = {}  # current depth; the stock text and Decimal form is made on request
         info = {"start": script.rows[0]["at"], "end": script.stop + 1, "clock": {}}
         super().__init__(script.fresh(), info, None, None)
         self.stop = script.stop
@@ -191,19 +202,16 @@ class Market(KalshiUniverse):
             return
         if self._depth is None:
             raise ValueError("missing catalog")
-        t, exact = row["ticker"], self._depth.books
+        t = row["ticker"]
         if "book" in row:
-            sides = row["book"]
-            exact[t] = {s: {_price(p)[0]: _size(q)[0] for p, q in v.items()} for s, v in sides.items()}
-            self.plain[t] = {s: {_price(p)[1]: _size(q)[1] for p, q in v.items()} for s, v in sides.items()}
+            self._depth.books[t] = {}  # present, as the stock class checks; `depth` has the levels
+            self.live[t] = {s: v.copy() for s, v in row["book"].items()}
         else:
             side, price, size = row["level"]
-            (p, fp), levels, plain = _price(price), exact[t][side], self.plain[t][side]
             if size:
-                levels[p], plain[fp] = _size(size)
+                self.live[t][side][price] = size
             else:
-                levels.pop(p, None)
-                plain.pop(fp, None)
+                self.live[t][side].pop(price, None)
         self._received[t] = row["at"]
         self.changed.add(t)
         if t in self._unseen:
@@ -213,10 +221,19 @@ class Market(KalshiUniverse):
                 self.refresh = None
 
     def depth(self, ticker: str) -> dict[str, dict[Decimal, Decimal]]:
-        """What `book` would show, unformatted."""
-        if self._depth is None or not self.tradable(ticker):
+        """What `book` shows, unformatted."""
+        if not self.tradable(ticker):
             return {"yes": {}, "no": {}}
-        return self._depth.books[ticker]
+        return {s: {Decimal(f"{p:.4f}"): Decimal(f"{q:.2f}") for p, q in v.items()} for s, v in self.live[ticker].items()}
+
+    def book(self, ticker: str) -> Row:
+        if not self.tradable(ticker):
+            return {}
+        return {"ticker": ticker, "orderbook_fp": {
+            f"{s}_dollars": [[str(p), str(q)] for p, q in v.items()] for s, v in self.depth(ticker).items()}}
+
+    def snapshot(self, tickers: list[str]) -> dict[str, basket.Book]:
+        return {t: basket.Book.from_kalshi(self.book(t), self.received(t)) for t in tickers if self.tradable(t)}
 
     def tradable(self, ticker: str) -> bool:
         return ticker in self._received and self._markets[ticker]["status"] == "active"
@@ -237,11 +254,13 @@ class Gap:
     reasons: Counter = field(default_factory=Counter)
 
 
+Memo = dict[tuple[str, float, bool, float, int, tuple], tuple[Quote | None, str]]
+SHARED = ("max_event_frac", "min_net", "min_apr")  # with the capital: combinations equal in these may share a memo
 PRICE_REASONS = {"no_edge", "below_min_net", "below_risk_free", "below_min_apr", "above_max_apr", "capital_limit"}
 
 
 class CachedStore(OrderBookStore):
-    """Parses a book once per change; depth our own fills used always takes the stock path."""
+    """Sorts a book once per change of its levels or of the depth our own fills used."""
 
     def __init__(self, stock: OrderBookStore):
         super().__init__(stock.on_update, stock.refill_seconds, now=stock.now)
@@ -249,14 +268,25 @@ class CachedStore(OrderBookStore):
         self.parsed: dict[str, Book] = {}
 
     def book(self, ticker: str) -> Book | None:
-        if self.consumed.get(ticker):
-            return super().book(ticker)
-        if ticker not in self.parsed or ticker not in self.books:
-            found = super().book(ticker)
-            if found is None:
-                return None
-            self.parsed[ticker] = found
+        live = self.books.get(ticker)
+        if live is None or not live.updated:
+            return None
+        if ticker not in self.parsed:
+            sides = {"yes": live.yes, "no": live.no}
+            if used := self.consumed.get(ticker):
+                sides = {s: {p: q for p, q in ((p, q - used.get((s, p), (0.0,))[0]) for p, q in v.items()) if q > 1e-9}
+                         for s, v in sides.items()}
+            self.parsed[ticker] = Book(sorted(sides["yes"].items(), reverse=True),
+                                       [(_ask(p), q) for p, q in sorted(sides["no"].items(), reverse=True)])
         return self.parsed[ticker]
+
+    def consume(self, ticker: str, side_book: str, price: float, qty: float) -> None:
+        self.parsed.pop(ticker, None)
+        super().consume(ticker, side_book, price, qty)
+
+    def load_consumed(self, rows) -> None:
+        self.parsed.clear()
+        super().load_consumed(rows)
 
     def share(self, ticker: str, live: dict[str, dict[float, float]] | None, received: float) -> None:
         """The stock snapshot, on the market's live levels: nothing here writes to them, and
@@ -278,12 +308,26 @@ class GridTrial(Trial):
 
     gaps: list[Gap]
 
-    def __init__(self, *args: Any, **kw: Any):
+    def __init__(self, *args: Any, memo: Memo | None = None, **kw: Any):
         super().__init__(*args, **kw)
+        self.memo = {} if memo is None else memo
         self.gaps, self.open = [], {}
         self.halts: list[str] = []
         self.store: CachedStore = CachedStore(self.store)
-        self.used: tuple[int, dict[str, list[tuple[str, Decimal, float | None]]]] = (-1, {})
+        self.used: tuple[int, dict[str, list[tuple[str, float, float | None]]]] = (-1, {})
+
+    def evaluate(self, event: str, max_capital: float | None = None) -> tuple[Quote | None, str]:
+        """The opportunity scan ignores cash, so combinations that agree on the event limit, minimum
+        APR and minimum profit share its answers wherever their own fills used the same depth."""
+        u = self.universe.get(event)
+        if max_capital is None or u is None:
+            return super().evaluate(event, max_capital)
+        used = tuple((t, *level, entry[0]) for t in u["tickers"] if (taken := self.store.consumed.get(t))
+                     for level, entry in sorted(taken.items()))
+        key = (event, self._now(), u["eligible"], u["settle_ts"], len(u["tickers"]), used)
+        if key not in self.memo:
+            self.memo[key] = super().evaluate(event, max_capital)
+        return self.memo[key]
 
     def _snapshot(self, tickers: list[str]) -> None:
         market = self.market
@@ -291,7 +335,7 @@ class GridTrial(Trial):
             raise TypeError("the grid replays its own market")
         for t in tickers:
             live = market.tradable(t)
-            self.store.share(t, market.plain[t] if live else None, market.received(t) if live else 0.0)
+            self.store.share(t, market.live[t] if live else None, market.received(t) if live else 0.0)
 
     def _universe_poll(self, market: KalshiUniverse) -> None:
         """The stock step without its ledger pass when that would change nothing."""
@@ -327,13 +371,13 @@ class GridTrial(Trial):
         """Has a price whose depth our fills used left the book, returned, or been gone 5 minutes?"""
         db = self.account.db
         if self.used[0] != db.total_changes:
-            rows: dict[str, list[tuple[str, Decimal, float | None]]] = {}
+            rows: dict[str, list[tuple[str, float, float | None]]] = {}
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='consumed'").fetchone():
                 for name, side, price, absent in db.execute("SELECT market, side, price, absent_since FROM consumed"):
-                    rows.setdefault(name, []).append((side, Decimal(price), absent))
+                    rows.setdefault(name, []).append((side, float(price), absent))
             self.used = (db.total_changes, rows)
         for t in self.used[1].keys() & market.changed:
-            depth = market.depth(t)
+            depth = market.live[t] if market.tradable(t) else {"yes": {}, "no": {}}
             for side, price, absent in self.used[1][t]:
                 if (absent is not None) if price in depth[side] else (absent is None or market.now() - absent >= 300):
                     return True
@@ -424,8 +468,10 @@ def _trades(events: list[Row], tape: Tape, closing: dict[str, tuple[float, float
 
 
 def run(script: Script, capital: float, settings: Row, *, latency_ms: float = 76, survival: Row | None = None,
-        scratch: Path | None = None) -> Row:
-    """Replay one combination from a flat pool. Returns its baskets, gaps and block reasons."""
+        scratch: Path | None = None, memo: Memo | None = None) -> Row:
+    """Replay one combination from a flat pool. Returns its baskets, gaps and block reasons.
+
+    `memo` may be reused by runs of the same script with equal capital and SHARED settings."""
     logging.getLogger("czquant").setLevel(logging.ERROR)
     logging.getLogger("paper_ws").setLevel(logging.ERROR)
     log.setLevel(logging.ERROR)
@@ -443,7 +489,7 @@ def run(script: Script, capital: float, settings: Row, *, latency_ms: float = 76
         broker.start(Trial.strategy, "grid", {"capital": capital, "settings": settings})
         table = gapgate.SurvivalTable(survival, cfg.survival_prior) if survival else gapgate.SurvivalTable()
         cfg.start, cfg.stop = None, script.stop
-        trial = GridTrial(market, broker, cfg, script.stop, None, table, {"events": [], "series": []})
+        trial = GridTrial(market, broker, cfg, script.stop, None, table, {"events": [], "series": []}, memo=memo)
         truncated = False
         try:
             asyncio.run(trial.replay())

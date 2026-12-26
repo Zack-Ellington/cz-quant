@@ -26,7 +26,7 @@ from param_grid import fast_quote, rank
 from param_grid.priority import lower
 from param_grid.report import write as write_report
 from param_grid.tape_filter import Tape, read_tape_file, shrink
-from param_grid.trial import Script, run
+from param_grid.trial import SHARED, Script, run
 
 Row = dict[str, Any]
 LATENCY_MS = 76
@@ -76,15 +76,18 @@ def _start(folder: Path, survival: Row | None) -> None:
     _worker.folder, _worker.survival = folder, survival
 
 
-def _run(job: tuple[float, float, Row]) -> Row:
-    cash, capital, settings = job
-    scripts = _worker.scripts
+def _run(jobs: list[tuple[float, float, Row]]) -> list[Row]:
+    """Combinations that share a tape, a capital and the settings a memo depends on."""
+    cash = jobs[0][0]
+    scripts, memo, out = _worker.scripts, {}, []
     if cash not in scripts:
         scripts.clear()
         scripts[cash] = Script(read_tape_file(_worker.folder / _name(cash)))
-    clean = {k: v for k, v in settings.items() if v is not None}
-    return {**run(scripts[cash], capital, clean, latency_ms=LATENCY_MS, survival=_worker.survival), "settings": settings,
-            "key": key(capital, settings)}
+    for _, capital, settings in jobs:
+        clean = {k: v for k, v in settings.items() if v is not None}
+        result = run(scripts[cash], capital, clean, latency_ms=LATENCY_MS, survival=_worker.survival, memo=memo)
+        out.append({**result, "settings": settings, "key": key(capital, settings)})
+    return out
 
 
 def bucket(cash: float) -> float:
@@ -125,21 +128,24 @@ class Grid:
         for capital, settings in jobs:
             if key(capital, settings) not in self.done:
                 todo.append((bucket(capital * max(EVENT_FRAC)), capital, settings))
-        todo.sort(key=lambda j: j[0])
+        groups: dict[tuple, list[tuple[float, float, Row]]] = {}
+        for job in todo:
+            groups.setdefault((job[0], job[1], *(job[2][k] for k in SHARED)), []).append(job)
+        batches = sorted(groups.values(), key=lambda g: g[0][0])
         for cash in sorted({j[0] for j in todo}):
             self.prepare(cash)
         began, n = time.time(), 0
         if todo:
             with Pool(self.workers, _start, (self.out, self.survival)) as pool, self.store.open("a", encoding="utf-8") as f:
-                for r in pool.imap_unordered(_run, todo):
-                    self.done[r["key"]] = r
-                    f.write(json.dumps(r) + "\n")
+                for batch in pool.imap_unordered(_run, batches):
+                    for r in batch:
+                        self.done[r["key"]] = r
+                        f.write(json.dumps(r) + "\n")
                     f.flush()
-                    n += 1
-                    if n % 10 == 0 or n == len(todo):
-                        rate = (time.time() - began) / n
-                        print(f"{time.strftime('%H:%M:%S')} {label}: {n}/{len(todo)}, {r['seconds']:.0f}s each, "
-                              f"{rate * (len(todo) - n) / 60:.0f} min left", flush=True)
+                    n += len(batch)
+                    rate = (time.time() - began) / n
+                    print(f"{time.strftime('%H:%M:%S')} {label}: {n}/{len(todo)}, {batch[-1]['seconds']:.0f}s for the last, "
+                          f"{rate * (len(todo) - n) / 60:.0f} min left", flush=True)
         return [self.done[key(c, s)] for c, s in jobs]
 
 
