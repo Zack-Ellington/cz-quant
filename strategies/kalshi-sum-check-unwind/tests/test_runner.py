@@ -341,6 +341,48 @@ def universe_config(tmp_path, *, fees=(1, 0.5), reverse=False, settle=False, can
     return path
 
 
+def test_range_trials_are_isolated_and_record_the_same_history(tmp_path, monkeypatch):
+    path = universe_config(tmp_path, window={"start": "2024-01-01T00:00:00Z", "stop": "2024-01-01T00:00:00.3Z"})
+    doc = json.loads(path.read_text())
+    doc["market"].pop("dataset")
+    doc["market"]["venue"] = "kalshi"
+    monkeypatch.setenv("KALSHI_HISTORY_DIR", str(tmp_path))
+    persistent = tmp_path / "persistent"
+    monkeypatch.setenv("STRATEGY_RUNS_DIR", str(persistent))
+    monkeypatch.setenv("CZQUANT_PORTFOLIO", "active")
+    configs = []
+    for amount in (100, 1000):
+        doc["broker"].update(capital=amount, output=str(amount))
+        path.write_text(json.dumps(doc))
+        facts = events(path)
+        assert facts[-1]["data"]["kind"] == "trial_complete"
+        configs.append(next(f["data"]["config"] for f in facts if f["type"] == "run"))
+    assert not persistent.exists()
+    assert [c["capital"] for c in configs] == [100, 1000]
+    assert configs[0]["execution"]["history_session"]
+    assert configs[0]["execution"] == configs[1]["execution"]
+    assert configs[0]["dataset_sha256"] == configs[1]["dataset_sha256"]
+    with pytest.raises(FileExistsError):
+        run(path)
+
+
+@pytest.mark.parametrize(("section", "update"), [
+    ("market", {"start": None}), ("market", {"stop": None}), ("market", {"venue": "other"}),
+    ("broker", {"mode": "live"}), ("broker", {"portfolio": "existing"}),
+])
+def test_invalid_range_does_not_create_a_ledger(tmp_path, monkeypatch, section, update):
+    path = universe_config(tmp_path, window={"start": "2024-01-01T00:00:00Z", "stop": "2024-01-01T00:00:00.3Z"})
+    doc = json.loads(path.read_text())
+    doc["market"].pop("dataset")
+    doc["market"]["venue"] = "kalshi"
+    doc[section].update(update)
+    path.write_text(json.dumps(doc))
+    monkeypatch.setenv("KALSHI_HISTORY_DIR", str(tmp_path))
+    with pytest.raises(ValueError):
+        run(path)
+    assert not (tmp_path / "100").exists()
+
+
 def test_trial_retains_only_held_books_at_original_receipt(tmp_path):
     with closing(Store(run(universe_config(tmp_path, max_open_events=1)))) as store:
         facts = store.events()

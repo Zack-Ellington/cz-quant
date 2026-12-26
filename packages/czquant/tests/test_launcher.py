@@ -32,6 +32,7 @@ def checkout(tmp_path, monkeypatch):
 def test_dispatch_to_strategy_environment(checkout, monkeypatch, override):
     monkeypatch.setattr(launcher.shutil, 'which', lambda name: f'/tools/{name}')
     monkeypatch.setenv('STRATEGY_RUNS_DIR', 'shared')
+    monkeypatch.setenv('KALSHI_HISTORY_DIR', 'captures')
     monkeypatch.setenv('UV_PROJECT_ENVIRONMENT', 'outer-environment')
     monkeypatch.setenv('VIRTUAL_ENV', 'outer-environment')
     monkeypatch.setenv('UV_PROJECT', 'outer-project')
@@ -47,6 +48,7 @@ def test_dispatch_to_strategy_environment(checkout, monkeypatch, override):
                                          '--config', str(checkout.parent / 'run config.yaml')]
     assert execute.call_args.kwargs['cwd'] == checkout / 'one'
     env = execute.call_args.kwargs['env']
+    assert env['KALSHI_HISTORY_DIR'] == str(checkout.parent / 'captures')
     assert env['STRATEGY_RUNS_DIR'] == str(checkout.parent / ('custom' if override else 'shared'))
     assert {'VIRTUAL_ENV', 'UV_PROJECT', 'UV_PROJECT_ENVIRONMENT'}.isdisjoint(env)
 

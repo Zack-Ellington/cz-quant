@@ -34,5 +34,7 @@ def run(project: Path, config: Path, runs_dir: str | None) -> int:
     root = runs_dir or env.get('STRATEGY_RUNS_DIR')
     if root:
         env['STRATEGY_RUNS_DIR'] = str(Path(root).expanduser().resolve())
+    if history := env.get('KALSHI_HISTORY_DIR', '').strip():
+        env['KALSHI_HISTORY_DIR'] = str(Path(history).expanduser().resolve())
     command = [uv, 'run', '--locked', 'python', 'runner.py', '--config', str(config)]
     return subprocess.run(command, cwd=project, env=env, check=False).returncode

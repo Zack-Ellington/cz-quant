@@ -43,29 +43,32 @@ The default limits are 10 GiB of raw payload per session and 1 GiB free
 space. The monitor exits on a storage limit. It never removes old captures.
 Monitor disk use and provision space for every retry.
 
-### Verify and pin a dataset
+### Replay a date range
 
-After the first rotation following readiness, select one session. This
-command verifies the continuous sealed prefix and fixes it for repeat use
-while collection continues. It prints the manifest with UTC epoch coverage,
-clock evidence, counts, checksums and `complete`. Leave enough space for
-a copy if hard links are unavailable. Keep the linked files immutable.
+Point `KALSHI_HISTORY_DIR` at the recording directory. It can also point to
+one session or the parent directory of multiple captures. To inspect sealed
+coverage in UTC epoch seconds, run the second command on a session.
 
 ```bash
-uv run --locked czquant archive "$CAPTURE/session-0001" --freeze "$DATASET"
-uv run --locked czquant archive "$DATASET"
+export KALSHI_HISTORY_DIR="$CAPTURE"
+uv run --locked czquant archive "$CAPTURE/session-0001"
 ```
 
-An active or interrupted session has `complete=false`. The manifest covers
-only sealed segments. Leave open segments out of the comparison. Choose an
-explicit inclusive start and exclusive stop inside the verified coverage.
-Do not concatenate sessions across gaps. Use the same frozen directory and
-window for each experiment.
+Use the [unwind config](../../strategies/kalshi-sum-check-unwind/README.md#replay-a-recording)
+to select an inclusive start and exclusive stop with UTC offsets. One session
+must cover the full window from readiness through the stop. An active or
+interrupted session works once the segment containing the stop has closed.
+If independent recordings overlap, point the variable at one of them.
+The reader rejects gaps and conflicting copies. It reconstructs opening
+books and hashes the evidence before the stop, so later updates leave the
+trial identity unchanged. Keep those segments and their manifest available
+for reports. To retain a separate copy before removing the original capture,
+use `czquant archive "$CAPTURE/session-0001" --freeze "$DATASET"`.
 
 ```python
-from czquant.kalshi_universe import KalshiUniverse
+from czquant.kalshi_universe import KalshiUniverse, history_root
 
-market = KalshiUniverse.replay(dataset, start=start, stop=stop)
+market = KalshiUniverse.replay_range(history_root(), start=start, stop=stop)
 while market.advance():
     if market.discovery:
         print(market.now(), len(market.events))

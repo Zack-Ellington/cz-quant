@@ -31,8 +31,9 @@ uv run --locked czquant strategy --help
 uv run --locked czquant strategy cross-market-polymarket --config experiments/my-run/config.yaml
 ```
 
-The launcher passes the absolute config path to the selected strategy. A relative
-`--runs-dir` or `STRATEGY_RUNS_DIR` is resolved from the caller's directory.
+The launcher passes the absolute config path to the selected strategy. It resolves
+relative `--runs-dir`, `STRATEGY_RUNS_DIR` and [`KALSHI_HISTORY_DIR`](services/market-monitor.md#replay-a-date-range)
+paths from the caller's directory.
 The launcher opens no ledger. The runner owns config validation, input paths,
 mode selection and execution. The cross-market runner resolves `pair_file`
 relative to its config.

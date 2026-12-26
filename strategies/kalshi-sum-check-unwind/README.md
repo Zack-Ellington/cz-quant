@@ -31,12 +31,12 @@ settled that leg as NO with a zero YES payout.
 ## Replay a recording
 
 Use a sealed [Kalshi market recording](../../docs/services/market-monitor.md).
-Keep the recording directory or JSONL file and its manifest together outside
-the checkout. Each trial creates a new isolated paper pool and accounting
-ledger. Paths resolve relative to the YAML.
-
-For a multi-event trial, set `market.dataset` to the archive directory
-containing `universe.json`. The same CLI accepts a single event recording.
+Set `KALSHI_HISTORY_DIR` to the [recording root](../../docs/services/market-monitor.md#replay-a-date-range).
+Choose a window within one continuous session. Collection can continue.
+Each trial uses a fresh paper ledger with its own capital and rejects
+`broker.portfolio`. Output paths resolve relative to the YAML.
+For an explicit archive or single-event recording, `market.dataset` still
+accepts a path relative to the YAML.
 All events in one trial compete for the same cash. The strategy ranks
 visible opportunities by descending APR, with event ticker as the tie
 breaker. After each basket it rechecks depth, risk limits, open slots
@@ -47,7 +47,9 @@ with their original receipt times. Only actual payouts and fills change cash.
 ```yaml
 market:
   source: replay
-  dataset: event.jsonl
+  venue: kalshi
+  start: "2026-12-25T22:59:20Z"
+  stop: "2026-12-25T23:00:50Z"
 broker:
   mode: paper
   capital: 100
@@ -73,10 +75,10 @@ uv run --locked --project reports/capacity python reports/capacity/compare.py \
   "$TRIAL_DIR/trial-100" "$TRIAL_DIR/trial-1000" --rate 0.05
 ```
 
-Optional `market.start` and `market.stop` accept ISO timestamps with a UTC
-offset. Start is inclusive. Stop is exclusive. A growing or interrupted
-universe archive requires an explicit `market.stop` within its sealed
-coverage. Use a window with at least two observations. A trial starts flat
+Date-range replay requires `market.start` and `market.stop` as ISO timestamps
+with a UTC offset. Start is inclusive. Stop is exclusive. Only explicit
+dataset paths support omitted bounds. A growing or interrupted universe
+archive always requires a stop within sealed coverage. Use a window with at least two observations. A trial starts flat
 with the books available at that instant. The trial clock advances through gap timers,
 order arrivals, repair attempts and reconciliation. Settlement requires a
 recorded final payout. An unresolved position remains open. A truncated

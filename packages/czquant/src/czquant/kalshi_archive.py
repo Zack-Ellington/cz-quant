@@ -185,15 +185,17 @@ def _manifest(path: Path) -> tuple[Row, bytes]:
     return meta, payload
 
 
-def rows(path: Path, *, manifest: Row | None = None) -> Iterator[Row]:
-    """Replay the sealed prefix from its initial catalog. Exhaust to verify checksums, or preflight with archive_info."""
-    path = Path(path)
-    meta = _manifest(path)[0] if manifest is None else dict(manifest)
+def _check_manifest(manifest: Row) -> None:
+    meta = dict(manifest)
     if meta.pop("manifest_sha256", None) != _seal(meta) or meta.get("version") != 1:
         raise ValueError("invalid Kalshi universe manifest seal")
     if type(meta.get("complete")) is not bool or not isinstance(meta.get("segments"), list) or not meta["segments"]:
         raise ValueError("invalid Kalshi universe segments")
+
+
+def _verified_rows(path: Path, meta: Row, stop: float | None = None, prefix: Row | None = None) -> Iterator[Row]:
     seen = _Coverage()
+    covered = False
     try:
         for index, part in enumerate(meta["segments"], 1):
             digest = hashlib.sha256()
@@ -201,16 +203,33 @@ def rows(path: Path, *, manifest: Row | None = None) -> Iterator[Row]:
             with gzip.open(path / f"{index:06d}.jsonl.gz", "rb") as stream:
                 for line in stream:
                     row = json.loads(line)
+                    if not covered and stop is not None and row["at"] >= stop:
+                        covered = True
+                        if prefix is not None:
+                            prefix.update(seen.fields())
                     seen.add(row, line)
                     digest.update(line)
                     count += 1
-                    yield row
+                    if not covered:
+                        yield row
             if not count or part != {"count": count, "sha256": digest.hexdigest()}:
                 raise ValueError("Kalshi universe segment checksum or count mismatch")
+            if covered and index < len(meta["segments"]):
+                return
         if seen.start is None or any(meta[key] != value for key, value in seen.fields().items()):
             raise ValueError("Kalshi universe coverage or checksum mismatch")
+        if stop is not None and not covered:
+            raise ValueError("missing sealed Kalshi coverage through stop")
     except (OSError, EOFError, KeyError, TypeError, AttributeError, zlib.error) as exc:
         raise ValueError("damaged or incomplete Kalshi universe archive") from exc
+
+
+def rows(path: Path, *, manifest: Row | None = None) -> Iterator[Row]:
+    """Replay the sealed prefix from its initial catalog. Exhaust to verify checksums, or preflight with archive_info."""
+    path = Path(path)
+    meta = _manifest(path)[0] if manifest is None else dict(manifest)
+    _check_manifest(meta)
+    yield from _verified_rows(path, meta)
 
 
 def _verified_manifest(path: Path) -> tuple[Row, bytes]:
