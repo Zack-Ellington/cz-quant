@@ -1,0 +1,194 @@
+"""The reduced tape and its replay, on small hand-made recordings. No network."""
+import gzip
+import json
+import math
+import random
+from datetime import UTC, datetime
+
+import catalog
+import pytest
+import rank
+import tape_filter
+import trial
+from grid import AXES, LIVE, combinations
+
+T0 = 1798000000.0
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, UTC).isoformat().replace("+00:00", "Z")
+
+
+def market(event, leg, *, closes=T0 + 40 * 86400, opens=T0 - 86400, settled=None, value=None, title=None):
+    m = {"ticker": f"{event}-{leg}", "event_ticker": event, "created_time": iso(opens), "open_time": iso(opens), "close_time": iso(closes),
+         "expected_expiration_time": iso(T0 + 40 * 86400), "latest_expiration_time": iso(T0 + 40 * 86400), "settlement_timer_seconds": 0,
+         "strike_type": "structured", "yes_sub_title": title or leg, "rules_primary": "If so, resolves to Yes.",
+         "status": "active", "result": "", "settlement_value_dollars": None}
+    if settled is not None:
+        m.update(settlement_ts=iso(settled), settlement_value_dollars=value, result="yes" if value == "1.0000" else "no")
+    return m
+
+
+def event(name, legs=("A", "B", "Tie"), **kw):
+    values = kw.pop("values", None)
+    return {"event_ticker": name, "series_ticker": name.split("-")[0], "title": "Test", "category": "x", "mutually_exclusive": True,
+            "markets": [market(name, leg, value=values[i] if values else None, **kw) for i, leg in enumerate(legs)]}
+
+
+def meta_of(*events):
+    return {"events": {e["event_ticker"]: e for e in events},
+            "series": {e["series_ticker"]: {"ticker": e["series_ticker"], "fee_multiplier": 1, "fee_type": "quadratic"} for e in events}}
+
+
+def line(at, kind, ticker, payload, sent=None):
+    row = {"v": 1, "ts_local": round(at * 1e6), "ts_exchange": round((at if sent is None else sent) * 1000), "ticker": ticker, "type": kind,
+           "payload": payload}
+    return (json.dumps(row, separators=(",", ":")) + "\n").encode()
+
+
+def checkpoint(ticker, ask, depth=100):
+    return line(T0, "checkpoint", ticker, {"yes": [[round(ask - 0.02, 2), depth]], "no": [[round(1 - ask, 2), depth]]})
+
+
+def delta(at, ticker, side, price, change, sent=None):
+    return line(at, "delta", ticker, {"type": "orderbook_delta", "sid": 1, "seq": 1, "msg": {
+        "market_ticker": ticker, "side": side, "price_dollars": f"{price:.4f}", "delta_fp": f"{change:.2f}"}}, sent)
+
+
+def tape(tmp_path, meta, lines, *, beats=True, until=600.0, **kw):
+    """A file with an unrelated market ticking ten times a second, so the feed is current."""
+    path = tmp_path / "x.jsonl.gz"
+    head = [line(T0, "meta", None, {"event": "file", "books": 3}), *[x for x in lines if b'"checkpoint"' in x]]
+    body = [x for x in lines if b'"checkpoint"' not in x]
+    if beats:
+        body += [delta(T0 + 0.05 + i / 10, "OTHER-X", "yes", 0.5, 1) for i in range(int(until * 10))]
+    body.sort(key=lambda x: json.loads(x)["ts_local"])
+    with gzip.open(path, "wb") as f:
+        f.writelines(head + body)
+    wanted = {m["ticker"].encode() for e in meta["events"].values() for m in e["markets"]}
+    return tape_filter.merge([tape_filter.scan(tape_filter.read_tape(path, wanted), meta, **kw)], meta, kw.get("everything", False))
+
+
+def gap_lines(name="KXT-1", at=100.0, close=None):
+    """Asks of 0.40 + 0.30 + 0.40; the first drops to 0.20, so a set costs 0.90 plus fees."""
+    a, b, c = (f"{name}-{x}" for x in ("A", "B", "Tie"))
+    out = [checkpoint(a, 0.40), checkpoint(b, 0.30), checkpoint(c, 0.40), delta(T0 + at, a, "no", 0.80, 50)]
+    return out + ([delta(T0 + at + close, a, "no", 0.80, -50)] if close else [])
+
+
+SETTINGS = {"min_net": 0.05, "reserve_frac": 0.0, "max_event_frac": 0.5}
+
+
+def test_a_gap_is_traded_with_fees_and_paid_when_the_event_settles(tmp_path):
+    meta = meta_of(event("KXT-1", closes=T0 + 300, settled=T0 + 400, values=("1.0000", "0.0000", "0.0000")))
+    result = trial.run(trial.Script(tape(tmp_path, meta, gap_lines())), 100, SETTINGS)
+    (t,) = result["trades"]
+    assert t["settled"] and not t["repairs"] and t["pays"] == T0 + 400
+    assert t["at"] == pytest.approx(T0 + 100 + 0.05 + 0.076, abs=0.006)
+    assert t["cost"] <= 50
+    assert t["profit"] == pytest.approx(t["sets"] - t["cost"], abs=1e-3)
+
+
+def test_a_listed_outcome_that_does_not_happen_is_a_loss(tmp_path):
+    meta = meta_of(event("KXT-1", closes=T0 + 300, settled=T0 + 400, values=("0.0000", "0.0000", "0.0000")))
+    (t,) = trial.run(trial.Script(tape(tmp_path, meta, gap_lines())), 100, SETTINGS)["trades"]
+    assert t["profit"] == pytest.approx(-t["cost"], abs=1e-3)
+
+
+def test_a_gap_that_closes_before_the_order_arrives_misses_a_leg(tmp_path):
+    result = trial.run(trial.Script(tape(tmp_path, meta_of(event("KXT-1")), gap_lines(close=0.09))), 100, SETTINGS)
+    (t,) = result["trades"]
+    assert t["repairs"] and t["sets"] == 0 and t["profit"] < 0
+
+
+def test_a_gap_younger_than_the_age_gate_is_left_alone(tmp_path):
+    result = trial.run(trial.Script(tape(tmp_path, meta_of(event("KXT-1")), gap_lines(close=0.03))), 100, SETTINGS)
+    assert not result["trades"] and result["gaps"]
+
+
+def test_entries_wait_while_the_feed_is_old(tmp_path):
+    meta = meta_of(event("KXT-1"))
+    lines = gap_lines()
+    lines += [delta(T0 + i / 10 + 0.05, "OTHER-X", "yes", 0.5, 1, sent=T0 + i / 10 - (5 if 990 <= i < 1050 else 0)) for i in range(6000)]
+    reduced = tape(tmp_path, meta, lines, beats=False)
+    assert any(a <= T0 + 100.1 < b for a, b in reduced.stale)
+    (t,) = trial.run(trial.Script(reduced), 100, SETTINGS)["trades"]
+    assert t["at"] > T0 + 104.9
+
+
+def test_reduction_keeps_every_decision(tmp_path):
+    """Random books: the reduced and shrunk tapes trade exactly like the tape with every row."""
+    rng = random.Random(3)
+    names = [f"KXR{i}-1" for i in range(6)]
+    meta = meta_of(*(event(n) for n in names))
+    lines = []
+    for n in names:
+        legs = [f"{n}-{x}" for x in ("A", "B", "Tie")]
+        asks = [0.40, 0.30, 0.34]
+        depth = {t: {} for t in legs}
+        lines += [checkpoint(t, a) for t, a in zip(legs, asks, strict=True)]
+        at = T0 + 1
+        while (at := at + rng.expovariate(1.5)) < T0 + 580:
+            t = rng.choice(legs)
+            price = round(1 - asks[legs.index(t)] + rng.choice((0, 0.01, 0.02, 0.05)), 2)
+            have = depth[t].get(price, 0)
+            change = -have if have and rng.random() < 0.7 else rng.choice((5, 20, 60))
+            depth[t][price] = have + change
+            lines.append(delta(at, t, "no", price, change))
+    everything = tape(tmp_path, meta, lines, everything=True)
+    reduced = tape(tmp_path, meta, lines)
+    assert len(reduced.rows) < len(everything.rows)
+
+    def outcome(source, cash):
+        r = trial.run(trial.Script(source), cash, SETTINGS)
+        return [(t["event"], t["at"], t["sets"], t["profit"], t["repairs"]) for t in r["trades"]]
+
+    for cash in (40, 100, 1000):
+        want = outcome(everything, cash)
+        assert want
+        assert outcome(reduced, cash) == want
+        assert outcome(tape_filter.shrink(reduced, cash * 0.5), cash) == want
+
+
+def test_more_cash_unblocks_a_second_event(tmp_path):
+    meta = meta_of(event("KXT-1"), event("KXU-1"))
+    script = trial.Script(tape(tmp_path, meta, gap_lines() + gap_lines("KXU-1", at=200)))
+    runs = [trial.run(script, c, {**SETTINGS, "max_event_frac": 0.9, "min_net": 0.5}) for c in (25, 200)]
+    assert [len(r["trades"]) for r in runs] == [1, 2]
+    assert rank.missed(runs[0])["never_traded"] == 1 and rank.missed(runs[1])["gaps"] == 0
+    curve = rank.pool_curve(runs)
+    assert curve["enough"] == 200 and curve["never_blocked"] == 200
+
+
+def test_as_of_hides_the_future():
+    m = market("E-1", "A", opens=T0, closes=T0 + 10, settled=T0 + 20, value="1.0000")
+    e = {**event("E-1"), "markets": [m]}
+    assert catalog.as_of(e, T0 - 1) is None
+    seen = [catalog.as_of(e, T0 + dt)["markets"][0] for dt in (5, 15, 25)]
+    assert [s["status"] for s in seen] == ["active", "determined", "finalized"]
+    assert [s["result"] for s in seen] == ["", "", "yes"]
+
+
+def test_score_spreads_profit_and_counts_idle_cash():
+    t = {"event": "E", "at": T0, "pays": T0 + 10 * 86400, "profit": 1.0, "carry": 1.0, "cost": 20.0, "repairs": 0}
+    run = {"capital": 100, "start": T0, "stop": T0 + 86400, "trades": [t], "gaps": []}
+    s = rank.score(run)
+    assert s["earned"] == pytest.approx(0.1) and s["apr"] == pytest.approx(0.1 / 100 * 365)
+    assert s["deployed_apr"] == pytest.approx(0.1 / 20 * 365) and s["without_best_event"] == 0
+    assert rank.earned({**t, "profit": -0.5, "carry": 0.0}, T0 + 1) == -0.5
+
+
+def test_grid_has_570_combinations_including_the_live_one():
+    combos = list(combinations())
+    assert len(combos) == 570 and LIVE in combos and len({json.dumps(c, sort_keys=True) for c in combos}) == 570
+    near = [c for c in combos if rank.neighbours(LIVE, c, AXES)]
+    assert 6 < len(near) < 15
+
+
+def test_feasible_respects_cash_and_never_beats_the_books():
+    def book(ask, depth=10_000):
+        return {"yes": {f"{ask - 0.02:.4f}": depth}, "no": {f"{1 - ask:.4f}": depth}}
+    cheap, fair = [book(0.3), book(0.3), book(0.3)], [book(0.35), book(0.35), book(0.35)]
+    assert tape_filter.feasible(cheap, 1, 30) and not tape_filter.feasible(fair, 1, 30)
+    assert not tape_filter.feasible(cheap, 1, 30, 0.5)
+    assert tape_filter.feasible(cheap, 1, 30, math.inf)

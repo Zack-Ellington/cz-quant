@@ -1,0 +1,174 @@
+"""Run the parameter grid and the cash-pool sweep on a reduced tape. Interrupted runs resume.
+
+    python grid.py all --tape tape.pkl --survival survival.json --out results
+
+Stages: `params` tunes the settings at the live $100 pool; `pool` sweeps the cash pool for the
+best settings and the live ones; `params` again at the pool size where cash stops binding,
+because the best settings may differ there; then `report.md`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import pickle
+import time
+from collections.abc import Iterator
+from itertools import product
+from multiprocessing import Pool
+from pathlib import Path
+from typing import Any
+
+import catalog  # noqa: F401  (first: puts the strategy's modules on the path)
+import fast_quote
+import rank
+from priority import lower
+from report import write as write_report
+from tape_filter import Tape, shrink
+from trial import Script, run
+
+Row = dict[str, Any]
+LATENCY_MS = 76
+MIN_APR = [None, 0.10, 0.20, 0.35, 1.0]
+RESERVE = [0.0, 0.15, 0.30, 0.50]
+RESERVE_APR = [0.3, 1.0, 3.0]
+RESERVE_DAYS = [7.0, 30.0]
+EVENT_FRAC = [0.20, 0.35, 0.50]
+MIN_NET = [0.05, 0.10]
+AXES = {"min_apr": MIN_APR, "reserve_frac": RESERVE, "reserve_min_apr": RESERVE_APR,
+        "reserve_max_days": RESERVE_DAYS, "max_event_frac": EVENT_FRAC, "min_net": MIN_NET}
+LIVE = {"min_apr": None, "reserve_frac": 0.30, "reserve_min_apr": 1.0, "reserve_max_days": 7.0,
+        "max_event_frac": 0.20, "min_net": 0.10}
+POOLS = [50, 100, 150, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 7500, 10000, 20000, 50000]
+
+
+def combinations() -> Iterator[Row]:
+    """570 settings. With no reserve its two rules mean nothing, so they appear once."""
+    for apr, reserve, frac, net in product(MIN_APR, RESERVE, EVENT_FRAC, MIN_NET):
+        rules = product(RESERVE_APR, RESERVE_DAYS) if reserve else [(LIVE["reserve_min_apr"], LIVE["reserve_max_days"])]
+        for reserve_apr, days in rules:
+            yield {"min_apr": apr, "reserve_frac": reserve, "reserve_min_apr": reserve_apr, "reserve_max_days": days,
+                   "max_event_frac": frac, "min_net": net}
+
+
+def key(capital: float, settings: Row) -> str:
+    return hashlib.sha256(json.dumps([float(capital), settings], sort_keys=True).encode()).hexdigest()[:16]
+
+
+# ------------------------------------------------------------------ workers
+
+_scripts: dict[float, Script] = {}
+_survival: Row | None = None
+_folder = Path()
+
+
+def _start(folder: Path, survival: Row | None) -> None:
+    global _survival, _folder  # noqa: PLW0603 -- one per worker process
+    lower()
+    fast_quote.install()
+    _survival, _folder = survival, folder
+
+
+def _run(job: tuple[float, float, Row]) -> Row:
+    cash, capital, settings = job
+    if cash not in _scripts:
+        _scripts.clear()
+        _scripts[cash] = Script(pickle.loads((_folder / _name(cash)).read_bytes()))  # noqa: S301 -- our own file
+    clean = {k: v for k, v in settings.items() if v is not None}
+    return {**run(_scripts[cash], capital, clean, latency_ms=LATENCY_MS, survival=_survival), "settings": settings,
+            "key": key(capital, settings)}
+
+
+def _name(cash: float) -> str:
+    return f"tape-{cash:g}.pkl"
+
+
+class Grid:
+    def __init__(self, tape: Path, survival: Path | None, out: Path, workers: int):
+        self.out, self.workers = out, workers
+        self.survival = json.loads(survival.read_text()) if survival else None
+        out.mkdir(parents=True, exist_ok=True)
+        self.tape: Tape = pickle.loads(tape.read_bytes())  # noqa: S301 -- our own file
+        self.done = {}
+        self.store = out / "runs.jsonl"
+        if self.store.exists():
+            for line in self.store.read_text(encoding="utf-8").splitlines():
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:  # the line being written when the run was stopped
+                    continue
+                self.done[r["key"]] = r
+
+    def prepare(self, cash: float) -> None:
+        path = self.out / _name(cash)
+        if not path.exists():
+            small = shrink(self.tape, cash) if math.isfinite(cash) else self.tape
+            path.write_bytes(pickle.dumps(small, protocol=5))
+            print(f"{time.strftime('%H:%M:%S')} {path.name}: {len(small.rows):,} rows, {len(small.events)} events", flush=True)
+
+    def run(self, label: str, jobs: list[tuple[float, Row]]) -> list[Row]:
+        """Run (capital, settings) pairs, skipping finished ones; results in job order."""
+        todo = []
+        for capital, settings in jobs:
+            if key(capital, settings) not in self.done:
+                cash = capital * settings["max_event_frac"]
+                # one tape per pool size: the largest basket any tested setting allows
+                todo.append((capital * max(EVENT_FRAC) if cash <= capital * max(EVENT_FRAC) else cash, capital, settings))
+        todo.sort(key=lambda j: j[0])
+        for cash in sorted({j[0] for j in todo}):
+            self.prepare(cash)
+        began, n = time.time(), 0
+        if todo:
+            with Pool(self.workers, _start, (self.out, self.survival)) as pool, self.store.open("a", encoding="utf-8") as f:
+                for r in pool.imap_unordered(_run, todo):
+                    self.done[r["key"]] = r
+                    f.write(json.dumps(r) + "\n")
+                    f.flush()
+                    n += 1
+                    if n % 10 == 0 or n == len(todo):
+                        rate = (time.time() - began) / n
+                        print(f"{time.strftime('%H:%M:%S')} {label}: {n}/{len(todo)}, {r['seconds']:.0f}s each, "
+                              f"{rate * (len(todo) - n) / 60:.0f} min left", flush=True)
+        return [self.done[key(c, s)] for c, s in jobs]
+
+
+def everything(grid: Grid) -> None:
+    combos = list(combinations())
+    small = rank.table(grid.run("settings at $100", [(100, s) for s in combos]), AXES)
+    tested = [r["settings"] for r in small[:3]]
+    if LIVE not in tested:
+        tested.append(LIVE)
+    curves = [(s, rank.pool_curve(grid.run(f"cash pool {i + 1}/{len(tested)}", [(c, s) for c in POOLS])))
+              for i, s in enumerate(tested)]
+    write_report(grid.out, grid.tape, small, curves, None, LIVE)
+    enough = curves[0][1]["enough"]
+    if enough and enough != 100:
+        large = rank.table(grid.run(f"settings at ${enough}", [(enough, s) for s in combos]), AXES)
+        if large[0]["settings"] not in tested:
+            curves.append((large[0]["settings"], rank.pool_curve(
+                grid.run("cash pool, final settings", [(c, large[0]["settings"]) for c in POOLS]))))
+        write_report(grid.out, grid.tape, small, curves, (enough, large), LIVE)
+    print("DONE", grid.out / "report.md", flush=True)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", choices=("pilot", "all"))
+    p.add_argument("--tape", type=Path, required=True)
+    p.add_argument("--survival", type=Path)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--workers", type=int, default=4)
+    a = p.parse_args()
+    grid = Grid(a.tape, a.survival, a.out, a.workers)
+    if a.command == "pilot":
+        for r in grid.run("pilot", [(c, LIVE) for c in (100, 1000, 10000)]):
+            print(r["capital"], r["seconds"], json.dumps(rank.score(r)))
+        return
+    everything(grid)
+
+
+if __name__ == "__main__":
+    import grid  # workers import it by this name
+    grid.main()
