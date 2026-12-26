@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import strategy_path  # noqa: F401  (before the strategy's modules)
 from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
 from paper_ws import EXCLUDE_SERIES
 
@@ -42,7 +41,7 @@ def tradable(event: Row) -> bool:
         return False
     if re.search(EXCLUDE_SERIES, event.get("series_ticker") or ""):
         return False
-    start = min((m.get("open_time") or m.get("created_time") or "9" for m in event["markets"]))
+    start = min(m.get("open_time") or m.get("created_time") or "9" for m in event["markets"])
     blank = {**event, "markets": [{**m, "result": ""} for m in event["markets"]]}
     cls, why = classify(blank, datetime.fromisoformat(start.replace("Z", "+00:00")) if start != "9" else None)
     return cls in (EXHAUSTIVE, UNKNOWN) and why != CANDIDATE_REASON
@@ -146,7 +145,3 @@ def main() -> None:
     tmp.replace(a.out)
     print(f"{len(data['events'])} events, {sum(len(e['markets']) for e in data['events'].values())} markets, "
           f"{len(data['series'])} series -> {a.out}")
-
-
-if __name__ == "__main__":
-    main()

@@ -33,7 +33,6 @@ jobs:
           - strategies/kalshi-sum-check-retry
           - research/draftkings
           - reports/capacity
-          - research/sum-unwind-grid
           - tools/czlint
           - strategies/cross-market-polymarket
           - strategies/2026-midterm-prediction-arbitrage

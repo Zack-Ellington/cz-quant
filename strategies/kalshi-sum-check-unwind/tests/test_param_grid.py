@@ -5,13 +5,10 @@ import math
 import random
 from datetime import UTC, datetime
 
-import catalog
 import pytest
-import rank
-import tape_filter
-import trial
-from grid import AXES, LIVE, combinations
-from report import write
+from param_grid import catalog, rank, tape_filter, trial
+from param_grid.grid import AXES, LIVE, combinations
+from param_grid.report import write
 
 T0 = 1798000000.0
 
@@ -167,7 +164,8 @@ def test_as_of_hides_the_future():
     m = market("E-1", "A", opens=T0, closes=T0 + 10, settled=T0 + 20, value="1.0000")
     e = {**event("E-1"), "markets": [m]}
     assert catalog.as_of(e, T0 - 1) is None
-    seen = [catalog.as_of(e, T0 + dt)["markets"][0] for dt in (5, 15, 25)]
+    views = [catalog.as_of(e, T0 + dt) for dt in (5, 15, 25)]
+    seen = [v["markets"][0] for v in views if v is not None]
     assert [s["status"] for s in seen] == ["active", "determined", "finalized"]
     assert [s["result"] for s in seen] == ["", "", "yes"]
 

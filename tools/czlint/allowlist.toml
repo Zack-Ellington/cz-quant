@@ -322,6 +322,15 @@ added = "2026-12-24"
 
 [[allow]]
 rule = "CZ009"
+path = "strategies/kalshi-sum-check-unwind/param_grid/tape_filter.py"
+key = "noqa:S301"
+count = 1
+reason = "Unpickles only the working files this study wrote itself, outside the repo."
+owner = "Zack-Ellington"
+added = "2026-12-26"
+
+[[allow]]
+rule = "CZ009"
 path = "strategies/kalshi-sum-check-unwind/tests/test_unwind.py"
 key = "pyright:reportAttributeAccessIssue"
 count = 1

@@ -1,6 +1,6 @@
 """Run the parameter grid and the cash-pool sweep on a reduced tape. Interrupted runs resume.
 
-    python grid.py all --tape tape.pkl --survival survival.json --out results
+    python -m param_grid grid all --tape tape.pkl --survival survival.json --out results
 
 Stages: `params` tunes the settings at the live $100 pool; `pool` sweeps the cash pool for the
 best settings and the live ones; `params` again at the pool size where cash stops binding,
@@ -16,18 +16,17 @@ import math
 import pickle
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from itertools import product
 from multiprocessing import Pool
 from pathlib import Path
 from typing import Any
 
-import catalog  # noqa: F401  (first: puts the strategy's modules on the path)
-import fast_quote
-import rank
-from priority import lower
-from report import write as write_report
-from tape_filter import Tape, shrink
-from trial import Script, run
+from param_grid import fast_quote, rank
+from param_grid.priority import lower
+from param_grid.report import write as write_report
+from param_grid.tape_filter import Tape, read_tape_file, shrink
+from param_grid.trial import Script, run
 
 Row = dict[str, Any]
 LATENCY_MS = 76
@@ -59,25 +58,31 @@ def key(capital: float, settings: Row) -> str:
 
 # ------------------------------------------------------------------ workers
 
-_scripts: dict[float, Script] = {}
-_survival: Row | None = None
-_folder = Path()
+@dataclass
+class _Worker:
+    """What one worker process keeps between runs."""
+    folder: Path = Path()
+    survival: Row | None = None
+    scripts: dict[float, Script] = field(default_factory=dict)
+
+
+_worker = _Worker()
 
 
 def _start(folder: Path, survival: Row | None) -> None:
-    global _survival, _folder  # noqa: PLW0603 -- one per worker process
     lower()
     fast_quote.install()
-    _survival, _folder = survival, folder
+    _worker.folder, _worker.survival = folder, survival
 
 
 def _run(job: tuple[float, float, Row]) -> Row:
     cash, capital, settings = job
-    if cash not in _scripts:
-        _scripts.clear()
-        _scripts[cash] = Script(pickle.loads((_folder / _name(cash)).read_bytes()))  # noqa: S301 -- our own file
+    scripts = _worker.scripts
+    if cash not in scripts:
+        scripts.clear()
+        scripts[cash] = Script(read_tape_file(_worker.folder / _name(cash)))
     clean = {k: v for k, v in settings.items() if v is not None}
-    return {**run(_scripts[cash], capital, clean, latency_ms=LATENCY_MS, survival=_survival), "settings": settings,
+    return {**run(scripts[cash], capital, clean, latency_ms=LATENCY_MS, survival=_worker.survival), "settings": settings,
             "key": key(capital, settings)}
 
 
@@ -90,7 +95,7 @@ class Grid:
         self.out, self.workers = out, workers
         self.survival = json.loads(survival.read_text()) if survival else None
         out.mkdir(parents=True, exist_ok=True)
-        self.tape: Tape = pickle.loads(tape.read_bytes())  # noqa: S301 -- our own file
+        self.tape: Tape = read_tape_file(tape)
         self.done = {}
         self.store = out / "runs.jsonl"
         if self.store.exists():
@@ -168,8 +173,3 @@ def main() -> None:
             print(r["capital"], r["seconds"], json.dumps(rank.score(r)))
         return
     everything(grid)
-
-
-if __name__ == "__main__":
-    import grid  # workers import it by this name
-    grid.main()

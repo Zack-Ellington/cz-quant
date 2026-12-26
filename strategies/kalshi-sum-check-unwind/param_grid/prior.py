@@ -1,6 +1,6 @@
 """Gap survival as it was known before the tape began, so the replay's gate cannot see ahead.
 
-    python prior.py --ledger paper-accounting.sqlite3 --before 2026-12-22T00:39 --out survival.json
+    python -m param_grid prior --ledger paper-accounting.sqlite3 --before 2026-12-22T00:39 --out survival.json
 """
 
 from __future__ import annotations
@@ -35,7 +35,3 @@ def main() -> None:
     table = {**gapgate.build_table(records(a.ledger, before), 0.05, 0.15), "built_at": before.timestamp() - 1}
     a.out.write_text(json.dumps(table, indent=1))
     print(table["all"], len(table["series"]), "series")
-
-
-if __name__ == "__main__":
-    main()

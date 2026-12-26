@@ -18,18 +18,17 @@ from decimal import Decimal
 from functools import cache
 from pathlib import Path
 from typing import Any
-from weakref import WeakKeyDictionary
 
-import catalog  # first: puts the strategy's modules on the path
-import runner
 from czquant import Broker, Store, gapgate
 from czquant.kalshi_universe import KalshiUniverse
 from czquant.paper import Paper
-from paper_ws import settle_estimate
+from feeds import OrderBookStore
 from pricing import Book
 from runner import Trial
-from tape_filter import Tape
 from unwind import UnwindConfig
+
+from param_grid import catalog
+from param_grid.tape_filter import Tape
 
 REFRESH = 600.0  # the trader's discovery interval
 Row = dict[str, Any]
@@ -211,6 +210,12 @@ class Market(KalshiUniverse):
                 self.discovery = True
                 self.refresh = None
 
+    def depth(self, ticker: str) -> dict[str, dict[Decimal, Decimal]]:
+        """What `book` would show, unformatted."""
+        if self._depth is None or not self.tradable(ticker):
+            return {"yes": {}, "no": {}}
+        return self._depth.books[ticker]
+
     def tradable(self, ticker: str) -> bool:
         return ticker in self._received and self._markets[ticker]["status"] == "active"
 
@@ -233,30 +238,37 @@ class Gap:
 PRICE_REASONS = {"no_edge", "below_min_net", "below_risk_free", "below_min_apr", "above_max_apr", "capital_limit"}
 
 
-_used: WeakKeyDictionary[Store, tuple[int, dict[str, list[tuple[str, Decimal, float | None]]]]] = WeakKeyDictionary()
+class CachedStore(OrderBookStore):
+    """Parses a book once per change; depth our own fills used always takes the stock path."""
 
+    def __init__(self, stock: OrderBookStore):
+        super().__init__(stock.on_update, stock.refill_seconds, now=stock.now)
+        self.__dict__.update(stock.__dict__)
+        self.parsed: dict[str, Book] = {}
 
-def _quick_pass(store: Store, source: Market) -> Row:
-    """`universe_pass`, skipped when no used depth would change and no settlement is due."""
-    writes = store.db.total_changes
-    known = _used.get(store)
-    if known is None or known[0] != writes:
-        rows: dict[str, list[tuple[str, Decimal, float | None]]] = {}
-        if store.db.execute("SELECT 1 FROM sqlite_master WHERE name='consumed'").fetchone():
-            for market, side, price, absent in store.db.execute("SELECT market, side, price, absent_since FROM consumed"):
-                rows.setdefault(market, []).append((side, Decimal(price), absent))
-        known = _used[store] = (writes, rows)
-    due = source.discovery
-    now = source.now()
-    for t in known[1].keys() & source.changed:
-        depth = source._depth.books[t] if source._depth is not None and source.tradable(t) else {"yes": {}, "no": {}}  # noqa: SLF001
-        for side, price, absent in known[1][t]:
-            due = due or (absent is not None if price in depth[side] else absent is None or now - absent >= 300)
-    return STOCK_PASS(store, source) if due else {"settled": 0, "errors": []}
+    def book(self, ticker: str) -> Book | None:
+        if self.consumed.get(ticker):
+            return super().book(ticker)
+        if ticker not in self.parsed or ticker not in self.books:
+            found = super().book(ticker)
+            if found is None:
+                return None
+            self.parsed[ticker] = found
+        return self.parsed[ticker]
 
-
-STOCK_PASS = runner.universe_pass
-runner.universe_pass = _quick_pass
+    def share(self, ticker: str, live: dict[str, dict[float, float]] | None, received: float) -> None:
+        """The stock snapshot, on the market's live levels: nothing here writes to them, and
+        nothing reads them between the market's advance and this call."""
+        self.parsed.pop(ticker, None)
+        if live is None:
+            self.books.pop(ticker, None)
+            return
+        book = self.books[ticker]
+        book.yes, book.no = live["yes"], live["no"]
+        book.top_yes, book.top_no = max(book.yes, default=0.0), max(book.no, default=0.0)
+        book.moved = True
+        book.updated = book.snapshot_at = received
+        self._changed(ticker)
 
 
 class GridTrial(Trial):
@@ -268,38 +280,43 @@ class GridTrial(Trial):
         super().__init__(*args, **kw)
         self.gaps, self.open = [], {}
         self.halts: list[str] = []
-        self.parsed: dict[str, Book] = {}
-        stock = self.store.book
-
-        def book(ticker: str) -> Book | None:
-            """Parsed once per change; depth our own fills used always takes the stock path."""
-            if self.store.consumed.get(ticker):
-                return stock(ticker)
-            if ticker not in self.parsed or ticker not in self.store.books:
-                found = stock(ticker)
-                if found is None:
-                    return None
-                self.parsed[ticker] = found
-            return self.parsed[ticker]
-
-        self.store.book = book  # pyright: ignore[reportAttributeAccessIssue]
+        self.store: CachedStore = CachedStore(self.store)
+        self.used: tuple[int, dict[str, list[tuple[str, Decimal, float | None]]]] = (-1, {})
 
     def _snapshot(self, tickers: list[str]) -> None:
-        """The stock step, sharing the market's live levels. Nothing reads them between an
-        advance and this call, and nothing here writes to them."""
         market = self.market
-        assert isinstance(market, Market)
+        if not isinstance(market, Market):
+            raise TypeError("the grid replays its own market")
         for t in tickers:
-            self.parsed.pop(t, None)
-            if not market.tradable(t):
-                self.store.books.pop(t, None)
-                continue
-            mine, live = self.store.books[t], market.plain[t]
-            mine.yes, mine.no = live["yes"], live["no"]
-            mine.top_yes, mine.top_no = max(mine.yes, default=0.0), max(mine.no, default=0.0)
-            mine.moved = True
-            mine.updated = mine.snapshot_at = market.received(t)
-            self.store._changed(t)  # noqa: SLF001 -- as the stock snapshot does: ages depth our fills used
+            live = market.tradable(t)
+            self.store.share(t, market.plain[t] if live else None, market.received(t) if live else 0.0)
+
+    def _universe_poll(self, market: KalshiUniverse) -> None:
+        """The stock step without its ledger pass when that would change nothing."""
+        if not isinstance(market, Market) or market.discovery or self._depth_due(market):
+            super()._universe_poll(market)
+            return
+        tracked, self._tracked = self._tracked, set()
+        try:
+            super()._universe_poll(market)
+        finally:
+            self._tracked = tracked
+
+    def _depth_due(self, market: Market) -> bool:
+        """Has a price whose depth our fills used left the book, returned, or been gone 5 minutes?"""
+        db = self.account.db
+        if self.used[0] != db.total_changes:
+            rows: dict[str, list[tuple[str, Decimal, float | None]]] = {}
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='consumed'").fetchone():
+                for name, side, price, absent in db.execute("SELECT market, side, price, absent_since FROM consumed"):
+                    rows.setdefault(name, []).append((side, Decimal(price), absent))
+            self.used = (db.total_changes, rows)
+        for t in self.used[1].keys() & market.changed:
+            depth = market.depth(t)
+            for side, price, absent in self.used[1][t]:
+                if (absent is not None) if price in depth[side] else (absent is None or market.now() - absent >= 300):
+                    return True
+        return False
 
     def halt(self, reason: str) -> None:
         """Counted, not obeyed: live, a person reviews and clears it, and a grid cell that
@@ -429,4 +446,3 @@ def load_survival(path: Path) -> Row:
     return json.loads(path.read_text())
 
 
-__all__ = ["Script", "run", "settle_estimate"]

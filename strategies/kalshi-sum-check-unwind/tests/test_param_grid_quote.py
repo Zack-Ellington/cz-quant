@@ -1,7 +1,7 @@
 import random
 
-import fast_quote
 from czquant import basket
+from param_grid import fast_quote
 
 
 def test_matches_the_original_on_random_books():

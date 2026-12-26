@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from tape_filter import Tape
+from param_grid.tape_filter import Tape
 
 Row = dict[str, Any]
 
@@ -54,9 +54,9 @@ def _curve(settings: Row, curve: Row, live: Row) -> list[str]:
            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
     for p in curve["points"]:
         m = p["missed"]
-        why = ", ".join(f"{k} {v}" for k, v in sorted(m["reasons"].items(), key=lambda x: -x[1])) or "–"
+        why = ", ".join(f"{k} {v}" for k, v in sorted(m["reasons"].items(), key=lambda x: -x[1])) or "-"
         out.append(f"| ${p['capital']:,} | {_pct(p['apr'])} | ${p['earned']:.3f} | ${p['profit']:.2f} | "
-                   f"{'–' if p['marginal_apr'] is None else _pct(p['marginal_apr'])} | {p['mean_deployed']:.0%} | "
+                   f"{'-' if p['marginal_apr'] is None else _pct(p['marginal_apr'])} | {p['mean_deployed']:.0%} | "
                    f"{p['baskets']} | {m['gaps']} | {p['not_traded']} | {why} |")
     return [*out, ""]
 
@@ -68,10 +68,10 @@ def write(out: Path, tape: Tape, small: list[Row], curves: list[tuple[Row, Row]]
 
     days = (tape.end - tape.start) / 86400
     text = ["# Sum-unwind grid search", "",
-            f"Tape {when(tape.start)} to {when(tape.end)} UTC ({days:.1f} days, {tape.note['raw_rows']:,} book updates). "
-            f"{len(tape.events)} events ever had a basket worth taking. Written {when(datetime.now(UTC).timestamp())} UTC.", "",
-            "APR is on the whole pool: idle cash earns 0% and each basket earns evenly until it pays. "
-            "Paper fills assume nobody else reacts to our orders. Tune here, confirm on later recordings.", "",
+            (f"Tape {when(tape.start)} to {when(tape.end)} UTC ({days:.1f} days, {tape.note['raw_rows']:,} book updates). "
+            f"{len(tape.events)} events ever had a basket worth taking. Written {when(datetime.now(UTC).timestamp())} UTC."), "",
+            ("APR is on the whole pool: idle cash earns 0% and each basket earns evenly until it pays. "
+            "Paper fills assume nobody else reacts to our orders. Tune here, confirm on later recordings."), "",
             "## Best settings with $100", "", *_ranking(small, live), "", "## What each setting does at $100", "", *_effects(small), "",
             "## How much cash", ""]
     for settings, curve in curves:

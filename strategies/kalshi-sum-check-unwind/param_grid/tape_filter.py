@@ -12,8 +12,8 @@ checkpoint of every book) and `merge` joins the hours. The strategy blocks entri
 newest message of the whole feed is old, which a reduced tape cannot show, so `scan` also
 records exactly when that was the case.
 
-    python tape_filter.py scan  --meta meta.json.gz --raw RAW --out scans
-    python tape_filter.py merge --meta meta.json.gz --scans scans --out tape.pkl
+    python -m param_grid tape_filter scan  --meta meta.json.gz --raw RAW --out scans
+    python -m param_grid tape_filter merge --meta meta.json.gz --scans scans --out tape.pkl
 """
 
 from __future__ import annotations
@@ -30,10 +30,11 @@ from multiprocessing import Pool
 from pathlib import Path
 from typing import Any
 
-import catalog  # first: puts the strategy's modules on the path
 import orjson
 from paper_ws import settle_estimate
-from priority import lower
+
+from param_grid import catalog
+from param_grid.priority import lower
 
 TAIL = 30.0        # seconds kept after a gap closes
 CADENCE = 60.0     # seconds between kept books outside windows
@@ -289,6 +290,7 @@ def scan(frames: Iterable[Frame], meta: Row, *, everything: bool = False, slack:
     last = tick = sent_at = -math.inf
     order = 0
     first = True
+    checkpointed = False
     pending: dict[str, Event] = {}  # events changed at `last`: rows with one receipt time act together
 
     def keep(store: dict[str, list], name: str, at: float, ticker: str, kind: str, payload: Any) -> None:
@@ -496,9 +498,17 @@ def _job(args: tuple[Path, Path, Path]) -> str:
             f"stale {sum(b - a for a, b in result.stale):.1f}s")
 
 
+def _unpickle(path: Path) -> Any:
+    return pickle.loads(path.read_bytes())  # noqa: S301 -- working files this study wrote
+
+
+def read_tape_file(path: Path) -> Tape:
+    return _unpickle(path)
+
+
 def _load(path: Path, names: set[str] | None = None) -> Scan:
     """One hour's scan; with names, only those events' rows (the rest is most of the memory)."""
-    result: Scan = pickle.loads(path.read_bytes())  # noqa: S301 -- our own file
+    result: Scan = _unpickle(path)
     if names is not None:
         for store in (result.windows, result.head, result.quiet):
             for n in store.keys() - names:
@@ -530,8 +540,3 @@ def main() -> None:
     span = timedelta(seconds=round(tape.end - tape.start))
     print(f"{len(tape.rows):,} rows of {tape.note['raw_rows']:,}, {len(tape.events)} events, {span}, "
           f"entries blocked {sum(b - a_ for a_, b in tape.stale):.0f}s -> {a.out}")
-
-
-if __name__ == "__main__":
-    import tape_filter  # so pickled classes name this module, not __main__
-    tape_filter.main()

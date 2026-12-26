@@ -1,13 +1,14 @@
 # Sum-unwind parameter grid on recorded books
 
-Which settings, and how much cash, give `strategies/kalshi-sum-check-unwind` the highest APR?
+Which settings, and how much cash, give this strategy the highest APR?
 The live run's values (minimum APR, cash reserve, share per event) were educated guesses. This
 study replays the recorded Kalshi feed through the strategy's own trial code for 570
 combinations at the live $100 pool, then sweeps the pool size for the best ones and the live
 ones, and repeats the grid at the size where cash stops binding.
 
 **Status (2026-12-26): the first run is in progress; results will be added here.** Nothing here
-changes the live run.
+changes the live run. The run uses commit d55d5c1, from before this code moved beside the
+strategy; both versions give identical results on four recorded hours.
 
 ## Data
 
@@ -52,13 +53,14 @@ baskets pay, once all have paid, 95% of the most any tested size makes.
 
 ## Run it
 
+From the strategy's folder:
+
 ```
-uv sync --locked
-python catalog.py --since 2026-12-22 --out meta.json.gz
-python prior.py --ledger paper-accounting.sqlite3 --before 2026-12-22T00:39 --out survival.json
-python tape_filter.py scan --meta meta.json.gz --raw raw --out scans --workers 4
-python tape_filter.py merge --meta meta.json.gz --scans scans --out tape.pkl
-python grid.py all --tape tape.pkl --survival survival.json --out results
+uv run python -m param_grid catalog --since 2026-12-22 --out meta.json.gz
+uv run python -m param_grid prior --ledger paper-accounting.sqlite3 --before 2026-12-22T00:39 --out survival.json
+uv run python -m param_grid tape_filter scan --meta meta.json.gz --raw raw --out scans --workers 4
+uv run python -m param_grid tape_filter merge --meta meta.json.gz --scans scans --out tape.pkl
+uv run python -m param_grid grid all --tape tape.pkl --survival survival.json --out results
 ```
 
 Each step skips finished work, so an interrupted run continues where it stopped. The pickles
