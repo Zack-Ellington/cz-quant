@@ -137,7 +137,8 @@ class Grid:
 def everything(grid: Grid) -> None:
     combos = list(combinations())
     small = rank.table(grid.run("settings at $100", [(100, s) for s in combos]), AXES)
-    tested = [r["settings"] for r in small[:3]]
+    distinct = {(r["robust"], r["apr"], r["baskets"]): r["settings"] for r in reversed(small)}  # many settings trade alike
+    tested = [distinct[k] for k in sorted(distinct, reverse=True)[:3]]
     if LIVE not in tested:
         tested.append(LIVE)
     curves = [(s, rank.pool_curve(grid.run(f"cash pool {i + 1}/{len(tested)}", [(c, s) for c in POOLS])))

@@ -33,8 +33,8 @@ until it pays; losses from selling back a partial basket count at once. The orde
 `robust`: APR without the best single event, averaged with the neighbouring combinations.
 
 **Cash pool:** for each size, the report gives APR, dollars earned, the APR earned by the added
-cash, and the gaps that cash or a limit blocked. "Enough" is the smallest pool earning 95% of
-the most any tested size earned.
+cash, and the gaps that cash or a limit blocked. "Enough" is the smallest pool whose
+baskets pay, once all have paid, 95% of the most any tested size makes.
 
 ## Limits
 

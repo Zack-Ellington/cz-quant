@@ -87,12 +87,16 @@ def table(runs: list[Row], axes: dict[str, list]) -> list[Row]:
 
 
 def pool_curve(runs: list[Row], reach: float = 0.95) -> Row:
-    """Where more cash stops buying more trades, for one set of parameters."""
+    """Where more cash stops buying more trades, for one set of parameters.
+
+    `enough` is judged on what the baskets pay in the end: a short tape has accrued almost
+    nothing of a basket opened on its last day, but the cash was needed all the same.
+    """
     runs = sorted(runs, key=lambda r: r["capital"])
     wanted = {t["event"] for t in runs[-1]["trades"]}  # what the largest pool traded
     points = [{"capital": r["capital"], **score(r), "not_traded": len(wanted - {t["event"] for t in r["trades"]})} for r in runs]
-    top = max(p["earned"] for p in points)
-    enough = next((p["capital"] for p in points if top > 0 and p["earned"] >= reach * top), None)
+    top = max(p["profit"] for p in points)
+    enough = next((p["capital"] for p in points if top > 0 and p["profit"] >= reach * top), None)
     free = next((p["capital"] for i, p in enumerate(points) if all(q["missed"]["gaps"] == 0 for q in points[i:])), None)
     for a, b in zip([None, *points], points, strict=False):
         b["marginal_apr"] = None if a is None else (

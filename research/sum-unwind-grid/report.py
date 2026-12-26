@@ -48,14 +48,14 @@ def _effects(rows: list[Row]) -> list[str]:
 def _curve(settings: Row, curve: Row, live: Row) -> list[str]:
     out = [f"### {describe(settings)}{' (live now)' if settings == live else ''}", "",
            f"- Highest APR at **${curve['best_apr_at']:,}**.",
-           f"- 95% of the most this strategy could earn is reached at **{'$' + format(curve['enough'], ',') if curve['enough'] else 'no tested size'}**.",
+           f"- 95% of the profit any tested pool makes is reached at **{'$' + format(curve['enough'], ',') if curve['enough'] else 'no tested size'}**.",
            f"- No opportunity blocked by cash or limits from **{'$' + format(curve['never_blocked'], ',') if curve['never_blocked'] else 'no tested size'}** up.",
-           "", "| Pool | APR on pool | Earned in window | APR on the added cash | Cash used | Baskets | Blocked gaps | Events missed vs largest pool | Why blocked |",
-           "|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
+           "", "| Pool | APR on pool | Earned in window | Profit once all pay | APR on the added cash | Cash used | Baskets | Blocked gaps | Events missed vs largest pool | Why blocked |",
+           "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
     for p in curve["points"]:
         m = p["missed"]
         why = ", ".join(f"{k} {v}" for k, v in sorted(m["reasons"].items(), key=lambda x: -x[1])) or "–"
-        out.append(f"| ${p['capital']:,} | {_pct(p['apr'])} | ${p['earned']:.2f} | "
+        out.append(f"| ${p['capital']:,} | {_pct(p['apr'])} | ${p['earned']:.3f} | ${p['profit']:.2f} | "
                    f"{'–' if p['marginal_apr'] is None else _pct(p['marginal_apr'])} | {p['mean_deployed']:.0%} | "
                    f"{p['baskets']} | {m['gaps']} | {p['not_traded']} | {why} |")
     return [*out, ""]
