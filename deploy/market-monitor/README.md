@@ -17,11 +17,11 @@ standalone tape recorder of PR 57 (`tape-recorder.service`).
 ## Sessions, gaps and disk
 
 - It records every book change (`--tick-ms 0`), not net changes per 100 ms.
-- Real time is not yet proven on the `e2-medium`; pass `--tick-ms 100` there until a trial passes.
-  Commit 5f737f2 failed on 2026-12-26: 90% of a vCPU and a p99 receipt lag of 2 to 4 s, at rates the
-  retired recorder (PR 57) handled with 44% and 40 ms. 812f79f reads the socket without a separate
-  receive thread. On a Linux runner at 4,000 synthetic messages a second it uses 12.6% of a CPU,
-  against 22% before and 14.7% for the retired recorder.
+- Real time does not hold on the `e2-medium` beside a paper trial; pass `--tick-ms 100` there. On
+  2026-12-26 commit ac12ac1 ran at 3,750 to 3,900 changes a second with a p99 receipt lag of 44 ms
+  and 48% of a vCPU for 5 minutes, the whole VM using about 89%. After 10 minutes the host slowed
+  the CPU: a fixed loop of 17 to 27 ms took 130 to 150 ms in 3 of 16 runs, with no matching steal
+  time, and p99 lag reached 2.7 s. At 100 ms the VM uses 50 to 60% and none of 96 runs was slow.
 - A session is one connection. It ends at UTC midnight, on a disconnect or on a sequence gap.
   systemd starts the next session 5 seconds later in a new directory. Nothing is recorded until
   discovery and the opening snapshots finish. Never replay across two sessions.
