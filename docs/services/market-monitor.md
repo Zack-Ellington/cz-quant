@@ -42,6 +42,8 @@ the monitor repeats discovery and obtains new snapshots. Zero retries
 The default limits are 10 GiB of raw payload per session and 1 GiB free
 space. The monitor exits on a storage limit. It never removes old captures.
 Monitor disk use and provision space for every retry.
+For an unattended VM recording with daily sessions and retention, use the
+[deploy kit](../../deploy/market-monitor/README.md).
 
 ### Replay a date range
 
