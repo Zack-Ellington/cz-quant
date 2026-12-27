@@ -273,3 +273,44 @@ def test_selling_back_a_partial_basket_leaves_an_older_one_whole(tmp_path):
     first, second = trial.run(script, 1000, {**SETTINGS, "cooldown": 1.0})["trades"]
     assert (first["repairs"], first["sets"]) == (0, first["wanted"])
     assert (second["repairs"], second["sets"]) == (2, 0)
+
+
+def capture(folder, start, rows, *, ready=1.0, until=20.0):
+    """A market monitor session: a catalog, opening books, `ready`, then updates, in two segments."""
+    folder.mkdir(parents=True)
+
+    def frame(at, kind, msg):
+        ms = round((T0 + at) * 1000)
+        return at, {"at": T0 + at, "kind": "frame", "frame": {"type": kind, "sid": 2, "seq": 1, "sending_ts_ms": ms, "msg": {**msg, "ts_ms": ms}}}
+
+    def update(at, ticker, side, price, change):
+        return frame(at, "orderbook_delta", {"market_ticker": ticker, "side": side, "price_dollars": f"{price:.4f}", "delta_fp": f"{change:.2f}"})
+
+    out = [(start - 1, {"kind": "catalog", "events": [], "series": {}, "at": T0 + start - 1}), (start + ready, {"at": T0 + start + ready, "kind": "ready"})]
+    out += [frame(start, "orderbook_snapshot", {"market_ticker": t, "yes_dollars_fp": [[f"{ask - 0.02:.4f}", "100.00"]],
+                                               "no_dollars_fp": [[f"{1 - ask:.4f}", "100.00"]]}) for t, ask in rows["books"].items()]
+    out += [update(start + 0.05 + i / 10, "OTHER-X", "yes", 0.5, 1) for i in range(int(until * 10))]
+    out += [update(*x) for x in rows.get("updates", [])]
+    out.sort(key=lambda x: x[0])
+    lines = [(json.dumps(x, separators=(",", ":")) + "\n").encode() for _, x in out]
+    for name, part in (("000001", lines[:len(lines) // 2]), ("000002", lines[len(lines) // 2:])):
+        with gzip.open(folder / f"{name}.jsonl.gz", "wb") as f:
+            f.writelines(part)
+
+
+def test_monitor_sessions_are_scanned_and_joined_with_the_hole_between_them_blocked(tmp_path):
+    meta = meta_of(event("KXT-1"))
+    books = {"KXT-1-A": 0.40, "KXT-1-B": 0.30, "KXT-1-Tie": 0.40}
+    capture(tmp_path / "raw" / "a", 0, {"books": books, "updates": [(10, "KXT-1-A", "no", 0.80, 50)]})
+    capture(tmp_path / "raw" / "b", 50, {"books": books})
+    with gzip.open(tmp_path / "meta.gz", "wt") as f:
+        json.dump(meta, f)
+    (tmp_path / "scans").mkdir()
+    for name in ("a", "b"):
+        tape_filter._job((tmp_path / "raw" / name, tmp_path / "meta.gz", tmp_path / "scans"))
+    scans = [tape_filter.unpickle(tmp_path / "scans" / f"{n}.pkl") for n in ("a", "b")]
+    assert scans[0].windows.keys() == {"KXT-1"} and not scans[1].windows
+    joined = tape_filter.merge(scans, meta)
+    blocked = [(round(a - T0, 1), round(b - T0, 1)) for a, b in joined.stale]
+    assert blocked == [(0, 1), (20.5, 51)]  # until ready, not a flat minute; then half a second after the last message
+    assert trial.run(trial.Script(joined), 100, {k: v for k, v in LIVE.items() if v is not None})["trades"][0]["at"] == pytest.approx(T0 + 10, abs=0.5)

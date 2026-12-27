@@ -8,11 +8,12 @@ combination could have traded on a dropped row. Between windows its changed book
 once a minute, for discovery quotes and refill timing.
 
 `scan` reduces one independently readable file (an hour of the old tape opens with a
-checkpoint of every book) and `merge` joins the hours. The strategy blocks entries when the
+checkpoint of every book; a market monitor session opens with snapshots) and `merge` joins them. The strategy blocks entries when the
 newest message of the whole feed is old, which a reduced tape cannot show, so `scan` also
 records exactly when that was the case.
 
     python -m param_grid tape_filter scan  --meta meta.json.gz --raw RAW --out scans
+    python -m param_grid tape_filter scan  --meta meta.json.gz --captures CAPTURES --out scans
     python -m param_grid tape_filter merge --meta meta.json.gz --scans scans --out tape.pkl
 """
 
@@ -116,22 +117,30 @@ def read_tape(path: Path, wanted: set[bytes]) -> Iterator[Frame]:
 
 
 def read_capture(paths: Iterable[Path], wanted: set[bytes]) -> Iterator[Frame]:
-    """`czquant monitor market --record` format: one session, segments in order."""
+    """`czquant monitor market --record` format: one session, segments in order.
+
+    Untraded markets' updates are recognised from the line and not parsed, as in `read_tape`."""
     for path in paths:
         with gzip.open(path, "rb") as stream:
             for line in stream:
                 if b'"kind":"frame"' not in line[:60]:
+                    if len(line) < 200 and (row := orjson.loads(line))["kind"] == "ready":
+                        yield row["at"], None, "", "ready", None
                     continue
+                if b'"type":"orderbook_delta"' in line[:120]:
+                    a = line.find(b'"market_ticker":"') + 17
+                    if line[a:line.find(b'"', a)] not in wanted:
+                        b = line.find(b'"sending_ts_ms":') + 16
+                        sent = int(line[b:line.find(b",", b)]) if b > 15 else orjson.loads(line)["frame"]["msg"].get("ts_ms")
+                        yield float(line[6:line.find(b",")]), sent, "", "beat", None
+                        continue
                 row = orjson.loads(line)
                 frame = row["frame"]
                 msg = frame.get("msg", {})
                 sent = frame.get("sending_ts_ms") or msg.get("ts_ms")
                 name = msg.get("market_ticker", "")
                 if frame["type"] == "orderbook_delta":
-                    if name.encode() in wanted:
-                        yield row["at"], sent, name, "delta", _delta(msg)
-                    else:
-                        yield row["at"], sent, "", "beat", None
+                    yield row["at"], sent, name, "delta", _delta(msg)
                 elif frame["type"] == "orderbook_snapshot" and name.encode() in wanted:
                     yield row["at"], sent, name, "book", _sides(msg)
 
@@ -290,6 +299,7 @@ def scan(frames: Iterable[Frame], meta: Row, *, everything: bool = False, slack:
     out, books = Scan(), Books()
     last = tick = sent_at = -math.inf
     order = 0
+    ready: float | None = None  # a capture says when its opening books are complete
     first = True
     checkpointed = False
     pending: dict[str, Event] = {}  # events changed at `last`: rows with one receipt time act together
@@ -359,6 +369,9 @@ def scan(frames: Iterable[Frame], meta: Row, *, everything: bool = False, slack:
         last = at
         if kind == "beat":
             continue
+        if kind == "ready":
+            ready = at if ready is None else ready
+            continue
         if kind == "disconnect":
             out.stale.append((at, at + SETTLE_IN))
             continue
@@ -406,7 +419,7 @@ def scan(frames: Iterable[Frame], meta: Row, *, everything: bool = False, slack:
     out.end = last
     out.until = {e.name: e.until for e in events.values() if e.until > last}
     if out.fresh:
-        out.stale.append((out.start, out.start + SETTLE_IN))
+        out.stale.append((out.start, out.start + SETTLE_IN if ready is None else ready))
     out.seconds = time.perf_counter() - began
     return out
 
@@ -483,14 +496,15 @@ def _key(path: Path) -> str:
 
 
 def _job(args: tuple[Path, Path, Path]) -> str:
+    """`path` is one hour of the old tape, or the directory of one monitor session."""
     path, meta_path, out = args
     lower()
-    target = out / f"{_key(path)}.pkl"
+    target = out / f"{path.name if path.is_dir() else _key(path)}.pkl"
     if target.exists():
         return f"{target.name} exists"
     meta = catalog.load(meta_path)
     wanted = {m["ticker"].encode() for e in meta["events"].values() for m in e["markets"]}
-    result = scan(read_tape(path, wanted), meta)
+    result = scan(read_capture(sorted(path.glob("*.jsonl.gz")), wanted) if path.is_dir() else read_tape(path, wanted), meta)
     tmp = target.with_suffix(".tmp")
     tmp.write_bytes(pickle.dumps(result, protocol=5))
     tmp.replace(target)
@@ -523,13 +537,16 @@ def main() -> None:
     p.add_argument("command", choices=("scan", "merge"))
     p.add_argument("--meta", type=Path, required=True)
     p.add_argument("--raw", type=Path, help="directory of <day>/<hour>.jsonl.gz files")
+    p.add_argument("--captures", type=Path, help="directory of market monitor sessions, one directory each")
     p.add_argument("--scans", type=Path)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--workers", type=int, default=4)
     a = p.parse_args()
     if a.command == "scan":
         a.out.mkdir(parents=True, exist_ok=True)
-        files = sorted(a.raw.glob("*/*.jsonl.gz"), key=_key)
+        files = sorted(a.raw.glob("*/*.jsonl.gz"), key=_key) if a.raw else []
+        if a.captures:  # the longest sessions first, so none is left running alone at the end
+            files += sorted((d for d in a.captures.iterdir() if d.is_dir()), key=lambda d: -len(list(d.iterdir())))
         with Pool(a.workers, maxtasksperchild=4) as pool:
             for line in pool.imap_unordered(_job, [(f, a.meta, a.out) for f in files]):
                 print(datetime.now(UTC).strftime("%H:%M:%S"), line, flush=True)
