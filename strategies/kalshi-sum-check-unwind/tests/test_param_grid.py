@@ -295,7 +295,7 @@ def capture(folder, start, rows, *, ready=1.0, until=20.0):
     lines = [(json.dumps(x, separators=(",", ":")) + "\n").encode() for _, x in out]
     for name, part in (("000001", lines[:len(lines) // 2]), ("000002", lines[len(lines) // 2:])):
         with gzip.open(folder / f"{name}.jsonl.gz", "wb") as f:
-            f.writelines(part)
+            f.write(b"".join(part))
 
 
 def test_monitor_sessions_are_scanned_and_joined_with_the_hole_between_them_blocked(tmp_path):
