@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from czquant import Broker, Store, basket, gapgate
-from czquant.basket import reconcile_lots
+from czquant.basket import reconcile_lots, stranded
 from czquant.kalshi_universe import KalshiUniverse
 from czquant.paper import Paper
 from feeds import OrderBookStore
@@ -342,6 +342,7 @@ class GridTrial(Trial):
         self.halts: list[str] = []
         self.store: CachedStore = CachedStore(self.store)
         self.used: tuple[int, dict[str, list[tuple[str, float, float | None]]]] = (-1, {})
+        self.own: tuple[int, dict[str, Row]] = (-1, {})
 
     def evaluate(self, event: str, max_capital: float | None = None) -> tuple[Quote | None, str]:
         """The opportunity scan ignores cash, so combinations that agree on the event limit, minimum
@@ -377,10 +378,39 @@ class GridTrial(Trial):
 
     async def reconcile(self) -> list[Row]:
         """The stock step, leaving out legs nobody bids for. It would book a dead order for each of
-        them every minute, and each order check rereads them all: hours for a long replay."""
-        return await reconcile_lots(self.broker.state().lots, self._held_trades(), slippage=self.cfg.unwind_slippage,
+        them every minute, and each order check rereads them all: hours for a long replay.
+
+        Baskets are judged by their own fills. The pool closes lots first in, first out, so selling
+        back a partial basket takes the lots of an older basket in the same event; judged by lots,
+        both then look one-sided and are sold off a little more every minute."""
+        if not stranded(self.broker.state().lots, self._held_trades()):
+            return []
+        return await reconcile_lots(self._own_lots(), self._held_trades(), slippage=self.cfg.unwind_slippage,
                                     held=lambda o: self._held(o) if self._buyer(o) else Decimal(0),
                                     submit=self.submit_legs, observe=self.broker.observe, logger=log)
+
+    def _own_lots(self) -> dict[str, Row]:
+        """What each basket's own fills left it with, in the form of the pool's lots."""
+        fills = self.account.db.execute("SELECT count(*) FROM events WHERE type='transaction'").fetchone()[0]
+        if self.own[0] != fills:
+            lots: dict[str, Row] = {}
+            for e in self.account.events(self.broker.pool_id, kinds=("transaction",)):
+                d = e["data"]
+                c = d["context"] if d["reason"] == "fill" else {}
+                for leg in d["legs"] if c.get("trade_id") else []:
+                    name, change = f"{c['trade_id']} {leg['market']}", Decimal(leg["quantity_delta"])
+                    if change > 0:
+                        lot = lots.setdefault(name, {"market": leg["market"], "side": leg["side"], "quantity": Decimal(0),
+                                                     "cost": Decimal(0), "context": c})
+                        lot["cost"] -= Decimal(d["cash_delta"])
+                    elif name in lots:
+                        lot = lots[name]
+                        lot["cost"] += lot["cost"] / lot["quantity"] * change if lot["quantity"] else 0
+                    else:
+                        continue
+                    lot["quantity"] += change
+            self.own = fills, lots
+        return self.own[1]
 
     def _buyer(self, order: Row) -> bool:
         market, limit = self.market, Decimal(order["price"])

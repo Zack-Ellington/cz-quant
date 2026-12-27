@@ -261,3 +261,15 @@ def test_cash_sweep_takes_one_setting_per_minimum_apr_and_the_live_one():
     ranked = [{"settings": {**LIVE, "min_apr": a, "min_net": n}} for a, n in
               [(0.35, 0.05), (0.35, 0.1), (1.0, 0.05), (0.2, 0.1), (0.1, 0.1), (None, 0.1)]]
     assert candidates(ranked) == [ranked[0]["settings"], ranked[2]["settings"], ranked[3]["settings"], LIVE]
+
+
+def test_selling_back_a_partial_basket_leaves_an_older_one_whole(tmp_path):
+    """The pool closes its oldest lots first, so the sale is booked against the older basket."""
+    lines = gap_lines(close=60)
+    # A second gap: A and Tie fill, but B's asks leave before the order arrives.
+    lines += [delta(T0 + 900, "KXT-1-A", "no", 0.80, 50),
+              delta(T0 + 900.1, "KXT-1-B", "no", 0.70, -100)]
+    script = trial.Script(tape(tmp_path, meta_of(event("KXT-1")), lines, until=3000))
+    first, second = trial.run(script, 1000, {**SETTINGS, "cooldown": 1.0})["trades"]
+    assert (first["repairs"], first["sets"]) == (0, first["wanted"])
+    assert (second["repairs"], second["sets"]) == (2, 0)
