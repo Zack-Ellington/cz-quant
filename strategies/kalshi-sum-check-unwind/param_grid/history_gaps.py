@@ -22,7 +22,7 @@ from classifier import CANDIDATE_REASON, classify
 from paper_ws import Config, settle_estimate, settled_no
 
 from param_grid import catalog
-from param_grid.history_fetch import Candle, Db, in_scope, possible_hours, say
+from param_grid.history_fetch import Candle, Db, in_scope, possible_hours, say, sports
 from param_grid.priority import lower
 
 Row = dict[str, Any]
@@ -81,7 +81,7 @@ def offers(quotes: list[tuple[float, float]], fee: float) -> Iterable[tuple[str,
 
 def find(e: Row, multiplier: float, hours: dict[str, list[Candle]], minutes: dict[str, list[Candle]],
          since: float, until: float) -> list[Gap]:
-    ends = possible_hours(e, hours, since, until)
+    ends = possible_hours(e, hours, 0.07 * multiplier, since, until)
     if not ends:
         return []
     fee = 0.07 * multiplier
@@ -137,10 +137,11 @@ def find(e: Row, multiplier: float, hours: dict[str, list[Candle]], minutes: dic
 def collect(db: Db) -> Row:
     dates, series = db.fact("dates"), db.fact("series")
     since, until = dates[0], dates[1]
+    everything = bool(db.fact("complete"))  # half an event's minutes would show gaps that were not there
     gaps: list[Gap] = []
     seen = 0
     for e in db.events():
-        if not in_scope(e, since):
+        if not in_scope(e, since) or (sports(e) and not everything):
             continue
         seen += 1
         names = [m["ticker"] for m in e["markets"]]
@@ -159,7 +160,9 @@ def main() -> None:
     lower()
     db = Db(a.db)
     if not db.fact("complete"):
-        say("the download is not complete: these gaps are a partial view")
+        if not db.fact("complete without sports"):
+            raise SystemExit("the download is not far enough: only half of some events' prices are here")
+        say("sports are still downloading and are left out")
     found = collect(db)
     with a.out.open("wb") as f:
         pickle.dump(found, f, protocol=5)

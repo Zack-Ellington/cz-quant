@@ -10,6 +10,17 @@ uv run python -m param_grid history_gaps --db history.sqlite3 --out gaps.pkl
 uv run python -m param_grid history_trial --gaps gaps.pkl --out results.jsonl --sizes sizes.json --to 2026-11-01
 ```
 
+## Changed during the download, 2026-12-28
+
+The archive in scope is 145,000 markets, not 74,000, which put the download at about two days. Three changes:
+
+- An hour is kept only if every outcome had an ask (or every one a bid) and something is left after fees.
+- An archived event is dropped once the outcomes fetched so far rule out a gap at every hour.
+- Sports come last. No setting traded them on the recorded days, so `history_gaps` runs without them until they are in.
+
+On the recorded days the filter keeps all 7,653 gap-minutes found without any filter, and none of 1,500 downloaded
+events was dropped wrongly.
+
 ## The gate, passed 2026-12-28
 
 Mean APR of the settings at each minimum APR, all recorded days, 32 settings (`gate.log`):

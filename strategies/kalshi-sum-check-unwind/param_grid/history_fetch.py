@@ -2,9 +2,11 @@
 
     python -m param_grid history_fetch --db history.sqlite3 [--since 2026-07-01] [--until 2026-12-27T17:55]
 
-Three stages, each resumable: `events` (what existed), `hours` (hourly candles of every market in
+Three stages, each resumable and each with sports last: `events` (what existed), `hours` (hourly candles of every market in
 scope), `minutes` (minute candles, only for hours whose best quotes could have made a gap). An hour is
-kept when its lowest asks sum to under $1 or its highest bids to over $1: every gap inside passes.
+kept when every outcome had an ask and the lowest sum to under $1 with fees, or every outcome had a bid and
+the highest sum to over $1 less fees: every gap inside passes. An archived event is dropped as soon as the
+outcomes fetched so far rule that out.
 
 Requests are unsigned, one at a time and paced: the live trader shares this machine's address.
 Markets settled before Kalshi's cutoff sit in an archive that serves one market per request.
@@ -130,7 +132,11 @@ class Db:
 
     def hourly(self, market: str) -> list[Candle]:
         row = self.sql.execute("SELECT candles FROM hours WHERE market=?", (market,)).fetchone()
-        return unpack(row[0]) if row else []
+        return unpack(row[0]) if row and row[0] else []
+
+    def skipped(self) -> set[str]:
+        """Markets whose hourly candles were not needed: their events cannot have had a gap."""
+        return {t for t, in self.sql.execute("SELECT market FROM hours WHERE candles IS NULL")}
 
     def minutely(self, market: str) -> list[Candle]:
         rows = self.sql.execute("SELECT candles FROM minutes WHERE market=? ORDER BY start", (market,)).fetchall()
@@ -283,6 +289,76 @@ def live_candles(api: Api, tickers: list[str], a: int, b: int, minutes: int) -> 
     return out
 
 
+class Reach:
+    """The hours in which an event's quotes, each at its best separate moment, could still make a gap.
+
+    Buying every leg needs an ask on each and asks plus fees under $1; selling every leg needs a bid on each
+    and bids less fees over $1. Both only get harder as legs are added, so once no hour is open the legs not
+    yet fetched cannot matter. A leg that opens or closes within an hour may be missing from the basket there,
+    so it can help a gap but never rules one out.
+    """
+
+    def __init__(self, e: Row, fee: float, since: float, until: float):
+        self.fee, self.since, self.until = fee, since, until
+        life = [window(m, since, until) for m in e["markets"]]
+        self.first = min((a for a, _ in life), default=0)
+        n = max(0, (max((b for _, b in life), default=0) - self.first) // 3600)
+        self.asks, self.bids, self.legs = [0.0] * n, [0.0] * n, [0] * n
+        self.long, self.short = [True] * n, [True] * n
+
+    def add(self, m: Row, rows: list[Candle]) -> None:
+        a, b = window(m, self.since, self.until)
+        opens = max(catalog.epoch(m.get("open_time")) or 0.0, catalog.epoch(m.get("created_time")) or 0.0)
+        ends = min(catalog.epoch(m.get(k)) or math.inf for k in ("close_time", "settlement_ts"))
+        by = {c[0]: c for c in rows}
+        bid, ask = 0.0, 1.0
+        for h in range(a + 3600, b + 1, 3600):
+            low, high = ask, bid
+            if (c := by.get(h)) is not None:
+                low, high, bid, ask = min(low, c[3]), max(high, c[1]), c[2], c[4]
+            i = (h - self.first) // 3600 - 1
+            self.legs[i] += 1
+            sold = high - self.fee * high * (1 - high)
+            if opens <= h - 3600 and ends >= h:
+                self.long[i] &= low < 1
+                self.short[i] &= high > 0
+                self.asks[i] += low + self.fee * low * (1 - low)
+                self.bids[i] += sold
+            else:
+                self.bids[i] += max(0.0, sold)
+
+    def open(self, *, complete: bool) -> list[int]:
+        """Ends of the hours still open; `complete` once every leg has been added."""
+        return [self.first + 3600 * (i + 1) for i in range(len(self.legs))
+                if ((self.long[i] and self.asks[i] < 1 - 1e-9) or (self.short[i] and (not complete or self.bids[i] > 1 + 1e-9)))
+                and (not complete or self.legs[i] >= 2)]
+
+
+def possible_hours(e: Row, hours: dict[str, list[Candle]], fee: float, since: float, until: float) -> list[int]:
+    reach = Reach(e, fee, since, until)
+    for m in e["markets"]:
+        reach.add(m, hours.get(m["ticker"], []))
+    first = min((c[0] for rows in hours.values() for c in rows), default=math.inf)
+    return [h for h in reach.open(complete=True) if h >= first]
+
+
+def fees(db: Db) -> dict[str, float]:
+    """Each series' fee rate: the fee is rate x price x (1 - price) a contract."""
+    return {t: 0.07 * float(s.get("fee_multiplier", 1)) for t, s in db.fact("series").items()}
+
+
+def likely_first(e: Row) -> list[Row]:
+    """The winner, the leg furthest from it, then outward from the winner: the order that rules a gap out soonest."""
+    ms = e["markets"]
+    won = next((i for i, m in enumerate(ms) if m.get("result") == "yes"), len(ms) // 2)
+    order = sorted(range(len(ms)), key=lambda i: abs(i - won))
+    return [ms[i] for i in (order[:1] + order[-1:] + order[1:-1] if len(order) > 3 else order)]
+
+
+def sports(e: Row) -> bool:
+    return e.get("category") == "Sports"
+
+
 class Progress:
     def __init__(self, api: Api, name: str, total: int):
         self.api, self.name, self.total, self.began, self.done, self.told = api, name, total, time.monotonic(), 0, 0.0
@@ -298,55 +374,53 @@ class Progress:
 
 def fetch_hours(api: Api, db: Db, since: float, until: float, cutoff: float) -> None:
     have = {t for t, in db.sql.execute("SELECT market FROM hours")}
-    old, new = [], []
+    new: list[tuple[int, int, str]] = []
+    old: list[tuple[bool, float, str]] = []
+    left = 0
     for e in db.events():
         if not in_scope(e, since):
             continue
-        for m in e["markets"]:
+        todo = [m for m in e["markets"] if m["ticker"] not in have]
+        for m in todo:
             a, b = window(m, since, until)
-            if b > a and m["ticker"] not in have:
-                (old if archived(m, cutoff) else new).append((a, b, m["ticker"]))
+            if b > a and not archived(m, cutoff):
+                new.append((a, b, m["ticker"]))
+        if n := sum(archived(m, cutoff) for m in todo):
+            left += n
+            old.append((sports(e), -span(e)[1], e["event_ticker"]))
     work = list(batches(new, 3600))
-    say(f"hourly candles: {len(new)} markets in {len(work)} batches, then {len(old)} archived markets")
-    progress = Progress(api, "hourly", len(work) + len(old))
+    say(f"hourly candles: {len(new)} markets in {len(work)} batches, then up to {left} archived markets")
+    progress = Progress(api, "hourly", len(work) + left)
     for a, b, tickers in work:
         for t, rows in live_candles(api, tickers, a, b, 60).items():
             db.sql.execute("INSERT OR REPLACE INTO hours VALUES(?,?)", (t, pack(rows)))
         db.sql.commit()
         progress.step()
-    for a, b, t in sorted(old, reverse=True):  # newest first, so a partial download is the recent months
-        db.sql.execute("INSERT OR REPLACE INTO hours VALUES(?,?)", (t, pack(archive_candles(api, t, a, b, 60))))
-        db.sql.commit()
-        progress.step()
+    rate = fees(db)
+    for _, _, name in sorted(old):  # sports last, newest first: a partial download is the part that matters most
+        e = db.event(name)
+        if e is None:
+            continue
+        reach = Reach(e, rate.get(e["series_ticker"], 0.07), since, until)
+        todo = []
+        for m in likely_first(e):
+            if m["ticker"] in have or not archived(m, cutoff):
+                reach.add(m, db.hourly(m["ticker"]))
+            else:
+                todo.append(m)
+        for m in todo:
+            a, b = window(m, since, until)
+            blob = None  # not needed: the legs already here rule out a gap at every hour
+            if b > a and reach.open(complete=False):
+                rows = archive_candles(api, m["ticker"], a, b, 60)
+                reach.add(m, rows)
+                blob = pack(rows)
+            db.sql.execute("INSERT OR REPLACE INTO hours VALUES(?,?)", (m["ticker"], blob))
+            db.sql.commit()
+            progress.step()
 
 
 # ------------------------------------------------------------------ stage 3: minute candles where a gap was possible
-
-def possible_hours(e: Row, hours: dict[str, list[Candle]], since: float, until: float) -> list[int]:
-    """Ends of the hours in which the best quotes, taken at their best separate moments, make a gap."""
-    by = {t: {c[0]: c for c in rows} for t, rows in hours.items()}
-    life = {m["ticker"]: window(m, since, until) for m in e["markets"]}
-    ends = sorted({h for rows in by.values() for h in rows} | {b for _, b in life.values()})
-    if not ends:
-        return []
-    last: dict[str, tuple[float, float]] = {}
-    out = []
-    for h in range(ends[0], ends[-1] + 1, 3600):
-        asks = bids = 0.0
-        legs = 0
-        for t, (a, b) in life.items():
-            c, prev = by.get(t, {}).get(h), last.get(t)
-            if c is not None:
-                last[t] = c[2], c[4]
-            if not a < h <= b:
-                continue
-            legs += 1
-            asks += min(c[3] if c else 1.0, prev[1] if prev else 1.0)
-            bids += max(c[1] if c else 0.0, prev[0] if prev else 0.0)
-        if legs >= 2 and (asks < 1 - 1e-9 or bids > 1 + 1e-9):
-            out.append(h)
-    return out
-
 
 def spans(ends: list[int], limit: int) -> list[tuple[int, int]]:
     """Hours joined into the fewest stretches of at most `limit` seconds."""
@@ -361,39 +435,47 @@ def spans(ends: list[int], limit: int) -> list[tuple[int, int]]:
 
 def fetch_minutes(api: Api, db: Db, since: float, until: float, cutoff: float) -> None:
     have = set(db.sql.execute("SELECT market, start FROM minutes"))
-    old: list[tuple[int, int, str]] = []
-    new: dict[int, list[tuple[int, int, str]]] = defaultdict(list)  # by stretch, so a stored start is always a stretch's
+    rate, skipped = fees(db), db.skipped()
+    old: list[tuple[bool, int, int, str]] = []
+    new: dict[tuple[bool, int], list[tuple[int, int, str]]] = defaultdict(list)  # by stretch, so a stored start is always a stretch's
     events = kept = 0
     for e in db.events():
         if not in_scope(e, since):
             continue
         events += 1
+        if any(m["ticker"] in skipped for m in e["markets"]):
+            continue
         hours = {m["ticker"]: db.hourly(m["ticker"]) for m in e["markets"]}
         moved = {c[0] for rows in hours.values() for c in rows}  # without a candle the quotes stood still
-        ends = [h for h in possible_hours(e, hours, since, until) if h in moved]
+        ends = [h for h in possible_hours(e, hours, rate.get(e["series_ticker"], 0.07), since, until) if h in moved]
         kept += bool(ends)
         whole = spans(ends, ARCHIVE_PERIODS * 60)
         chunks = sorted({(h - 1) // CHUNK * CHUNK for h in ends})
         for m in e["markets"]:
             a, b = window(m, since, until)
             if archived(m, cutoff):
-                old += [(x, y, m["ticker"]) for x, y in whole if x < b and y > a and (m["ticker"], x) not in have]
+                old += [(sports(e), -x, y, m["ticker"]) for x, y in whole if x < b and y > a and (m["ticker"], x) not in have]
             else:
                 for x in chunks:
                     if x < b and x + CHUNK > a and (m["ticker"], x) not in have:
-                        new[x].append((x, x + CHUNK, m["ticker"]))
-    work = [w for x in sorted(new) for w in batches(new[x], 60)]
+                        new[sports(e), x].append((x, x + CHUNK, m["ticker"]))
+    work = [(key[0], *w) for key in sorted(new) for w in batches(new[key], 60)]
     say(f"minute candles: {kept} of {events} events could have had a gap; {len(work)} batches, then {len(old)} archive requests")
     progress = Progress(api, "minute", len(work) + len(old))
-    for a, b, tickers in work:
-        for t, rows in live_candles(api, tickers, a, b, 1).items():
-            db.sql.execute("INSERT OR REPLACE INTO minutes VALUES(?,?,?,?)", (t, a, b, pack(rows)))
-        db.sql.commit()
-        progress.step()
-    for a, b, t in sorted(old, reverse=True):
-        db.sql.execute("INSERT OR REPLACE INTO minutes VALUES(?,?,?,?)", (t, a, b, pack(archive_candles(api, t, a, b, 1))))
-        db.sql.commit()
-        progress.step()
+    for late in (False, True):
+        for _, a, b, tickers in (w for w in work if w[0] == late):
+            for t, rows in live_candles(api, tickers, a, b, 1).items():
+                db.sql.execute("INSERT OR REPLACE INTO minutes VALUES(?,?,?,?)", (t, a, b, pack(rows)))
+            db.sql.commit()
+            progress.step()
+        for _, x, b, t in sorted(j for j in old if j[0] == late):
+            db.sql.execute("INSERT OR REPLACE INTO minutes VALUES(?,?,?,?)", (t, -x, b, pack(archive_candles(api, t, -x, b, 1))))
+            db.sql.commit()
+            progress.step()
+        if not late:
+            db.note("complete without sports", True)
+            db.sql.commit()
+            say("everything except sports is here")
 
 
 def fetch(api: Api, db: Db, since: float, until: float) -> None:

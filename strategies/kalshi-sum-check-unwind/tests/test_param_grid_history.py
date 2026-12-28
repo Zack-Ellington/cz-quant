@@ -20,7 +20,10 @@ FREE = {"min_apr": None, "reserve_frac": 0.0, "reserve_min_apr": 1.0, "reserve_m
 
 def flat(end, ask, *, old=False):
     k = "" if old else "_dollars"
-    side = lambda p: {f"{x}{k}": f"{p:.4f}" for x in ("open", "high", "low", "close")}  # noqa: E731
+
+    def side(p):
+        return {f"{x}{k}": f"{p:.4f}" for x in ("open", "high", "low", "close")}
+
     return {"end_period_ts": int(end), "yes_bid": side(ask - 0.02), "yes_ask": side(ask), "volume" if old else "volume_fp": "3.00"}
 
 
@@ -131,7 +134,10 @@ def quotes(e, asks, start, *, spread=0.02):
 def test_gaps_follow_the_strategys_membership_and_coverage_rules():
     start = SINCE + 10 * HOUR
     e = event("KXT-1", opens=SINCE, closes=SINCE + 20 * 86400)
-    find = lambda asks, e=e, **kw: history_gaps.find(e, 1, *quotes(e, asks, start, **kw), SINCE, UNTIL)  # noqa: E731
+
+    def find(asks, **kw):
+        return history_gaps.find(e, 1, *quotes(e, asks, start, **kw), SINCE, UNTIL)
+
     gap, = find([0.40, 0.30, 0.25])
     assert (gap.looks[0].at, gap.looks[0].side, gap.looks[0].prices) == (start + 60, "long", (0.40, 0.30, 0.25))
     assert gap.looks[-1].at == SINCE + 20 * 86400 - 60       # and stands until trading ends: nothing moved
@@ -191,3 +197,57 @@ def test_draws_repeat_and_scores_use_the_grids_ranking(tmp_path):
                                  rows[0]["settings"], lambda g: 20)
     assert rows[0]["apr"] == pytest.approx(rank.score(run)["apr"])
     assert catalog.epoch(iso(SINCE)) == SINCE and LIVE in list(combinations())
+
+
+def reach_of(e, rows, *, complete=True):
+    r = history_fetch.Reach(e, 0.07, SINCE, UNTIL)
+    for m, c in zip(e["markets"], rows, strict=False):
+        r.add(m, c)
+    return r.open(complete=complete)
+
+
+def test_an_hour_is_kept_only_if_every_leg_was_offered_or_bid_and_fees_leave_something():
+    e = event("KXT-1", opens=SINCE, closes=SINCE + 4 * HOUR)
+    end = int(SINCE) + 2 * HOUR
+
+    def hour(*legs):
+        return [[(end, bid, bid, ask, ask, 1.0)] for bid, ask in legs]
+
+    assert end in reach_of(e, hour((0.3, 0.4), (0.2, 0.3), (0.2, 0.25)))
+    assert not reach_of(e, hour((0.3, 0.4), (0.2, 0.3), (0.2, 0.29)))          # fees take it
+    assert end in reach_of(e, hour((0.5, 0.6), (0.4, 0.5), (0.2, 0.3)))        # bids over $1: sell every leg
+    assert not reach_of(e, hour((0.6, 0.7), (0.6, 0.7), (0.0, 0.3)))           # one leg can't be sold
+    assert not reach_of(e, hour((0.0, 0.7), (0.3, 0.6)), complete=False)       # the third leg can't help any more
+    assert reach_of(e, hour((0.1, 0.7), (0.3, 0.6)), complete=False)
+
+
+def test_a_leg_that_opens_or_closes_within_the_hour_does_not_rule_it_out():
+    e = event("KXT-1", opens=SINCE, closes=SINCE + 4 * HOUR)
+    end = int(SINCE) + 2 * HOUR
+    rows = [[(end, 0.3, 0.3, 0.4, 0.4, 1.0)], [(end, 0.3, 0.3, 0.4, 0.4, 1.0)], []]
+    assert end not in reach_of(e, rows)
+    e["markets"][2]["open_time"] = iso(end - 1800)
+    assert end in reach_of(e, rows)
+
+
+def test_hourly_prices_stop_once_an_event_is_ruled_out_and_sports_come_last(kalshi, tmp_path, monkeypatch):
+    closed = {**kalshi.old, "event_ticker": "KXOLD-2", "category": "Economics", "markets": [
+        {**m, "ticker": f"KXOLD-2-{i}", "event_ticker": "KXOLD-2"} for i, m in enumerate(kalshi.old["markets"])]}
+    game = {**closed, "event_ticker": "KXOLD-3", "category": "Sports", "markets": [
+        {**m, "ticker": f"KXOLD-3-{i}", "event_ticker": "KXOLD-3"} for i, m in enumerate(kalshi.old["markets"])]}
+    path = tmp_path / "h.sqlite3"
+    db = Db(path)
+    db.note("series", {"KXOLD": {"fee_multiplier": 1}})
+    db.note("dates", [SINCE, UNTIL, CUTOFF])
+    for e in (closed, game):
+        db.save({**e, "series_ticker": "KXOLD"})
+    asked = []
+    monkeypatch.setattr(history_fetch, "archive_candles", lambda api, t, a, b, minutes: asked.append(t) or [(a + HOUR, 0.0, 0.0, 1.0, 1.0, 0.0)])
+    history_fetch.fetch_hours(Api(1000, httpx.MockTransport(kalshi)), db, SINCE, UNTIL, CUTOFF)
+    assert asked == ["KXOLD-2-0", "KXOLD-3-0"]  # the winner alone rules each out, and the game waits
+    assert db.skipped() == {f"KXOLD-{n}-{i}" for n in (2, 3) for i in (1, 2)}
+    history_fetch.fetch_minutes(Api(1000, httpx.MockTransport(kalshi)), db, SINCE, UNTIL, CUTOFF)
+    assert len(asked) == 2 and db.fact("complete without sports")
+    assert history_gaps.collect(db)["events"] == 1  # sports are left out until everything is here
+    history_fetch.fetch_hours(Api(1000, httpx.MockTransport(kalshi)), Db(path), SINCE, UNTIL, CUTOFF)
+    assert len(asked) == 2
