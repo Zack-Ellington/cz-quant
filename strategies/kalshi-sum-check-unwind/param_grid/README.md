@@ -25,8 +25,10 @@ on the whole pool, and in brackets without the best single event.
 | All days as one run | 36.9% (24.4%) | 21.4% (13.0%) |
 
 **The order did not carry over.** The rank correlation between the two periods is -0.44. On the new
-hours 285 of 570 combinations never traded, including all with a minimum of 35% or more: every gap
-that large closed before the gap-age gate. The live trader's own log shows the same gaps. The best
+hours 285 of 570 combinations never traded, including all with a minimum of 35% or more. Gaps that
+large closed before the gap-age gate, except one: KXGRAMMY-BDEA69 on Dec 26, 00:42 to 03:47 UTC. The
+strategy refused it, live and in the replay, because its mid prices summed to 0.87 to 0.88, under the 0.90
+it needs to believe the listed outcomes cover everything. The best
 there was a 10% minimum (8.6%, three baskets), which was 194th on the first period.
 
 **All days joined, by minimum APR** (mean of the six combinations of share per event and minimum
