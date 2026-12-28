@@ -129,6 +129,18 @@ The estimated payment time is their sum.
   or stop if later. This assumes no further trades. The horizon can differ
   between comparison groups. It does not estimate sustainable throughput.
 
+## Historical API trials
+
+The same command accepts unwind trials with `market.source: historical_api`.
+The ledger identifies the pinned input automatically. Keep that input in its
+recorded cache location. Reports make no network requests.
+
+The `execution` field reports the synthetic model, depth, quote age,
+replenishment and coverage assumptions. A strategy comparison requires the
+same assumptions in every trial. Different depths belong to separate
+comparison groups. Conditional settlement uses the historical source's
+reconstructed cutoff catalog, subject to its documented metadata limitations.
+
 ## Recording a trial for ranking
 
 Create and fund the paper pool at the start of replay. Call

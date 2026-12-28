@@ -124,6 +124,93 @@ To enable expected miss losses, set `strategy.survival_table` to a
 frozen table built before the trial with matching `min_gap_age`. Its content
 hash is logged. With that table, `strategy.miss_loss_frac` defaults to 0.024.
 
+## Backtest historical API quotes
+
+Set `market.source: historical_api` to fetch public one-minute bid and ask
+candles and run the same strategy in an isolated paper ledger. The runner
+downloads both recent and archived data, caches successful responses, and pins
+the completed input. No API key, recording or conversion command is required.
+Set `STRATEGY_RUNS_DIR` to place the cache with your existing data. Its default
+for this source is `~/.czquant/runs`.
+
+Save this configuration outside the checkout. Output paths are relative to it.
+
+```yaml
+market:
+  source: historical_api
+  venue: kalshi
+  start: "2026-11-01T00:00:00Z"
+  stop: "2026-11-08T00:00:00Z"
+  assumptions:
+    depth_per_side: 10
+    quote_max_age_seconds: 60
+    replenish: each_candle
+broker:
+  mode: paper
+  capital: 1000
+  output: historical-10
+  latency_ms: 20
+strategy:
+  risk_free: 0.05
+  max_event_frac: 0.20
+  max_sets: 500
+  reserve_frac: 0.30
+  min_net: 0.01
+  min_gap_age: 0.20
+  max_feed_lag: 0.50
+```
+
+Run the existing command from the repository root. It prints the ledger path.
+
+```sh
+uv run --locked czquant strategy kalshi-sum-check-unwind --config trial.yaml
+```
+
+The source discovers mutually exclusive events overlapping the window. An
+optional `market.events` list of event tickers limits downloads for a focused
+trial. The default universe can require many requests and substantial storage.
+Interrupted downloads resume from cached successful responses when rerun with
+the same window and selection. Keep the input cache available to the reports.
+Repeated trials reuse the pinned responses, including when depth assumptions
+change. To acquire a new snapshot of the API, select a fresh `STRATEGY_RUNS_DIR`.
+
+All three assumptions are required.
+
+| Setting | Effect |
+|---|---|
+| `depth_per_side` | Positive assumed contracts at the best bid and ask, with no deeper levels |
+| `quote_max_age_seconds` | Positive time a closing quote remains available |
+| `replenish: each_candle` | Reset displayed quantity on each new candle, including unchanged prices |
+
+Each candle becomes available at its end time. The trial starts without quotes
+older than its start and waits for available candles. Orders consume displayed
+quantity. Missing candles cannot replenish it. Expiry removes the quote, even
+during order latency. Repairs consume the opposite side. A missing leg blocks
+new baskets. One-sided books retain only the available side. Fees round up per
+order using the shared paper broker.
+
+Latency, cooldowns and gap-age settings advance the same trial clock as replay.
+Quotes are assumed to persist between candles. Millisecond gap survival and
+market reaction cannot be measured from these inputs. Offline delivery does not
+simulate feed lag. Quote expiry is enforced independently.
+
+The API supplies retrieved rules and dates rather than a complete history of
+metadata revisions. The source reconstructs listing, closing and settlement
+transitions and withholds results until settlement. It cannot reconstruct
+unrecorded halts or earlier rule revisions. Dated fee changes are applied when
+effective. When the API returns no fee changes, the retrieved current schedule
+is assumed throughout the window and the affected series are listed in
+`execution.coverage.assumed_current_fee_series`. A window before the first
+known fee change fails because its earlier schedule is unknown. Missing
+lifecycle metadata excludes the event and appears in coverage diagnostics.
+
+The ledger records `historical-candles-v1`, assumptions, input hashes and coverage.
+Use the [existing comparison command](../../reports/capacity/README.md).
+Strategy comparisons require matching inputs and execution assumptions.
+Run separate comparison groups for different assumed depths. The report
+automatically reads pinned historical metadata for conditional settlement
+projections. These simulations establish results under the stated assumptions.
+
 ## Run the service
 
 The service reads current market data and resumes an existing portfolio. Use
