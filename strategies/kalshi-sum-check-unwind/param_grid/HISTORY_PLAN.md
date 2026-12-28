@@ -1,7 +1,30 @@
-# Plan: run the parameter grid on six months of Kalshi's public history
+# The parameter grid on six months of Kalshi's public history
 
-Written 2026-12-28. Status: **proposal, nothing built**. The feasibility scripts, their data and output are
-in `~/czquant-runs/sum-unwind-history/feasibility`.
+Planned and built 2026-12-28. Status: **download started; no six-month results yet**. The feasibility scripts,
+their data and output are in `~/czquant-runs/sum-unwind-history/feasibility`, the download in `history.sqlite3`
+beside them.
+
+```
+uv run python -m param_grid history_fetch --db history.sqlite3
+uv run python -m param_grid history_gaps --db history.sqlite3 --out gaps.pkl
+uv run python -m param_grid history_trial --gaps gaps.pkl --out results.jsonl --sizes sizes.json --to 2026-11-01
+```
+
+## The gate, passed 2026-12-28
+
+Mean APR of the settings at each minimum APR, all recorded days, 32 settings (`gate.log`):
+
+| Minimum APR | Full replay | 20 sets per gap | Sizes drawn from recordings |
+|---|---:|---:|---:|
+| none | 20% | 25% | 23% |
+| 10% | 27% | 28% | 24% |
+| 20% | 28% | 34% | 27% |
+| 35% | 29% | 45% | 31% |
+| 100% | 31% | 76% | 29% |
+
+A flat 20 sets still overstates high minimum APRs, so the drawn sizes are the main result and 10, 20 and 40 are checks.
+Of the 74 gaps the sizes come from (`sizes.json`), 50 had nothing to buy. They are from the same days and only a
+few dozen events, so the gate shows the method can work, not that these sizes hold in July.
 
 ## Verdict
 
@@ -46,7 +69,7 @@ Candles for the 5.7 recorded days (8,530 markets) were compared with the full re
    - List events and archived markets; keep those `catalog.tradable` accepts.
    - Fetch hourly candles. Drop hours in which even the lowest asks add up to $1 or more. In the test this kept
      all 41 gaps of a minute or more and 4 to 18% of event-hours.
-   - Fetch minute candles for the hours left, and trades for the gaps found.
+   - Fetch minute candles for the hours left. Trades are not fetched yet: they would be a check on the winners.
 2. **`history_gaps.py`: find gaps.** At each minute's close, use the strategy's own classifier, coverage check,
    fees, 5% hurdle and APR ceiling. A gap is one episode until it has been gone for 5 minutes.
 3. **`history_trial.py`: simulate.** Same cash, reserve, share-per-event and minimum-profit rules, buying at the
