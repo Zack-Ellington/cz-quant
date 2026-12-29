@@ -300,6 +300,32 @@ class Broker:
             return [], refused.args[0]
         return orders, None
 
+    def check_basket(self, orders: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Would every leg pass submit's checks, counting the legs before it? Read-only.
+
+        Paper and live. Live legs are submitted one by one, so without this a basket that
+        fits by the strategy's fee estimate can lose a leg to the pool's larger fee
+        reservation after the others have filled. Returns None, or the first refusal
+        (recorded as `order_rejected`). Nothing is reserved: submit checks each leg again."""
+        if self._frozen is not None:
+            raise RuntimeError("check_basket takes its own ledger read")
+        refusal = None
+        with self.store.transaction(), self.frozen():
+            for order in orders:
+                self._validate_order(order)
+                checked = self._check_budget(order)
+                if checked["status"] == "rejected":
+                    refusal = {**checked, "order": order}
+                    break
+                if self._frozen is None:
+                    raise RuntimeError("self._frozen not set")
+                self._frozen["reserved"] += decimal(checked["reserved"])
+                self._frozen["orders"].setdefault(order["ticker"], []).append(
+                    {"id": order.get("client_order_id"), "request": order, "status": "pending", "filled": "0"})
+        if refusal is not None:
+            self.observe("order_rejected", {**refusal, "basket_check": True})
+        return refusal
+
     def send_recorded(self, order: dict[str, Any]) -> dict[str, Any]:
         """Send one leg recorded by record_basket."""
         row = self._order(order["client_order_id"])
