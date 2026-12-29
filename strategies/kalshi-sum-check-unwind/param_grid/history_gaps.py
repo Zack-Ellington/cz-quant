@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from classifier import CANDIDATE_REASON, classify
+from classifier import CANDIDATE_REASON, EXHAUSTIVE, classify
 from paper_ws import Config, settle_estimate, settled_no
 
 from param_grid import catalog
@@ -50,6 +50,7 @@ class Gap:
     paid: dict[str, float] = field(default_factory=dict)  # what the legs finally paid, once all have settled
     settled: float | None = None
     legs: tuple[str, ...] = ()
+    proven: bool = False  # one listed outcome must win; otherwise every leg can lose
 
     def value(self, side: str) -> float | None:
         """What one set finally returned, or None if it is not settled."""
@@ -59,16 +60,16 @@ class Gap:
         return won if side == "long" else len(self.legs) - won
 
 
-def members(e: Row, at: float) -> tuple[list[Row], bool, bool]:
-    """The active legs, whether the strategy would enter them, and whether numeric strikes prove coverage."""
+def members(e: Row, at: float) -> tuple[list[Row], bool, bool, bool]:
+    """The active legs, whether the strategy would enter them, and whether numeric strikes, or anything, prove coverage."""
     now = catalog.as_of(e, at)
     if now is None:
-        return [], False, False
+        return [], False, False, False
     legs = [m for m in now["markets"] if m["status"] == "active"]
     if len(legs) < 2 or not all(m["status"] == "active" or settled_no(m) for m in now["markets"]):
-        return legs, False, False
+        return legs, False, False, False
     cls, why = classify(now, datetime.fromtimestamp(at, UTC))
-    return legs, cls in Config.classes and why != CANDIDATE_REASON, why.startswith("numeric")
+    return legs, cls in Config.classes and why != CANDIDATE_REASON, why.startswith("numeric"), cls == EXHAUSTIVE
 
 
 def offers(quotes: list[tuple[float, float]], fee: float) -> Iterable[tuple[str, tuple[float, ...], int]]:
@@ -94,7 +95,7 @@ def find(e: Row, multiplier: float, hours: dict[str, list[Candle]], minutes: dic
     now: dict[str, Gap] = {}
     count, turn, checked = 0, -math.inf, first
     legs: list[Row] = []
-    basket = numeric = False
+    basket = numeric = proven = False
     for end in ends:
         for h in range(checked, end - 3600 + 1, 3600):  # carry the quotes up to where the minutes begin
             for t, rows in coarse.items():
@@ -108,7 +109,7 @@ def find(e: Row, multiplier: float, hours: dict[str, list[Candle]], minutes: dic
             if not since <= at <= until:
                 continue
             if at >= turn:
-                legs, basket, numeric = members(e, at)
+                legs, basket, numeric, proven = members(e, at)
                 turn = min((x for m in e["markets"] for x in catalog.changes(m) if x > at), default=math.inf)
             if not basket or any(m["ticker"] not in last for m in legs):
                 continue
@@ -123,7 +124,7 @@ def find(e: Row, multiplier: float, hours: dict[str, list[Candle]], minutes: dic
                 names = tuple(m["ticker"] for m in legs)
                 if gap is None or at - gap.looks[-1].at > REJOIN + 60 or gap.legs != names:
                     count += 1
-                    gap = now[side] = Gap(e["event_ticker"], count, fee, legs=names)
+                    gap = now[side] = Gap(e["event_ticker"], count, fee, legs=names, proven=proven)
                     final = {t: markets[t].get("settlement_value_dollars") for t in names}
                     times = [catalog.epoch(markets[t].get("settlement_ts")) for t in names]
                     if all(v is not None for v in final.values()) and all(times):

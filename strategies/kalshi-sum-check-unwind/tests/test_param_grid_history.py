@@ -142,6 +142,7 @@ def test_gaps_follow_the_strategys_membership_and_coverage_rules():
     assert (gap.looks[0].at, gap.looks[0].side, gap.looks[0].prices) == (start + 60, "long", (0.40, 0.30, 0.25))
     assert gap.looks[-1].at == SINCE + 20 * 86400 - 60       # and stands until trading ends: nothing moved
     assert not find([0.40, 0.30, 0.29])                      # fees take the last cent
+    assert gap.proven                                        # the Tie leg covers what is not listed
     assert not find([0.40, 0.30, 0.25], spread=0.12)         # mids sum to 0.77: an unlisted outcome may win
     e["markets"][0].update(close_time=iso(start - HOUR), settlement_ts=iso(start - HOUR), result="yes", settlement_value_dollars="1.0000")
     assert not find([0.40, 0.30, 0.25])                      # a leg already won
@@ -251,3 +252,16 @@ def test_hourly_prices_stop_once_an_event_is_ruled_out_and_sports_come_last(kals
     assert history_gaps.collect(db)["events"] == 1  # sports are left out until everything is here
     history_fetch.fetch_hours(Api(1000, httpx.MockTransport(kalshi)), Db(path), SINCE, UNTIL, CUTOFF)
     assert len(asked) == 2
+
+
+def test_events_that_may_not_list_the_winner_can_be_left_out(tmp_path):
+    e = event("KXT-1", opens=SINCE, closes=SINCE + 20 * 86400)
+    e["markets"][2].update(yes_sub_title="Carol", title="Carol")
+    open_ended, = history_gaps.find(e, 1, *quotes(e, [0.40, 0.30, 0.25], SINCE + 10 * HOUR), SINCE, UNTIL)
+    assert not open_ended.proven
+    path = tmp_path / "gaps.pkl"
+    lost = gap("KXA-1", won=None, settled=SINCE + 3600)
+    path.write_bytes(pickle.dumps({"gaps": [lost], "start": SINCE, "stop": SINCE + 30 * 86400}))
+    every, = history_trial.run_all(path, [FREE], SINCE, SINCE + 30 * 86400, 100, [20], 1, 1)
+    proven, = history_trial.run_all(path, [FREE], SINCE, SINCE + 30 * 86400, 100, [20], 1, 1, only_proven=True)
+    assert every["losers"] == 1 and proven["baskets"] == 0
