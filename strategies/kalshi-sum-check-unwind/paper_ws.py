@@ -960,13 +960,10 @@ class Engine:
         # its own start, so the write costs time only if it takes longer than that.
         status = (loop.run_in_executor(self._status_pool, self.venue.prefetch, [o["ticker"] for o in orders])
                   if not self.cfg.live else None)  # paper fills check market status; live orders hit the venue
-        if self.cfg.live:
-            # Live pools record each order's intent as it is submitted (Broker.submit);
-            # recording a whole basket at once is a paper-ledger feature.
-            recorded: Future = Future()
-            recorded.set_result((orders, None))
-        else:
-            recorded = self._recorder.submit(self._record_legs, orders, context)
+        # Live pools record each order's intent as it is submitted (Broker.submit), so the
+        # whole basket is first checked against the pool's cash: a leg refused after the
+        # others filled leaves a one-sided basket to sell back at a loss.
+        recorded: Future = self._recorder.submit(self._check_legs if self.cfg.live else self._record_legs, orders, context)
         recorded.add_done_callback(lambda _: timing.__setitem__("recorded", round((time.time() - detected) * 1000, 1)))
         self._sent_trades[trade_id] = time.time()  # left to its own repair for a while
         results = await asyncio.gather(*(loop.run_in_executor(self._leg_pool, self._send_leg, order, legs_at, recorded, context)
@@ -1029,6 +1026,9 @@ class Engine:
 
     def _record_legs(self, orders, context):
         return self._leg_broker().record_basket(orders, context)
+
+    def _check_legs(self, orders, context):
+        return orders, self._leg_broker().check_basket(orders)
 
     def _send_leg(self, order, legs_at: dict, recorded: Future | None = None, context: dict | None = None):
         """Send one leg once its basket is recorded. Its order arrives `latency` after this
