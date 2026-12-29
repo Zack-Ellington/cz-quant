@@ -259,6 +259,9 @@ def test_events_that_may_not_list_the_winner_can_be_left_out(tmp_path):
     e["markets"][2].update(yes_sub_title="Carol", title="Carol")
     open_ended, = history_gaps.find(e, 1, *quotes(e, [0.40, 0.30, 0.25], SINCE + 10 * HOUR), SINCE, UNTIL)
     assert not open_ended.proven
+    e["markets"][2].update(yes_sub_title="Nobody Wants This: Season 3")  # a show, not a "nobody" leg
+    show, = history_gaps.find(e, 1, *quotes(e, [0.40, 0.30, 0.25], SINCE + 10 * HOUR), SINCE, UNTIL)
+    assert not show.proven
     path = tmp_path / "gaps.pkl"
     lost = gap("KXA-1", won=None, settled=SINCE + 3600)
     path.write_bytes(pickle.dumps({"gaps": [lost], "start": SINCE, "stop": SINCE + 30 * 86400}))

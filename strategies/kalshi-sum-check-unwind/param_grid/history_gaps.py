@@ -69,7 +69,8 @@ def members(e: Row, at: float) -> tuple[list[Row], bool, bool, bool]:
     if len(legs) < 2 or not all(m["status"] == "active" or settled_no(m) for m in now["markets"]):
         return legs, False, False, False
     cls, why = classify(now, datetime.fromtimestamp(at, UTC))
-    return legs, cls in Config.classes and why != CANDIDATE_REASON, why.startswith("numeric"), cls == EXHAUSTIVE
+    title = "leg 'Nobody" in why  # "Nobody Wants This" is a show: the real "nobody wins" legs say "No one"
+    return legs, cls in Config.classes and why != CANDIDATE_REASON, why.startswith("numeric"), cls == EXHAUSTIVE and not title
 
 
 def offers(quotes: list[tuple[float, float]], fee: float) -> Iterable[tuple[str, tuple[float, ...], int]]:
