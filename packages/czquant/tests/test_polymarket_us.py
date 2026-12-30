@@ -9,6 +9,7 @@ from czquant import Broker, Store
 from czquant.live import KalshiLive
 from czquant.monitor import polymarket_us_pass
 from czquant.operator import map_live_cross
+from czquant.order_guard import OrderGuardError, _sending, guard
 from czquant.polymarket_us import (
     PolymarketUS,
     PolymarketUSLive,
@@ -40,7 +41,7 @@ def test_http_error_logs_response_and_preserves_rejection(body, caplog):
     client.http.close()
     with httpx.Client(transport=httpx.MockTransport(reject)) as http:
         client.http = http
-        with pytest.raises(httpx.HTTPStatusError) as caught:
+        with pytest.raises(httpx.HTTPStatusError) as caught, _sending():
             client.private("POST", "/v1/orders", body={"private_request": "not-for-logs"})
     assert caught.value.response.status_code == 403
     assert caught.value.response.text == body
@@ -501,3 +502,25 @@ def test_kalshi_invalid_cost_evidence_does_not_invent_zero_fees(live, fields):
     assert result['filled'] == '4' and 'execution' not in result
     assert broker.available < broker.state().cash
     assert store.events('x:kalshi', kinds=('observation',), observations=('execution_evidence_unavailable',))
+
+
+class GuardedKalshi(FakeKalshi):
+    """A Kalshi fake that applies the real order guard, as the real client does."""
+
+    def create_order(self, order):
+        guard("Kalshi", "POST", "/portfolio/events/orders")
+        return super().create_order(order)
+
+
+def test_broker_is_the_only_way_through_the_order_guard(live):
+    store, _, _ = live
+    kalshi = GuardedKalshi()
+    with pytest.raises(OrderGuardError):
+        kalshi.create_order({"ticker": "T"})
+    assert kalshi.sent == []
+    broker = Broker(store, "x:kalshi", KalshiLive(kalshi))
+    result = broker.submit({"ticker": "KXNBAGAME-26NOV21BOSSAC-BOS", "side": "bid", "count": "4", "price": "0.55",
+                            "time_in_force": "immediate_or_cancel"})
+    assert result["status"] == "filled" and len(kalshi.sent) == 1
+    with pytest.raises(OrderGuardError):  # the permission ends with the broker's call
+        kalshi.create_order({"ticker": "T"})

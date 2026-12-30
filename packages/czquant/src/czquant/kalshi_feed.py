@@ -87,12 +87,12 @@ class LocalBook:
         self.top_yes = self.top_no = 0.0
         self.moved = True
 
-    def snapshot(self, yes, no):
+    def snapshot(self, yes, no, *, received=None):
         self.yes = {p: q for p, q in yes if q > 0}
         self.no = {p: q for p, q in no if q > 0}
         self.top_yes, self.top_no = max(self.yes, default=0.0), max(self.no, default=0.0)
         self.moved = True
-        self.updated = self.snapshot_at = time.time()
+        self.updated = self.snapshot_at = time.time() if received is None else received
 
     def apply_delta(self, side: str, price: float, delta: float):
         levels = self.yes if side == "yes" else self.no
@@ -127,7 +127,8 @@ class OrderBookStore:
     The engine rebuilds the overlay from open trades in the ledger on start.
     """
 
-    def __init__(self, on_update=None, refill_seconds: float = 300.0):
+    def __init__(self, on_update=None, refill_seconds: float = 300.0, *, now=None):
+        self.now = now or time.time
         self.books: dict[str, LocalBook] = defaultdict(LocalBook)
         # ticker -> {(side, price): [qty, gone_since or None]}
         self.consumed: dict[str, dict[tuple[str, float], list]] = defaultdict(dict)
@@ -147,7 +148,7 @@ class OrderBookStore:
         b = self.books[ticker]
         overlay = self.consumed.get(ticker)
         if overlay:
-            now = time.time()
+            now = self.now()
             for key, entry in list(overlay.items()):
                 side, price = key
                 if price in (b.yes if side == "yes" else b.no):
@@ -159,8 +160,8 @@ class OrderBookStore:
         if self.on_update:
             self.on_update(ticker)
 
-    def snapshot(self, ticker, yes, no):
-        self.books[ticker].snapshot(yes, no)
+    def snapshot(self, ticker, yes, no, *, received=None):
+        self.books[ticker].snapshot(yes, no, received=self.now() if received is None else received)
         self._changed(ticker)
 
     def delta(self, ticker, side, price, delta):
@@ -211,14 +212,15 @@ class OrderBookStore:
         books = [b for b in (self.books.get(t) for t in tickers) if b is not None and b.updated]
         if len(books) != len(tickers):
             return float("inf")
-        times = [time.time() if self._live(b) else b.updated for b in books]
+        now = self.now()
+        times = [now if self._live(b) else b.updated for b in books]
         return max(times) - min(times)
 
     def age(self, ticker) -> float:
         b = self.books.get(ticker)
         if not b or not b.updated:
             return float("inf")
-        return 0.0 if self._live(b) else time.time() - b.updated
+        return 0.0 if self._live(b) else self.now() - b.updated
 
 
 class KalshiWSFeed:

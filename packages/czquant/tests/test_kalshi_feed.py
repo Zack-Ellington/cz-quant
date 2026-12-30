@@ -137,3 +137,20 @@ def test_paper_fills_are_subtracted_until_the_level_has_been_gone_a_while(monkey
     store.delta("A", "no", 0.55, 5)
     book = store.book("A")
     assert book is not None and book.best_ask == 0.45
+
+
+def test_a_replay_can_supply_the_clock():
+    now = [1000.0]
+    store = OrderBookStore(refill_seconds=300, now=lambda: now[0])
+    store.snapshot("A", [(0.40, 5)], [(0.55, 5)])
+    now[0] = 1100.0
+    store.snapshot("B", [(0.40, 5)], [(0.55, 5)])
+    assert (store.age("A"), store.age("B"), store.skew(["A", "B"])) == (100, 0, 100)
+    store.consume("A", "ask", 0.45, 5)
+    store.delta("A", "no", 0.55, -5)
+    now[0] = 1399.0
+    store.delta("A", "yes", 0.40, 1)
+    assert store.consumed_qty("A") == 5
+    now[0] = 1400.0
+    store.delta("A", "yes", 0.40, 1)
+    assert store.consumed_qty("A") == 0

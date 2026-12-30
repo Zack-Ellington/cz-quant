@@ -36,7 +36,7 @@ STRICT_MODES = {"standard", "strict", "recommended", "all"}
 STRICT_REPORTS = ("reportUnusedVariable", "reportUnusedImport", "reportUnnecessaryTypeIgnoreComment")
 
 RULES = {
-    "CZ001": "every project is in the CI matrix, and every matrix entry is a project",
+    "CZ001": "projects match the CI matrix, reports have a project, and commands stay out of root scripts/",
     "CZ002": "CI runs the required test steps and the czlint job",
     "CZ003": "a project's basedpyright config may not narrow or weaken checking",
     "CZ004": "every project commits a uv.lock and has a tests/ folder",
@@ -131,6 +131,11 @@ def check_ci(repo: Repo) -> list[Problem]:
     problems: list[Problem] = []
     matrix: list[str] = []
     test_job = None
+    for path in repo.files:
+        if path == "scripts" or path.startswith("scripts/"):
+            problems.append(Problem("CZ001", path, 0, "move the command to its owning component"))
+        if path.startswith("reports/") and path.endswith(".py") and not repo.project_of(path):
+            problems.append(Problem("CZ001", path, 0, "report code must belong to a tested project"))
     for job in jobs.values():
         entries = ((job.get("strategy") or {}).get("matrix") or {}).get("project")
         if entries:

@@ -170,13 +170,20 @@ def summary(rows: list[dict[str, Any]]) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--config", required=True, help="experiment config (its portfolio names the pools)")
+    p.add_argument("--config", required=True, help="experiment config with portfolio ID or archived pool mapping")
     p.add_argument("--csv", help="append one row per finished opportunity here")
     p.add_argument("--since", default="", help="only opportunities recorded after this ISO time")
     p.add_argument("--follow", type=float, help="keep running, checking every N seconds")
     a = p.parse_args(argv)
-    pools = list(load_config(a.config)["portfolio"].values())
+    portfolio = load_config(a.config)["portfolio"]
     db = connect(Path(os.environ["STRATEGY_RUNS_DIR"]) / "accounting.sqlite3")
+    if isinstance(portfolio, dict):
+        pools = list(portfolio.values())
+    else:
+        group = db.execute("SELECT pools FROM reporting_portfolios WHERE id=?", (portfolio,)).fetchone()
+        if group is None:
+            p.error(f"unknown portfolio {portfolio}")
+        pools = json.loads(group[0])
     after = 0
     if a.since:
         found = db.execute("SELECT min(sequence) FROM events WHERE recorded_at >= ?", [a.since]).fetchone()[0]

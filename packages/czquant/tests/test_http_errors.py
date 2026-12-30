@@ -3,6 +3,7 @@
 import httpx
 import pytest
 from czquant.kalshi import Kalshi
+from czquant.order_guard import _sending
 from czquant.polymarket import Polymarket
 from czquant.polymarket_us import PolymarketUS
 
@@ -59,7 +60,7 @@ def test_kalshi_failed_write_is_not_retried(monkeypatch, caplog):
     client.http.close()
     with httpx.Client(transport=httpx.MockTransport(reject)) as http:
         client.http = http
-        with pytest.raises(httpx.HTTPStatusError):
+        with pytest.raises(httpx.HTTPStatusError), _sending():
             client.create_order({"private": "request-body"})
     assert len(requests) == 1
     assert "Unavailable" in caplog.text

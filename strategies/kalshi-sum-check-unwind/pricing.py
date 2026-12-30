@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from czquant.kalshi_feed import Book
 
 # Kalshi fee schedule: fee = round_up_to_cent(coef * multiplier * C * P * (1 - P)).
-TAKER_COEF = 0.07
 MAKER_COEF = 0.0175
 # fee_type values seen on GET /series. Combo maker fees only apply to combo orders,
 # so single-market resting orders on those series are maker-free.
@@ -49,10 +48,6 @@ def walk(levels: list, size: float) -> Fill:
 
 def round_up_cent(x: float) -> float:
     return math.ceil(round(x * 100, 6)) / 100
-
-
-def taker_fee(fee_base: float, fee_type: str, multiplier: float) -> float:
-    return round_up_cent(TAKER_COEF * multiplier * fee_base)
 
 
 def maker_fee(fee_base: float, fee_type: str, multiplier: float) -> float:

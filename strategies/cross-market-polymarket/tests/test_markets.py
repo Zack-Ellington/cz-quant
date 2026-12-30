@@ -8,7 +8,7 @@ import pytest
 from czquant import Store
 from czquant.polymarket import Polymarket
 from find_pairs import candidates, numbers, words
-from markets import Listing, load_markets, resolve
+from preparation.markets import Listing, load_markets, resolve
 from trader import Config, Engine
 
 from experiments import Experiment, Outcome, SelectedPair
@@ -184,7 +184,7 @@ class EnrichPoly(Polymarket):
 
 def test_oddpool_pairs_series_then_markets_within_them():
     from find_pairs import oddpool_candidates
-    from oddpool import Oddpool
+    from preparation.oddpool import Oddpool
     http = FakeHttp()
     found, stats = oddpool_candidates(Oddpool("k", http=http, min_interval=0), ["fed"], 0.5, 0.3, 7,
                                       EnrichKalshi(), EnrichPoly())
@@ -195,15 +195,29 @@ def test_oddpool_pairs_series_then_markets_within_them():
     assert ("https://api.oddpool.com/search/series", {"q": "fed", "status": "active", "limit": 100, "offset": 0}) in http.calls
 
 
+def test_missing_candidate_does_not_hide_valid_pairs(caplog):
+    from find_pairs import enrich
+
+    class MissingMarket(EnrichPoly):
+        def market_by_slug(self, slug):
+            if slug == "missing":
+                raise LookupError("not in the public catalogue")
+            return super().market_by_slug(slug)
+
+    rows = [{"kalshi": "REMOVED", "polymarket": "missing"}, {"kalshi": "FOUND", "polymarket": "available"}]
+    assert enrich(rows, EnrichKalshi(), MissingMarket(), 7) == [rows[1]]
+    assert "Skipping candidate REMOVED" in caplog.text
+
+
 def test_oddpool_needs_a_key(monkeypatch):
-    from oddpool import Oddpool
+    from preparation.oddpool import Oddpool
     monkeypatch.delenv("ODDPOOL_API_KEY", raising=False)
     with pytest.raises(ValueError, match="ODDPOOL_API_KEY"):
         Oddpool.from_env()
 
 
 def test_runtime_does_not_load_preprocessing_listings(engine, monkeypatch):
-    import markets
+    from preparation import markets
     monkeypatch.setattr(markets, "load_markets", lambda *a: pytest.fail("runtime loaded discovery listings"))
     engine.step()
     assert engine.counters["baskets"] == 1

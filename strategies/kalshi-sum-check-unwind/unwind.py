@@ -1,22 +1,13 @@
-"""Sum check that sells back a partial basket. Paper only: nothing here can send an order.
+"""Kalshi sum check with automatic sell-back of excess contracts.
 
-Everything up to execution is the kalshi_sum_check paper trader (../kalshi_sum_check/paper_ws.py).
-When the legs fill unequal quantities, the complete sets (the smallest fill across legs)
-are kept and every contract above that is sold back at once with reduce-only IOC orders:
-  * a YES leg is sold no lower than its entry price minus --unwind-slippage;
-  * a NO leg (bought through a YES ask) is closed by buying YES back no higher than
-    its entry YES price plus --unwind-slippage;
-  * up to --unwind-attempts tries, --unwind-delay seconds apart, each on a fresh book.
-Whatever cannot be sold within that limit stays open and settles like any other lot.
-
-Usage
-  uv run python unwind.py --feed rest
+Paper by default. --live can submit real orders. Use --live --dry-run to record
+order requests on a live pool without sending them.
 """
 
 from __future__ import annotations
 
 import asyncio
-import time
+import contextlib
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -51,24 +42,35 @@ class UnwindEngine(Engine):
     async def reconcile_loop(self):
         """Sell back one-sided legs the per-basket repair never saw: baskets held when the
         trader (re)started, or left open by an error that stopped it mid-basket."""
-        while True:
+        while not self._closing.is_set():
+            if self._outside_window():
+                await self._closing.wait()
+                return
             try:
                 await self.reconcile()
             except Exception:
                 log.exception("RECONCILE failed; next try in %ss", self.cfg.reconcile_every)
-            await asyncio.sleep(self.cfg.reconcile_every)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._closing.wait(), self.cfg.reconcile_every)
+
+    def _held_trades(self):
+        now = self._now()
+        recent = {t for t, at in self._sent_trades.items() if now - at < self.cfg.reconcile_after}
+        return set(self.cfg.hold_trades) | recent
 
     async def reconcile(self):
-        now = time.time()
-        recent = {t for t, at in self._sent_trades.items() if now - at < self.cfg.reconcile_after}
-        return await reconcile_lots(self.broker.state().lots, set(self.cfg.hold_trades) | recent,
+        return await reconcile_lots(self.broker.state().lots, self._held_trades(),
                              slippage=self.cfg.unwind_slippage, held=self._held, submit=self.submit_legs,
                              observe=self.broker.observe, logger=log)
+
+    async def _wait(self, seconds: float):
+        if seconds:
+            await asyncio.sleep(seconds)
 
     async def repair(self, q: Quote, context: dict, orders: list, results: list):
         record = await unwind(orders, results, context, slippage=self.cfg.unwind_slippage,
                               attempts=self.cfg.unwind_attempts, delay=self.cfg.unwind_delay,
-                              held=self._held, submit=self.submit_legs, logger=log)
+                              held=self._held, submit=self.submit_legs, logger=log, wait=self._wait)
         self.broker.observe("basket_unwind", {"context": context, "complete": record["complete"], "legs": record["legs"]})
         log.info("UNWIND %s sold %s of %s", q.event,
                  {t: _count(n) for t, n in record["sold"].items()}, {t: _count(n) for t, n in record["planned"].items()})

@@ -1,14 +1,13 @@
-from czquant.basket import Book, EngineConfig, Limits
-
 import detector
 import sizing
 import strategy
+from czquant.basket import Book, EngineConfig, Limits, quote
 
 INFO = {"tickers": ["A", "B"], "days": 2.0, "fee_mult": 1.0}
 
 
 def books(asks, bids=(0.01, 0.01), depth=100.0):
-    return {t: Book([(b, depth)], [(a, depth)], 0.0) for t, a, b in zip(INFO["tickers"], asks, bids)}
+    return {t: Book([(b, depth)], [(a, depth)], 0.0) for t, a, b in zip(INFO["tickers"], asks, bids, strict=True)}
 
 
 def test_no_gap_no_opportunity():
@@ -35,6 +34,17 @@ def test_size_stays_inside_event_cap_and_order_cap():
     q = sizing.size(opp, Limits(cash=1000, equity=1000, exposure=0, event_exposure=0), EngineConfig(max_apr=None, max_sets=7))
     assert q and q.sets == 7
     assert sizing.size(opp, Limits(cash=1000, equity=1000, exposure=0, event_exposure=200), cfg) is None
+
+
+def test_size_can_clear_the_hurdle_one_set_below_full_depth():
+    opp = detector.detect("E", {**INFO, "days": 30.0}, books((0.12, 0.86), depth=28))
+    assert opp
+    limits = Limits(cash=1000, equity=1000, exposure=0, event_exposure=0)
+    cfg = EngineConfig()
+    full = quote(opp, 28, cfg.risk_free)
+    q = sizing.size(opp, limits, cfg)
+    assert full and full.net == 0.11 and full.excess < 0
+    assert q and q.sets == 27 and q.net == full.net and q.excess > 0
 
 
 def test_size_refuses_below_the_risk_free_hurdle_and_apr_band():

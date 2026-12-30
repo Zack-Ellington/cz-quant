@@ -1,40 +1,6 @@
-"""WebSocket paper trader for the sum check. Paper only: nothing here can send an order.
+"""Kalshi sum check. Paper by default. --live can submit real orders.
 
-Pipeline
-  discovery   every --discover minutes over REST: open mutually exclusive events whose
-              no-winner class is EXHAUSTIVE or UNKNOWN, top of book within --band of $1,
-              plus every event already held. Their legs are subscribed on the feed.
-  feed        Kalshi `orderbook_delta` WebSocket (needs an API key), or REST polling.
-  first check on every book change, inside the feed: can the best prices alone beat $1?
-              Fees and depth only make a basket worse, so this never hides a real gap.
-  evaluate    events that pass wake the evaluator at once: both trades (buy YES on every leg / buy NO on every
-              leg), walked through the books, Kalshi taker fees per leg, sized to
-              maximize profit above the risk-free hurdle.
-  allocate    candidates ranked by APR, highest first, each checked against the limits.
-  execute     streamed: wait until the feed has applied everything Kalshi published up to
-              --confirm seconds after detection (polled: wait --latency and refetch),
-              re-check on those books, then submit each leg through the common broker.
-  settle      every --settle minutes, held events are checked for results over REST.
-
-Constraints on every trade
-  * no-winner class EXHAUSTIVE or UNKNOWN (GAP, NOT_EXHAUSTIVE and RISKY are skipped);
-    events without numeric strikes also need mid prices summing to >= 1 - --unknown-mid-gap
-  * profit after fees >= --min-net
-  * APR inside the band --min-apr .. --max-apr (unset ends are open)
-  * beats the risk-free rate over the time to payout:
-        net > capital * ((1 + rf) ** (days / 365) - 1)
-    i.e. compounded APR to the expected settlement date > rf (default 5%)
-  * per-event and total capital caps, max open events, cash on hand, a per-event cooldown
-  * reserve (R2): --reserve-frac of equity is kept for priority trades, those settling
-    within --reserve-max-days with APR >= --reserve-min-apr. Other trades only use
-    cash beyond what the reserve still needs; nothing is sold to refill it
-  * each leg uses independent IOC simulation; partial baskets remain open
-  * kill switch: a file named KILL in runs/kalshi_sum_check/ws/ halts new trades, and so
-    does a fully filled basket that settles at a loss; partial-fill losses are recorded
-
-Usage
-  uv run python paper_ws.py                      # websocket if a key is set, else REST polling
-  uv run python paper_ws.py --feed rest --duration 1:00
+Use unwind.py for automatic sell-back of excess contracts.
 """
 
 from __future__ import annotations
@@ -55,26 +21,27 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
-from czquant import Broker, Store, gapgate
+from czquant import Broker, Store, basket, gapgate
 from czquant.accounting import active_events
+from czquant.accounts import active_pools
 from czquant.basket import classify as classify_legs
 from czquant.basket import ledger_verdicts, price_str
 from czquant.kalshi import Kalshi
 from czquant.kalshi_feed import KalshiWSFeed, OrderBookStore, parse_book
+from czquant.kalshi_market import window
 from czquant.live import KalshiLive
 from czquant.paper import Paper
 from feeds import RestPollFeed
 from kalshi_client import KalshiClient, load_credentials
-from pricing import taker_fee
 from stream_venue import StreamVenue
 
 GIT = shutil.which("git") or "git"  # absolute path when available (ruff S607)
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-WS_RUNS = os.path.join(os.environ.get("STRATEGY_RUNS_DIR", os.path.join(REPO_ROOT, "runs")), "diagnostics", os.environ.get("CZQUANT_PORTFOLIO", "sum"))
 APPROVALS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "approvals.json")
 MIN_DAYS = 1 / 24
 APR_CAP = 1e6  # keeps the ledger valid JSON for very short holds
@@ -151,6 +118,8 @@ class Config:
     # On the REST feed the legs are re-fetched in one call just before filling.
     max_leg_skew: float = 2.0
     duration_minutes: float | None = None
+    start: float | None = None
+    stop: float | None = None
     # Streamed books: a trade that sweeps several legs reaches us one message at a time, so a
     # gap can be half of someone else's sweep. Before ordering, wait for every message Kalshi
     # stamped up to this long after detection; give up if the feed is further behind than that.
@@ -182,6 +151,16 @@ def reserve_need(equity: float, priority_exposure: float, cfg) -> float:
     settle, because settled cash tops up the reserve before general trades can use it.
     """
     return max(0.0, cfg.reserve_frac * equity - priority_exposure)
+
+
+def settled_no(market: dict) -> bool:
+    """Return whether an omitted outcome has a confirmed zero YES payout."""
+    if market.get("status") not in {"settled", "finalized"} or market.get("result") != "no":
+        return False
+    try:
+        return Decimal(str(market.get("settlement_value_dollars"))) == 0
+    except InvalidOperation:
+        return False
 
 
 def settle_estimate(legs: list, now: float) -> tuple[float | None, str]:
@@ -235,99 +214,33 @@ class Quote:
     apr: float
     legs: list = field(default_factory=list)
 
-
-def _fill(levels, qty):
-    """Per-level fills [(price, take)] for qty contracts, or None if depth is short."""
-    out, left = [], qty
-    for price, avail in levels:
-        if left <= 1e-9:
-            break
-        take = min(avail, left)
-        out.append((price, take))
-        left -= take
-    return out if left <= 1e-9 else None
+    @classmethod
+    def from_basket(cls, q: basket.Quote) -> Quote:
+        """Preserve the sum-check context for a uniform YES or NO basket."""
+        side = "long" if q.opp.legs[0].side == "bid" else "short"
+        legs = [{k: v for k, v in leg.items() if k != "side"} for leg in q.legs]
+        return cls(q.event, side, q.sets, q.cost, q.fees, q.capital, q.payout, q.net, round(q.net + q.fees, 6),
+                   q.opp.days, q.hurdle, q.excess, q.apr, legs)
 
 
-def quote(event, tickers, books, side, sets, fee_type, fee_mult, days, rf) -> Quote | None:
-    n = len(tickers)
-    legs, cost, fees = [], 0.0, 0.0
-    for t, b in zip(tickers, books, strict=True):
-        fills = _fill(b.yes_asks if side == "long" else b.yes_bids, sets)
-        if fills is None:
-            return None
-        fee_base = sum(q * p * (1 - p) for p, q in fills)  # symmetric in YES/NO price
-        fee = taker_fee(fee_base, fee_type, fee_mult)
-        yes_notional = sum(p * q for p, q in fills)
-        leg_cost = yes_notional if side == "long" else sets - yes_notional
-        legs.append({"ticker": t, "qty": sets, "contract": "YES" if side == "long" else "NO",
-                     "vwap": round(leg_cost / sets, 6), "fee": fee, "levels": [[p, q] for p, q in fills]})
-        cost += leg_cost
-        fees += fee
-    payout = sets if side == "long" else (n - 1) * sets
-    capital = cost + fees
-    net = payout - capital
-    hurdle = (1 + rf) ** (days / 365) - 1
-    roi = net / capital if capital > 0 else -1
-    try:
-        apr = math.expm1(math.log1p(roi) * 365 / days) if roi > -1 else -1.0
-    except OverflowError:
-        apr = APR_CAP
-    apr = min(apr, APR_CAP)
-    return Quote(event, side, sets, round(cost, 6), round(fees, 2), round(capital, 6), payout, round(net, 6),
-                 round(net + fees, 6), days, hurdle, round(net - capital * hurdle, 6), apr, legs)
-
-
-def best_quote(event, tickers, books, fee_type, fee_mult, days, rf, max_sets, max_capital, min_net,
+def best_quote(event, tickers, books, fee_mult, days, rf, max_sets, max_capital, min_net,
                min_apr=None, max_apr=None) -> tuple[Quote | None, str]:
-    """Size each side to maximize profit above the hurdle; return the better side."""
+    """Return the highest feasible excess across complete YES and NO sets."""
     best, why = None, "no_edge"
-    for side in ("long", "short"):
-        levels = [b.yes_asks if side == "long" else b.yes_bids for b in books]
-        depth = min(sum(q for _, q in lv) for lv in levels)
-        top = min(math.floor(min(depth, max_sets) + 1e-9), max_sets)
-        if top < 1:
+    for side, payout in (("bid", 1), ("ask", len(tickers) - 1)):
+        legs = [basket.Leg(t, side, b.yes_asks if side == "bid" else b.yes_bids)
+                for t, b in zip(tickers, books, strict=True)]
+        if not all(leg.levels for leg in legs):
             continue
-        # Capital rises with size: binary-search the largest size the limits allow.
-        lo, hi = 0, top
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            q = quote(event, tickers, books, side, mid, fee_type, fee_mult, days, rf)
-            if q and q.capital <= max_capital:
-                lo = mid
-            else:
-                hi = mid - 1
-        if lo < 1:
-            why = "capital_limit"
+        top = sum(leg.levels[0][0] if side == "bid" else 1 - leg.levels[0][0] for leg in legs)
+        if top >= payout:
             continue
-        # Edge only changes where some leg moves to its next price level.
-        cands = {lo}
-        for lv in levels:
-            cum = 0.0
-            for _, q in lv:
-                cum += q
-                if cum >= lo:
-                    break
-                cands.add(math.floor(cum + 1e-9))
-        for s in sorted(c for c in cands if 1 <= c <= lo):
-            q = quote(event, tickers, books, side, s, fee_type, fee_mult, days, rf)
-            if q is None:
-                continue
-            if q.net < min_net:
-                why = why if best else ("below_min_net" if q.gross > 0 else why)
-                continue
-            if q.excess <= 0:
-                why = why if best else "below_risk_free"
-                continue
-            # APR band: sizes outside it are skipped, so a deeper (lower-APR) size can still fit.
-            if min_apr is not None and q.apr < min_apr:
-                why = why if best else "below_min_apr"
-                continue
-            if max_apr is not None and q.apr > max_apr:
-                why = why if best else "above_max_apr"
-                continue
-            if best is None or q.excess > best.excess:
-                best = q
-    return best, ("ok" if best else why)
+        q, why = basket.best_quote(basket.Opportunity(event, legs, payout, days, fee_mult),
+                                  max_sets=max_sets, max_capital=max_capital, min_net=min_net,
+                                  risk_free=rf, min_apr=min_apr, max_apr=max_apr)
+        if q is not None and (best is None or q.excess > best.excess):
+            best = q
+    return (Quote.from_basket(best), "ok") if best is not None else (None, why)
 
 
 # --------------------------------------------------------------------------- settlement
@@ -416,7 +329,7 @@ class TimedPaper(Paper):
 class Diagnostics:
     """Thread-local connections for diagnostics; one economic store for all strategies."""
     def __init__(self, broker):
-        self.root, self.portfolio, self.run = broker.store.root, broker.portfolio, broker.run_id
+        self.root, self.pool_id, self.run = broker.store.root, broker.pool_id, broker.run_id
         self._local = threading.local()
 
     def write(self, event_type, **fields):
@@ -426,7 +339,7 @@ class Diagnostics:
         if store is None:
             store = self._local.store = Store(self.root)
         record = {"kind": event_type, **fields}
-        store.append("observation", record, self.portfolio, self.run)
+        store.append("observation", record, self.pool_id, self.run)
         return record
 
     def close(self):
@@ -436,32 +349,67 @@ class Diagnostics:
             self._local.store = None
 
 
+def select_pool(store: Store, portfolio: str, live: bool) -> str:
+    """Resolve one active, tradable Kalshi pool in an explicitly selected portfolio."""
+    if not isinstance(portfolio, str) or not portfolio.strip():
+        raise ValueError("a portfolio ID is required")
+    group = next((g for g in store.reporting_portfolios() if g["id"] == portfolio), None)
+    if not group or group.get("retired_at"):
+        raise ValueError(f"unknown or retired portfolio {portfolio}; select a portfolio ID, not a pool ID")
+    pools = [p for p in active_pools(store) if p["id"] in group["pools"] and p["venue"] == "kalshi"
+             and not p["metadata"].get("reserve")]
+    if len(pools) != 1:
+        raise ValueError(f"portfolio {portfolio} requires exactly one active non-reserve Kalshi pool")
+    pool = pools[0]
+    mode = "live" if live else "paper"
+    if pool["mode"] != mode:
+        raise ValueError(f"portfolio {portfolio} requires a {mode} pool for this run")
+    if live:
+        sub = pool["metadata"].get("subaccount")
+        exchange = pool["metadata"].get("exchange_index", 0)
+        if type(sub) is not int or not 0 <= sub <= 63 or type(exchange) is not int or exchange != 0:
+            raise ValueError("live unwind requires a mapped Kalshi subaccount on exchange 0")
+    if Path(pool["id"]).name != pool["id"] or pool["id"] in (".", ".."):
+        raise ValueError("expected a pool ID usable as a diagnostics directory name")
+    return pool["id"]
+
+
 class Engine:
     strategy = "kalshi_sum_check"
     config_cls = Config
 
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, *, portfolio: str, approvals: dict[str, list[str]] | None = None):
         self.cfg = cfg
         self.run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
-        self.run_dir = os.path.join(WS_RUNS, self.run_id)
-        os.makedirs(self.run_dir, exist_ok=True)
-        self.account = Store()
-        portfolio = os.environ.get("CZQUANT_PORTFOLIO")
-        if not portfolio:
-            raise ValueError("Set CZQUANT_PORTFOLIO to an explicitly created cash pool")
+        if type(cfg.live) is not bool or type(cfg.dry_run) is not bool:
+            raise ValueError("live and dry_run must be booleans")
         if cfg.dry_run and not cfg.live:
             raise ValueError("dry_run requires live mode")
-        self.venue = StreamVenue(Kalshi(authenticated=False))
-        if cfg.live:
-            # Real taker IOC orders; fills are booked by `czquant monitor account`.
-            adapter = KalshiLive(Kalshi(authenticated=True), dry_run=cfg.dry_run)
-        else:
-            # Orders fill against the streamed books (REST when there is no stream).
-            adapter = TimedPaper(self.venue, latency=cfg.latency)
-        self.broker = Broker(self.account, portfolio, adapter, self.run_id)
-        if self.broker.mode != ("live" if cfg.live else "paper"):
-            raise ValueError(f"pool {portfolio} is a {self.broker.mode} pool; "
-                             f"{'--live needs a live pool' if cfg.live else 'paper runs need a paper pool'}")
+        self.account = Store.open_existing()
+        try:
+            with self.account.transaction():
+                pool_id = select_pool(self.account, portfolio, cfg.live)
+                self.venue = StreamVenue(Kalshi(authenticated=False))
+                if cfg.live:
+                    api = Kalshi(authenticated=not cfg.dry_run)
+                    if not cfg.dry_run and not api.key_id:
+                        raise ValueError("live execution requires Kalshi credentials")
+                    adapter = KalshiLive(api, dry_run=cfg.dry_run)
+                else:
+                    adapter = TimedPaper(self.venue, latency=cfg.latency)
+                self.broker = Broker(self.account, pool_id, adapter, self.run_id, venue="kalshi")
+                self.diagnostics = self.account.root / "diagnostics" / pool_id
+                self.run_dir = self.diagnostics / self.run_id
+                self.run_dir.mkdir(parents=True)
+                revision = subprocess.check_output([GIT, "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+                cfg.bankroll = float(self.broker.state().contributed)
+                self.approvals = load_approvals() if approvals is None else {k: set(v) for k, v in approvals.items()}
+                self.run_config = {**asdict(cfg), "portfolio": portfolio, "pool_id": pool_id,
+                                   "approvals": {k: sorted(v) for k, v in self.approvals.items()}}
+                self.broker.start(self.strategy, revision, self.run_config)
+        except Exception:
+            self.account.close()
+            raise
         self.ledger = Diagnostics(self.broker)
         # Basket legs are submitted concurrently, each thread with its own store
         # connection (SQLite connections can't cross threads); writes still serialize
@@ -472,13 +420,14 @@ class Engine:
         # between baskets, so a trade never waits to replay earlier ones.
         self._recorder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recorder")
         self._status_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="status")
-        revision = subprocess.check_output([GIT, "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
-        self.broker.start(self.strategy, revision, asdict(cfg))
         self.store = self.venue.store = OrderBookStore(on_update=self._on_book, refill_seconds=cfg.refill_seconds)
-        self.approvals = load_approvals()
         self.discover_client = KalshiClient(max_rps=5)
         self.settle_client = KalshiClient(max_rps=2)
         self.fill_client = KalshiClient(max_rps=5)
+        self._init_state(cfg)
+
+    def _init_state(self, cfg: Config):
+        self._closing = asyncio.Event()
         self.universe: dict[str, dict] = {}
         self.ticker_event: dict[str, str] = {}
         self.dirty: set[str] = set()
@@ -524,7 +473,7 @@ class Engine:
             position["legs"].append({"ticker": lot["market"], "quantity": float(lot["quantity"])})
         # Only the observation kinds read below: heartbeats and other diagnostics grow
         # without bound and used to be reloaded on every heartbeat and every basket.
-        events = active_events(self.account.events(self.broker.portfolio, kinds=("transaction", "observation", "correction"),
+        events = active_events(self.account.events(self.broker.pool_id, kinds=("transaction", "observation", "correction"),
                                                    observations=("halt", "halt_cleared", "basket_settled")))
         # Halts and settled-trade verdicts: czquant.basket.ledger_verdicts, shared with every
         # strategy built from strategies/_template.
@@ -625,25 +574,29 @@ class Engine:
 
     def _discover_sync(self):
         series = self.venue.series = self.discover_client.all_series()
+        return self._select_events(self.discover_client.iter_open_events(), series)
+
+    def _now(self) -> float:
+        return time.time()
+
+    def _select_events(self, events, series):
         held = self.open_events()
         uni, counts = {}, {}
-        for ev in self.discover_client.iter_open_events():
-            if not ev.get("mutually_exclusive"):
-                continue
-            legs = [m for m in ev.get("markets") or [] if m.get("status") == "active"]
-            if len(legs) < 2:
-                continue
-            cls, why = classify(ev)
-            counts[cls] = counts.get(cls, 0) + 1
+        for ev in events:
             tk = ev["event_ticker"]
+            members = ev.get("markets") or []
+            legs = [m for m in members if m.get("status") == "active"]
+            basket = (ev.get("mutually_exclusive") and len(legs) >= 2
+                      and all(m.get("status") == "active" or settled_no(m) for m in members))
+            if not basket and tk not in held:
+                continue
+            now = self._now()
+            cls, why = classify(ev, datetime.fromtimestamp(now, UTC))
+            counts[cls] = counts.get(cls, 0) + 1
             approved = tk in self.approvals["events"] or ev.get("series_ticker") in self.approvals["series"]
             needs_approval = cls == UNKNOWN and why == CANDIDATE_REASON and self.cfg.require_candidate_approval
             excluded = bool(self.cfg.exclude_series) and re.search(self.cfg.exclude_series, ev.get("series_ticker") or "")
-            eligible = cls in self.cfg.classes and (approved or not needs_approval) and not excluded
-            if tk in held and not eligible and tk not in self._warned_reclass:
-                self._warned_reclass.add(tk)
-                self.ledger.write("warning", event=tk, kind="held_event_ineligible", cls=cls,
-                                  detail=f"Held position is no longer eligible: {cls} ({why}). It is kept to settlement.")
+            eligible = basket and cls in self.cfg.classes and (approved or not needs_approval) and not excluded
             if tk not in held:
                 if not eligible:
                     continue
@@ -652,19 +605,24 @@ class Engine:
                 sum_ask = sum(a for a in asks if a is not None) if all(a is not None and a > 0 for a in asks) else math.inf
                 if not (sum_ask <= 1 + self.cfg.band or sum(bids) >= 1 - self.cfg.band):
                     continue
-            settle_ts, settle_source = settle_estimate(legs, time.time())
-            if settle_ts is None:
+            settle_ts, settle_source = settle_estimate(legs, now)
+            if settle_ts is None or (self.cfg.max_days and (settle_ts - now) / 86400 > self.cfg.max_days):
+                eligible = False
+            if not eligible:
                 if tk not in held:
-                    continue  # payout date unknown: can't hold it to a hurdle
-                settle_ts = time.time() + 86400  # held: keep tracking, assume a day
-            days = (settle_ts - time.time()) / 86400
-            if self.cfg.max_days and days > self.cfg.max_days and tk not in held:
-                continue
+                    continue
+                if tk not in self._warned_reclass:
+                    self._warned_reclass.add(tk)
+                    self.ledger.write("warning", event=tk, kind="held_event_ineligible", cls=cls,
+                                      detail="Entry requirements failed. Monitoring existing exposure only.")
+            else:
+                self._warned_reclass.discard(tk)
             s = series.get(ev.get("series_ticker"), {})
             uni[tk] = {"title": ev.get("title"), "series": ev.get("series_ticker"), "category": ev.get("category"),
+                       "eligible": bool(eligible),
                        "class": cls, "class_reason": why, "settle_ts": settle_ts, "settle_source": settle_source,
                        "numeric": why.startswith("numeric"),
-                       "fee_type": s.get("fee_type", "quadratic"), "fee_mult": float(s.get("fee_multiplier", 1)),
+                       "fee_mult": float(s.get("fee_multiplier", 1)),
                        "tickers": [m["ticker"] for m in legs],
                        "outcomes": {m["ticker"]: m.get("yes_sub_title") or m.get("title") for m in legs}}
         return uni, counts
@@ -702,10 +660,22 @@ class Engine:
             cap = min(cap, self.cash - self.reserved_cash())
         return cap
 
-    def evaluate(self, event, max_capital=None) -> tuple[Quote | None, str]:
+    def _entry_block(self, event: str, quote: Quote | None = None) -> str | None:
         u = self.universe.get(event)
         if not u:
-            return None, "not_in_universe"
+            return "not_in_universe"
+        if u.get("eligible") is not True:
+            return "held_event_ineligible"
+        if u["settle_ts"] <= self._now():
+            return "settle_time_passed"
+        if quote and sorted(leg["ticker"] for leg in quote.legs) != sorted(u["tickers"]):
+            return "membership_changed"
+        return None
+
+    def evaluate(self, event, max_capital=None) -> tuple[Quote | None, str]:
+        if reason := self._entry_block(event):
+            return None, reason
+        u = self.universe[event]
         books = [self.store.book(t) for t in u["tickers"]]
         if any(b is None for b in books):
             return None, "no_book"
@@ -716,14 +686,12 @@ class Engine:
             mid = sum(((b.best_bid or 0.0) + (b.best_ask if b.best_ask is not None else 1.0)) / 2 for b in books)
             if mid < 1 - self.cfg.unknown_mid_gap:
                 return None, "likely_non_exhaustive"
-        if u["settle_ts"] <= time.time():
-            # Passed since the last discovery: wait for the next one to re-estimate.
-            return None, "settle_time_passed"
-        days = max((u["settle_ts"] - time.time()) / 86400, MIN_DAYS)
+        now = self._now()
+        days = max((u["settle_ts"] - now) / 86400, MIN_DAYS)
         self.counters["evaluations"] += 1
 
         def run(cap):
-            return best_quote(event, u["tickers"], books, u["fee_type"], u["fee_mult"], days,
+            return best_quote(event, u["tickers"], books, u["fee_mult"], days,
                               self.cfg.risk_free, self.cfg.max_sets, max(cap, 0.0), self.cfg.min_net,
                               self.cfg.min_apr, self.cfg.max_apr)
 
@@ -738,17 +706,22 @@ class Engine:
 
     async def allocate_loop(self):
         checked_kill = 0.0
-        while True:
+        while not self._closing.is_set():
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), self.cfg.watchdog_seconds)
             self.wake.clear()
+            if self._closing.is_set():
+                return
             started = time.monotonic()
             if started - checked_kill >= self.cfg.watchdog_seconds:
                 checked_kill = started
-                if await asyncio.to_thread(os.path.exists, os.path.join(WS_RUNS, "KILL")):
+                if await asyncio.to_thread((self.diagnostics / "KILL").exists):
                     self.halt("kill switch file present")
             await self._allocate()
             await asyncio.sleep(max(0.0, self.cfg.min_scan_seconds - (time.monotonic() - started)))
+
+    def _ranked(self) -> list[Quote]:
+        return sorted(self.opps.values(), key=lambda q: (-q.apr, q.event))
 
     async def _allocate(self):
         """Evaluate every changed event, then trade what is allowed, best APR first."""
@@ -773,7 +746,7 @@ class Engine:
                 self._opp_gone(ev, why)
             await asyncio.sleep(0)  # let the feed apply waiting messages between evaluations
         if not self.halted:
-            for q in sorted(self.opps.values(), key=lambda q: q.apr, reverse=True):  # highest APR first
+            for q in self._ranked():
                 block = self._risk_block(q.event) or self._gate(q)
                 if block == "too_young":
                     continue  # woken when it is old enough; not a reject
@@ -786,21 +759,25 @@ class Engine:
             self._log_opp(q)
 
     def _gate(self, q: Quote) -> str | None:
-        """Age, freshness and survival checks shared with other strategies (czquant.gapgate)."""
-        c = self.cfg
         ep = self.episodes.get(q.event)
         age = time.monotonic() - ep["start"] if ep else 0.0
         streamed = self.feed is not None and self.feed.mode != "rest_poll"
         lag = time.time() - self.store.exchange_ts if streamed else None
-        p, n = self.survival.p(gapgate.series_of(q.event))
-        why, wait = gapgate.check(gapgate.GateConfig(c.min_gap_age, c.max_feed_lag, c.min_survival, c.miss_loss_frac),
-                                  age, lag, q.net, q.capital, p)
+        why, wait = self._entry_check(q, age, lag)
         if why == "too_young" and q.event not in self._age_wakes:
             self._age_wakes.add(q.event)
             asyncio.get_running_loop().call_later(wait + 0.001, self._age_reached, q.event)
+        return why
+
+    def _entry_check(self, q: Quote, age: float, lag: float | None):
+        c = self.cfg
+        ep = self.episodes.get(q.event)
+        p, n = self.survival.p(gapgate.series_of(q.event))
+        why, wait = gapgate.check(gapgate.GateConfig(c.min_gap_age, c.max_feed_lag, c.min_survival, c.miss_loss_frac),
+                                  age, lag, q.net, q.capital, p)
         if why is None and ep is not None:
             ep["gate"] = {"age_ms": round(age * 1000, 1), "p": None if p is None else round(p, 3), "n": n}
-        return why
+        return why, wait
 
     def _age_reached(self, event):
         self._age_wakes.discard(event)
@@ -840,12 +817,16 @@ class Engine:
 
     def _risk_block(self, event):
         c = self.cfg
-        if time.time() < self.cooldown_until.get(event, 0):
+        if self._outside_window():
+            return "outside_window"
+        if reason := self._entry_block(event):
+            return reason
+        if self._now() < self.cooldown_until.get(event, 0):
             return "cooldown"
         if event not in self.open_events() and len(self.open_events()) >= c.max_open_events:
             return "max_open_events"
         u = self.universe.get(event) or {}
-        could_be_priority = (u.get("settle_ts", 0) - time.time()) / 86400 <= c.reserve_max_days
+        could_be_priority = (u.get("settle_ts", 0) - self._now()) / 86400 <= c.reserve_max_days
         if self.limits(event, priority=could_be_priority) < 1.0:
             if self.cash < 1.0:
                 return "no_cash"
@@ -893,6 +874,10 @@ class Engine:
             # are already current, and the paper venue adds `latency` to every order itself,
             # so waiting here as well would charge the delay twice.
             await asyncio.sleep(self.cfg.latency)
+        if reason := self._entry_block(q.event, q):
+            self.opps.pop(q.event, None)
+            self._reject(q.event, reason)
+            return
         tickers = self.universe[q.event]["tickers"]
         if self.feed.mode == "rest_poll":
             # The sweep's books can be ~10 s old and read at different moments; fetch
@@ -922,11 +907,29 @@ class Engine:
             if not streamed or self.evaluate(q.event, max_capital=self.cfg.bankroll * self.cfg.max_event_frac)[0]:
                 self.cooldown_until[q.event] = time.time() + self.cfg.cooldown
             return
+        block = self._gate(r)
+        if block:
+            self._reject(r.event, block, apr=r.apr, sets=r.sets, net=r.net, capital=r.capital, timing_ms=timing)
+            return
         await self.send_basket(r, timing, detected)
+
+    def _outside_window(self) -> bool:
+        return (self._closing.is_set()
+                or (self.cfg.start is not None and self._now() < self.cfg.start)
+                or (self.cfg.stop is not None and self._now() >= self.cfg.stop))
 
     async def send_basket(self, r: Quote, timing: dict, detected: float) -> dict:
         """Send a re-checked basket, classify its legs, repair uneven fills (czquant.basket
         steps). Returns {"trade_id", "outcomes"} or {"trade_id", "refused"}."""
+        reason = "outside_window" if self._outside_window() else self._entry_block(r.event, r)
+        if reason:
+            self._reject(r.event, reason)
+            return {"refused": {"reason": reason}}
+        context, orders = self._basket(r)
+        trade_id = context["trade_id"]
+        return await self._dispatch(r, timing, detected, trade_id, context, orders)
+
+    def _basket(self, r: Quote) -> tuple[dict, list]:
         u = self.universe[r.event]
         trade_id = uuid.uuid4().hex[:12]
         context = {"trade_id": trade_id, "event": r.event, "title": u["title"],
@@ -943,6 +946,9 @@ class Engine:
             orders.append({"client_order_id": str(uuid.uuid4()), "ticker": leg["ticker"], "side": "bid" if r.side == "long" else "ask",
                 "count": str(r.sets), "price": price_str(limit),
                 "time_in_force": "immediate_or_cancel", "self_trade_prevention_type": "taker_at_cross"})
+        return context, orders
+
+    async def _dispatch(self, r, timing, detected, trade_id, context, orders):
         # All legs at once, off the event loop: each leg's book is read at nearly the same
         # moment (sequential legs drifted ~0.4 s apart each) and the feed keeps running.
         loop = asyncio.get_running_loop()
@@ -954,13 +960,10 @@ class Engine:
         # its own start, so the write costs time only if it takes longer than that.
         status = (loop.run_in_executor(self._status_pool, self.venue.prefetch, [o["ticker"] for o in orders])
                   if not self.cfg.live else None)  # paper fills check market status; live orders hit the venue
-        if self.cfg.live:
-            # Live pools record each order's intent as it is submitted (Broker.submit);
-            # recording a whole basket at once is a paper-ledger feature.
-            recorded: Future = Future()
-            recorded.set_result((orders, None))
-        else:
-            recorded = self._recorder.submit(self._record_legs, orders, context)
+        # Live pools record each order's intent as it is submitted (Broker.submit), so the
+        # whole basket is first checked against the pool's cash: a leg refused after the
+        # others filled leaves a one-sided basket to sell back at a loss.
+        recorded: Future = self._recorder.submit(self._check_legs if self.cfg.live else self._record_legs, orders, context)
         recorded.add_done_callback(lambda _: timing.__setitem__("recorded", round((time.time() - detected) * 1000, 1)))
         self._sent_trades[trade_id] = time.time()  # left to its own repair for a while
         results = await asyncio.gather(*(loop.run_in_executor(self._leg_pool, self._send_leg, order, legs_at, recorded, context)
@@ -1007,7 +1010,7 @@ class Engine:
     def _leg_broker(self) -> Broker:
         broker = getattr(self._leg_local, "broker", None)
         if broker is None:
-            broker = Broker(Store(self.account.root), self.broker.portfolio, self.broker.adapter, self.run_id)
+            broker = Broker(Store(self.account.root), self.broker.pool_id, self.broker.adapter, self.run_id)
             self._leg_local.broker = broker
         return broker
 
@@ -1023,6 +1026,9 @@ class Engine:
 
     def _record_legs(self, orders, context):
         return self._leg_broker().record_basket(orders, context)
+
+    def _check_legs(self, orders, context):
+        return orders, self._leg_broker().check_basket(orders)
 
     def _send_leg(self, order, legs_at: dict, recorded: Future | None = None, context: dict | None = None):
         """Send one leg once its basket is recorded. Its order arrives `latency` after this
@@ -1099,19 +1105,24 @@ class Engine:
         self.feed = KalshiWSFeed(self.store, load_credentials()) if use_ws else RestPollFeed(self.store, KalshiClient(max_rps=8))
         with open(os.path.join(self.run_dir, "run.json"), "w", encoding="utf-8") as f:  # noqa: ASYNC230 -- once, at startup
             json.dump({"run_id": self.run_id, "started": datetime.now(UTC).isoformat(),
-                       "feed": self.feed.mode, "config": asdict(c), "paper": True}, f, indent=2)
-        self.ledger.write("run_start", feed=self.feed.mode, config=asdict(c), cash=self.cash,
+                       "feed": self.feed.mode, "config": self.run_config, "paper": not c.live}, f, indent=2)
+        self.ledger.write("run_start", feed=self.feed.mode, config=self.run_config, cash=self.cash,
                           resumed_positions=len(self.positions), realized=self.realized)
         self._resume()
         await asyncio.to_thread(self._warm_legs)
-        tasks = [asyncio.create_task(t) for t in (self.feed.run(), self.discover_loop(), self.allocate_loop(),
-                                                    self.settle_loop(), self.heartbeat_loop(), *self._extra_tasks())]
+        orders = [asyncio.create_task(t) for t in (self.allocate_loop(), *self._extra_tasks())]
+        tasks = [*orders, *(asyncio.create_task(t) for t in (self.feed.run(), self.discover_loop(),
+                                                             self.settle_loop(), self.heartbeat_loop()))]
         try:
-            if c.duration_minutes:
-                done, _ = await asyncio.wait(tasks, timeout=c.duration_minutes * 60, return_when=asyncio.FIRST_COMPLETED)
+            if c.stop is not None or c.duration_minutes:
+                timeout = max(0.0, c.stop - self._now()) if c.stop is not None else (c.duration_minutes or 0) * 60
+                done, _ = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     task.result()
                     raise RuntimeError("strategy task stopped unexpectedly")
+                self._closing.set()
+                self.wake.set()
+                await asyncio.gather(*orders)
             else:
                 await asyncio.gather(*tasks)
         finally:
@@ -1123,6 +1134,7 @@ class Engine:
             self.ledger.close()
             self._leg_pool.shutdown(wait=True)
             self._recorder.shutdown(wait=True)
+            self._status_pool.shutdown(wait=True)
 
 
 def _duration(s):
@@ -1130,18 +1142,62 @@ def _duration(s):
     return int(h) * 60 + int(m)
 
 
+def run_service(engine_cls, cfg: Config, portfolio: str, approvals: dict[str, list[str]] | None = None) -> Path:
+    """Start a configured service in its market window and return the persistent ledger root."""
+    if not isinstance(portfolio, str) or not portfolio.strip():
+        raise ValueError("specify --portfolio or broker.portfolio")
+    if cfg.feed not in ("auto", "ws", "rest"):
+        raise ValueError("market.feed must be auto, ws or rest")
+    if not isinstance(cfg.exclude_series, str) or type(cfg.require_candidate_approval) is not bool:
+        raise ValueError("expected a series regex and a boolean require_candidate_approval")
+    try:
+        re.compile(cfg.exclude_series)
+    except re.error as exc:
+        raise ValueError("invalid exclude_series pattern") from exc
+    for key, value in asdict(cfg).items():
+        if key in {"feed", "live", "dry_run", "start", "stop", "classes", "require_candidate_approval",
+                   "exclude_series", "survival_table", "hold_trades"}:
+            continue
+        if key in {"min_apr", "max_apr", "max_days", "duration_minutes"} and value is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{key} must be a finite nonnegative number")
+        if key in {"max_sets", "max_open_events", "unwind_attempts"} and (type(value) is not int or value < 1):
+            raise ValueError(f"{key} requires a positive integer")
+        if key in {"max_event_frac", "max_total_frac", "reserve_frac", "min_survival", "miss_loss_frac", "unwind_slippage"} and value > 1:
+            raise ValueError(f"{key} exceeds one")
+        if key in {"discover_minutes", "settle_minutes", "heartbeat_seconds", "watchdog_seconds", "duration_minutes"} and not value:
+            raise ValueError(f"{key} must be positive")
+    if cfg.start is not None:
+        time.sleep(max(0.0, cfg.start - time.time()))
+    if cfg.stop is not None and time.time() >= cfg.stop:
+        raise ValueError("--stop must be in the future")
+    eng = engine_cls(cfg, portfolio=portfolio, approvals=approvals)
+    try:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+                            handlers=[logging.StreamHandler(), logging.FileHandler(eng.run_dir / "run.log")])
+        if cfg.live:
+            log.warning("LIVE%s portfolio %s, pool %s", " DRY RUN" if cfg.dry_run else "", portfolio, eng.broker.pool_id)
+        with contextlib.suppress(KeyboardInterrupt):
+            asyncio.run(eng.run())
+        return eng.account.root
+    finally:
+        eng.account.close()
+
+
 def main(argv=None, engine_cls=None, add_arguments=None):
     """Parse flags and run. Variants pass their Engine subclass and a hook for their own flags."""
     engine_cls = engine_cls or Engine
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    pre = argparse.ArgumentParser(add_help=False)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     pre.add_argument("--preset", choices=["low", "high"], default="low")
     preset, _ = pre.parse_known_args(argv)
     with open(os.path.join(os.path.dirname(__file__), "presets", preset.preset + ".json")) as f:
         d = engine_cls.config_cls(**json.load(f))
     p.add_argument("--preset", choices=["low", "high"], default=preset.preset)
     p.add_argument("--feed", choices=["auto", "ws", "rest"], default=d.feed)
-    p.add_argument("--bankroll", type=float, default=d.bankroll, help="paper capital in dollars (default 1000)")
+    p.add_argument("--portfolio", default=os.environ.get("CZQUANT_PORTFOLIO"), help="existing portfolio ID (or CZQUANT_PORTFOLIO)")
+    p.add_argument("--check-portfolio", action="store_true", help="verify portfolio selection without starting or authenticating")
     p.add_argument("--max-event-frac", type=float, default=d.max_event_frac, help="cap per event, share of bankroll (0.20)")
     p.add_argument("--max-total-frac", type=float, default=d.max_total_frac, help="cap on all open trades (1.0)")
     p.add_argument("--max-open-events", type=int, default=d.max_open_events)
@@ -1191,24 +1247,29 @@ def main(argv=None, engine_cls=None, add_arguments=None):
     p.add_argument("--discover", type=float, default=d.discover_minutes, help="minutes between universe refreshes (10)")
     p.add_argument("--settle", type=float, default=d.settle_minutes, help="minutes between settlement checks (5)")
     p.add_argument("--duration", type=_duration, default=None, help="run for H:MM, then stop")
+    p.add_argument("--start", help="earliest service start (ISO 8601 with UTC offset)")
+    p.add_argument("--stop", help="exclusive cutoff for new baskets (ISO 8601 with UTC offset)")
     if add_arguments:
         add_arguments(p, d)
     a = p.parse_args(argv)
-    extra = {f: getattr(a, f) for f in engine_cls.config_cls.__dataclass_fields__
-             if f not in Config.__dataclass_fields__ and hasattr(a, f)}
-    cfg = engine_cls.config_cls(feed=a.feed, bankroll=a.bankroll, max_event_frac=a.max_event_frac, max_total_frac=a.max_total_frac,
-                 max_open_events=a.max_open_events, max_sets=a.max_sets, risk_free=a.risk_free, min_net=a.min_net,
-                 min_apr=a.min_apr, max_apr=a.max_apr,
-                 latency=a.latency, cooldown=a.cooldown, miss_cooldown=a.miss_cooldown, exclude_series=a.exclude_series, live=a.live, dry_run=a.dry_run, min_gap_age=a.min_gap_age, max_feed_lag=a.max_feed_lag, survival_table=a.survival_table, min_survival=a.min_survival, miss_loss_frac=a.miss_loss_frac, band=a.band, max_days=a.max_days, unknown_mid_gap=a.unknown_mid_gap,
-                 refill_seconds=a.refill_seconds, reserve_frac=a.reserve_frac, max_leg_skew=a.max_leg_skew,
-                 reserve_max_days=a.reserve_max_days, reserve_min_apr=a.reserve_min_apr, require_candidate_approval=not a.allow_unapproved_candidates,
-                 stale_seconds=a.stale_seconds, discover_minutes=a.discover, settle_minutes=a.settle,
-                 duration_minutes=a.duration, confirm_seconds=a.confirm, **extra)
-    eng = engine_cls(cfg)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-                        handlers=[logging.StreamHandler(), logging.FileHandler(os.path.join(eng.run_dir, "run.log"))])
-    with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(eng.run())
+    try:
+        start, stop = window(a.start, a.stop)
+    except ValueError as exc:
+        p.error(str(exc))
+    if stop is not None and a.duration is not None:
+        p.error("--stop and --duration cannot be combined")
+    settings = {k: v for k, v in vars(a).items() if k in engine_cls.config_cls.__dataclass_fields__}
+    settings.update(require_candidate_approval=not a.allow_unapproved_candidates, discover_minutes=a.discover,
+                    settle_minutes=a.settle, duration_minutes=a.duration, start=start, stop=stop, confirm_seconds=a.confirm)
+    cfg = engine_cls.config_cls(**settings)
+    try:
+        if a.check_portfolio:
+            with contextlib.closing(Store.open_existing()) as store:
+                print(select_pool(store, a.portfolio, cfg.live))
+        else:
+            run_service(engine_cls, cfg, a.portfolio)
+    except (ValueError, OSError, KeyError) as exc:
+        p.error(str(exc))
 
 
 if __name__ == "__main__":

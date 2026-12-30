@@ -10,7 +10,7 @@ uv run --project tools/czlint czlint --rules  # list the rules
 
 | Rule | Checks |
 |---|---|
-| CZ001 | Every project (a folder with a `pyproject.toml`) is in the CI matrix, and every matrix entry is a project. |
+| CZ001 | Projects with a `pyproject.toml` match the CI matrix. Python reports belong to a project. Commands stay with their owners outside root `scripts/`. |
 | CZ002 | CI runs `uv sync --locked`, `pytest` and `basedpyright` per project and a czlint job, on pull requests, without `continue-on-error`. |
 | CZ003 | A project's `[tool.basedpyright]` exists and doesn't narrow `include`, point `include`/`extraPaths` outside the project, exclude more than tests/.venv/build/dist, drop below `basic`, or switch a `report*` check off. |
 | CZ004 | Every project commits a `uv.lock` and has a `tests/` folder. |

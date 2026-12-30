@@ -25,12 +25,13 @@ the same for every strategy:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -180,6 +181,14 @@ def depth_sets(opp: Opportunity) -> int:
     return math.floor(min(sum(q for _, q in leg.levels) for leg in opp.legs) + 1e-9)
 
 
+def _annual_return(net: float, capital: float, days: float) -> float:
+    roi = net / capital if capital > 0 else -1
+    try:
+        return min(math.expm1(math.log1p(roi) * 365 / days), APR_CAP) if roi > -1 else -1.0
+    except OverflowError:
+        return APR_CAP
+
+
 def quote(opp: Opportunity, sets: int, risk_free: float) -> Quote | None:
     """Price `sets` complete sets through the books, with Kalshi taker fees per leg."""
     if sets < 1:
@@ -198,16 +207,69 @@ def quote(opp: Opportunity, sets: int, risk_free: float) -> Quote | None:
         fees += fee
     days = max(opp.days, MIN_DAYS)
     payout = opp.payout_per_set * sets
-    capital = cost + fees
-    net = payout - capital
+    capital = round(cost + fees, 6)
+    net = round(payout - capital, 6)
     hurdle = (1 + risk_free) ** (days / 365) - 1
-    roi = net / capital if capital > 0 else -1
-    try:
-        apr = math.expm1(math.log1p(roi) * 365 / days) if roi > -1 else -1.0
-    except OverflowError:
-        apr = APR_CAP
-    return Quote(opp, sets, round(cost, 6), round(fees, 2), round(capital, 6), payout, round(net, 6),
-                 min(apr, APR_CAP), hurdle, round(net - capital * hurdle, 6), legs)
+    return Quote(opp, sets, round(cost, 6), round(fees, 2), capital, payout, net,
+                 _annual_return(net, capital, days), hurdle, round(net - capital * hurdle, 6), legs)
+
+
+def _leg_totals(leg: Leg, multiplier: float) -> Iterator[tuple[float, float]]:
+    """Yield cumulative cost and rounded fee at each whole contract in book order."""
+    depth = notional = fee_base = 0.0
+    sets = 1
+    for price, quantity in leg.levels:
+        while sets <= depth + quantity + 1e-9:
+            take = min(sets - depth, quantity)
+            yes = notional + take * price
+            fee = taker_fee(fee_base + take * price * (1 - price), multiplier)
+            yield (yes if leg.side == "bid" else sets - yes), fee
+            sets += 1
+        depth += quantity
+        notional += quantity * price
+        fee_base += quantity * price * (1 - price)
+
+
+def best_quote(opp: Opportunity, *, max_sets: int, max_capital: float, min_net: float,
+               risk_free: float, min_apr: float | None, max_apr: float | None) -> tuple[Quote | None, str]:
+    """Maximize excess over the holding-period hurdle among feasible whole sets, preferring smaller ties."""
+    days = max(opp.days, MIN_DAYS)
+    hurdle = (1 + risk_free) ** (days / 365) - 1
+    totals = [_leg_totals(leg, opp.fee_mult) for leg in opp.legs]
+    best_size, best_excess, why = 0, 0.0, "no_edge"
+    for size, legs in enumerate(zip(*totals, strict=False), 1):
+        if size > max_sets:
+            break
+        cost = fees = 0.0
+        for paid, fee in legs:
+            cost += paid
+            fees += fee
+        capital = round(cost + fees, 6)
+        if capital > max_capital:
+            if size == 1:
+                why = "capital_limit"
+            break
+        payout = opp.payout_per_set * size
+        net = round(payout - capital, 6)
+        if net < min_net:
+            if payout > cost:
+                why = "below_min_net"
+            continue
+        excess = round(net - capital * hurdle, 6)
+        if excess <= best_excess:
+            why = "below_risk_free"
+            continue
+        apr = _annual_return(net, capital, days)
+        if min_apr is not None and apr < min_apr:
+            why = "below_min_apr"
+            continue
+        if max_apr is not None and apr > max_apr:
+            why = "above_max_apr"
+            continue
+        best_size, best_excess = size, excess
+    if not best_size:
+        return None, why
+    return quote(opp, best_size, risk_free), "ok"
 
 
 # --------------------------------------------------------------------------- repair helpers
@@ -350,11 +412,11 @@ Submit = Callable[[list, dict], Any]  # async (orders, context) -> results in or
 
 
 async def unwind(orders: list, results: list, context: dict, *, slippage: float, attempts: int, delay: float,
-                 held: Callable[[dict], Decimal], submit: Submit, logger: logging.Logger = log) -> dict:
+                 held: Callable[[dict], Decimal], submit: Submit, logger: logging.Logger = log,
+                 wait: Callable[[float], Awaitable[None]] = asyncio.sleep) -> dict:
     """Sell every leg back to the smallest fill: up to `attempts` tries, `delay` seconds apart
     (an async sleep: the event loop keeps running). Never asks for more than is held.
     Returns the `basket_unwind` record's fields plus `planned` and `sold` per ticker."""
-    import asyncio
     legs = {o["ticker"]: o for o in unwind_orders(orders, results, slippage)}
     planned = {t: Decimal(o["count"]) for t, o in legs.items()}
     sold = dict.fromkeys(planned, Decimal(0))
@@ -369,8 +431,7 @@ async def unwind(orders: list, results: list, context: dict, *, slippage: float,
                 pending.append({**order, "count": count_str(n), "client_order_id": str(uuid.uuid4())})
         if not pending:
             break
-        if attempt:
-            await asyncio.sleep(delay)
+        await wait(delay if attempt else 0)
         # One refused leg must neither stop the trader nor hide what the others sold.
         outcomes = await asyncio.gather(
             *(submit([o], {**context, "repair": "unwind", "attempt": attempt + 1}) for o in pending),

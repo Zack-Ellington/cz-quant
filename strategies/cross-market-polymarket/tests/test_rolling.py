@@ -122,6 +122,8 @@ def test_a_run_length_ends_the_window_run_on_time_and_starts_no_new_window(tmp_p
 
     class FakeEngine:
         def __init__(self, cfg):
+            assert cfg.portfolio_id == "btc-group"
+            assert cfg.experiment.portfolio == {"kalshi": "k", "polymarket_us": "p"}
             self.cfg, self.store = cfg, Store(tmp_path)
 
         def run(self):
@@ -129,8 +131,13 @@ def test_a_run_length_ends_the_window_run_on_time_and_starts_no_new_window(tmp_p
             clock[0] += self.cfg.duration_minutes * 60
 
     monkeypatch.setattr(rolling, "Engine", FakeEngine)
+    store = Store(tmp_path)
+    store.create_pool("k", "kalshi", "10")
+    store.create_pool("p", "polymarket_us", "10")
+    store.create_portfolio("btc-group", ["p", "k"])
+    store.close()
     config = tmp_path / "c.json"
-    config.write_text(json.dumps({"id": "btc", "portfolio": {"kalshi": "k", "polymarket_us": "p"},
+    config.write_text(json.dumps({"id": "btc", "portfolio": "btc-group",
                                   "mode": "paper", "rolling": SPEC, "parameters": {}}))
     start = clock[0]
     rolling.main(["--config", str(config), "--minutes", "3"])
