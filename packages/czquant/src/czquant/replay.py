@@ -344,6 +344,41 @@ def restart_with_one_sided_positions(h: Harness) -> None:
     assert after.reconcile() == []  # nothing left: never sells more than the pool holds
 
 
+@incident("2026-12-27", "Seen in a replay: selling back a partial basket closed an older basket's lots; both looked one-sided and were sold off every minute.")
+def partial_basket_beside_an_older_one(h: Harness) -> None:
+    engine, fake, store = h.setup("live", ask=0.45, bid=0.44, depth=10_000)
+    a, b = h.tickers
+    engine.execute(basket(h, 10))
+    fake.script[b] = [4]
+    engine.execute(basket(h, 10))  # its own repair sells 6 of A, booked against the older basket
+    whole = {a: Decimal(14), b: Decimal(14)}
+    assert held(store, h.pool) == whole
+    after = h.restart()
+    assert [after.reconcile() for _ in range(3)] == [[], [], []]
+    assert held(store, h.pool) == whole
+    # A leg still one-sided beside them is sold, and only that leg.
+    fake.script[b] = [0]
+    h.restart(unwind_attempts=0).execute(basket(h, 5))
+    after = h.restart()
+    assert [(r["ticker"], r["sold"]) for r in after.reconcile()] == [(a, "5")]
+    assert after.reconcile() == [] and held(store, h.pool) == whole
+
+
+@incident("2026-12-27", "Found in review: legs of one event can settle weeks apart; a leg that has paid must not make the rest look one-sided.")
+def leg_settles_before_the_others(h: Harness) -> None:
+    engine, _, store = h.setup("paper", legs=3, ask=0.30, bid=0.29, unwind_attempts=0)
+    a, b, c = h.tickers
+    tid = engine.execute(basket(h, 10))["trade_id"]
+    [lot] = [i for i, lot in engine.broker.state().lots.items() if lot["market"] == c]
+    engine.broker.settle(lot, "0", {"fake": True})
+    assert h.restart().reconcile() == []
+    assert held(store, h.pool) == {a: Decimal(10), b: Decimal(10)}
+    # The open legs are still compared with each other.
+    engine.broker.submit({"client_order_id": "by-hand", "ticker": b, "side": "ask", "count": "3", "price": "0.29",
+                          "time_in_force": "immediate_or_cancel", "reduce_only": True}, {"trade_id": tid})
+    assert [(r["ticker"], r["sold"]) for r in h.restart().reconcile()] == [(a, "3")]
+
+
 @incident("2026-12-21", "An unclear send error (timeout, 5xx, 429) may have filled: stop the trader, never unwind on a guess.")
 def unclear_send_error_stops_without_unwinding(h: Harness) -> None:
     for error in (httpx.ReadTimeout("timed out"), http_error(503), http_error(429)):

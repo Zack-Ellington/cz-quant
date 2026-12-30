@@ -14,7 +14,7 @@ from pathlib import Path
 
 from arrival import ArrivalBooks
 from czquant import Broker, Store, gapgate, kalshi_historical
-from czquant.basket import classify, stranded
+from czquant.basket import classify, one_sided
 from czquant.config import load_config
 from czquant.kalshi_market import KalshiMarket, window
 from czquant.kalshi_tape import tape_info
@@ -252,8 +252,8 @@ class Trial(UnwindEngine):
         check_at = self._now() + self.cfg.reconcile_every
         while not self.market.stopped():
             if self.cfg.reconcile_every and self._now() >= check_at:
-                if self.positions and self._now() + self.cfg.latency < self.end and stranded(
-                    self.broker.state().lots, self._held_trades()
+                if self.positions and self._now() + self.cfg.latency < self.end and one_sided(
+                    self.broker, self._held_trades()
                 ):
                     await self._wait(0)
                     await self.reconcile()

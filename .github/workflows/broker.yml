@@ -32,6 +32,7 @@ jobs:
           - strategies/kalshi-sum-check-unwind
           - strategies/kalshi-sum-check-retry
           - research/draftkings
+          - research/idea-bank
           - reports/capacity
           - tools/czlint
           - strategies/cross-market-polymarket

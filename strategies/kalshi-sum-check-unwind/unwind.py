@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from czquant.basket import count_str as _count
-from czquant.basket import reconcile_lots, unwind
+from czquant.basket import one_sided, reconcile_lots, unwind
 from paper_ws import Config, Engine, Quote, log
 from paper_ws import main as run_main
 
@@ -59,9 +59,8 @@ class UnwindEngine(Engine):
         return set(self.cfg.hold_trades) | recent
 
     async def reconcile(self):
-        return await reconcile_lots(self.broker.state().lots, self._held_trades(),
-                             slippage=self.cfg.unwind_slippage, held=self._held, submit=self.submit_legs,
-                             observe=self.broker.observe, logger=log)
+        return await reconcile_lots(one_sided(self.broker, self._held_trades()), slippage=self.cfg.unwind_slippage,
+                                    held=self._held, submit=self.submit_legs, observe=self.broker.observe, logger=log)
 
     async def _wait(self, seconds: float):
         if seconds:

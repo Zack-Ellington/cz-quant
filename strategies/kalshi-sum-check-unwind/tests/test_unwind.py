@@ -856,11 +856,64 @@ def test_a_refused_live_leg_sells_back_the_filled_one(tmp_path, monkeypatch):
     assert len(back[0]["price"].split(".")[1]) >= 2
 
 
+
+def test_a_live_basket_the_pool_cannot_cover_sends_no_leg(tmp_path, monkeypatch):
+    """2026-12-29 02:12: a 28-leg basket fit the pool by the strategy's exact fees, but each
+    leg reserved the pool's flat fee allowance as it was submitted, so the largest leg was
+    refused after the other 27 filled, leaving a one-sided basket to sell back. The whole
+    basket is now checked against the pool's cash before any leg is sent."""
+    import time
+    api = _LiveApi()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    for k, v in {"latency": 0.0, "min_net": 0.1, "max_apr": None, "min_gap_age": 0.0, "max_feed_lag": 1e12,
+                 "confirm_seconds": 0, "bankroll": 100.0}.items():
+        setattr(engine.cfg, k, v)
+    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "eligible": True, "tickers": ["A", "B"],
+                             "settle_ts": time.time() + 86400, "fee_type": "quadratic", "fee_mult": 1.0}}
+    engine.ticker_event = {"A": "E", "B": "E"}
+    feed = _feed(["A", "B"])
+    feed.store = engine.store
+    engine.feed, engine.store.stream_since = feed, 0.0
+    engine.store.snapshot("A", [(0.39, 100)], [(0.59, 100)])
+    engine.store.snapshot("B", [(0.59, 100)], [(0.39, 100)])
+    engine.store.delta("A", "no", 0.65, 100)
+    engine.dirty.add("E")
+    checked = []
+
+    def refuse_second(orders, context):
+        checked.append([o["ticker"] for o in orders])
+        return orders, {"status": "rejected", "reason": "insufficient_cash", "reserved": "9", "order": orders[-1]}
+
+    monkeypatch.setattr(engine, "_check_legs", refuse_second)
+    asyncio.run(engine._allocate())
+    assert sorted(checked[0]) == ["A", "B"] and api.sent == []
+    rejects = [e["data"] for e in store.events("live") if e["data"].get("kind") == "reject"]
+    assert rejects[-1]["reason"] == "leg_refused" and rejects[-1]["why"] == "insufficient_cash"
+    assert not [e for e in store.events("live") if e["data"].get("kind") == "basket_execution"]
+
+
+def test_the_live_basket_check_uses_the_pool_budget(tmp_path, monkeypatch):
+    _, engine = _live_engine(tmp_path, monkeypatch, _LiveApi())
+    legs = [{"client_order_id": f"c{i}", "ticker": t, "side": "bid", "count": "100", "price": "0.60",
+             "time_in_force": "immediate_or_cancel"} for i, t in enumerate(["A", "B"])]  # $120 against $100
+    orders, refused = engine._check_legs(legs, {})
+    assert refused is not None
+    assert orders == legs and refused["reason"] == "insufficient_cash" and refused["order"]["ticker"] == "B"
+    assert engine._check_legs(legs[:1], {})[1] is None
+
 def _lot(market, qty, cost, trade="T1", side="yes", trade_side="long", legs=("A", "B")):
     from decimal import Decimal
     return {"market": market, "side": side, "quantity": Decimal(str(qty)), "cost": Decimal(str(cost)),
             "context": {"trade_id": trade, "event": "E", "side": trade_side,
                         "intended_legs": [{"ticker": t} for t in legs]}}
+
+
+def _book_fills(store, *lots):
+    """Write the buys that opened these lots to the live pool."""
+    for lot in lots:
+        store.append("transaction", {"reason": "fill", "cash_delta": str(-lot["cost"]), "fee": "0", "context": lot["context"],
+                                     "legs": [{"market": lot["market"], "side": lot["side"], "price": "0.5",
+                                               "quantity_delta": str(lot["quantity"])}]}, "live")
 
 
 def test_stranded_finds_one_sided_legs_per_trade():
@@ -878,6 +931,12 @@ def test_stranded_finds_one_sided_legs_per_trade():
     assert stranded({"1": _lot("A", 5, 2), "2": _lot("B", 5, 2.8)}) == []
     [it] = stranded({"1": _lot("A", 8, 3.2), "2": _lot("B", 5, 2.8)})
     assert (it["ticker"], it["excess"]) == ("A", Decimal(3))
+    # A settled leg has paid: it is not missing, and the open legs are compared without it.
+    abc = ("A", "B", "C")
+    lots = {"1": _lot("A", 5, 2, legs=abc), "2": _lot("B", 5, 2, legs=abc)}
+    assert len(stranded(lots)) == 2 and stranded(lots, settled={"C"}) == []
+    [it] = stranded({**lots, "3": _lot("A", 2, 1, legs=abc)}, settled={"C"})
+    assert (it["ticker"], it["excess"]) == ("A", Decimal(2))
     # Short baskets hold NO; selling NO back is a YES bid at 1 - (entry - slippage).
     [it] = stranded({"1": _lot("A", 4, 2.4, side="no", trade_side="short")})
     [o] = stranded_orders([it], 0.10)
@@ -886,15 +945,13 @@ def test_stranded_finds_one_sided_legs_per_trade():
 
 def test_reconcile_sells_back_stranded_legs_but_not_held_or_recent_trades(tmp_path, monkeypatch):
     import time
-    from types import SimpleNamespace
     api = _LiveApi()
     store, engine = _live_engine(tmp_path, monkeypatch, api)
     engine.universe = {"E": {"eligible": False, "tickers": ["A", "B"]}}
-    lots = {"1": _lot("A", 20, 15.648, trade="old"), "2": _lot("C", 5, 3, trade="held", legs=("C", "D")),
-            "3": _lot("E1", 2, 1, trade="new", legs=("E1", "E2"))}
+    _book_fills(store, _lot("A", 20, 15.648, trade="old"), _lot("C", 5, 3, trade="held", legs=("C", "D")),
+                _lot("E1", 2, 1, trade="new", legs=("E1", "E2")))
     engine.cfg.hold_trades = ["held"]
     engine._sent_trades["new"] = time.time()
-    monkeypatch.setattr(engine.broker, "state", lambda: SimpleNamespace(lots=lots))
     monkeypatch.setattr(engine, "_held", lambda order: 1000)
     sent = []
 
@@ -909,10 +966,9 @@ def test_reconcile_sells_back_stranded_legs_but_not_held_or_recent_trades(tmp_pa
 
 
 def test_reconcile_never_sells_more_than_the_pool_holds(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     api = _LiveApi()
-    _store, engine = _live_engine(tmp_path, monkeypatch, api)
-    monkeypatch.setattr(engine.broker, "state", lambda: SimpleNamespace(lots={"1": _lot("A", 20, 15.648)}))
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    _book_fills(store, _lot("A", 20, 15.648))
     monkeypatch.setattr(engine, "_held", lambda order: 0)  # e.g. a sell is already pending
     asyncio.run(engine.reconcile())
     assert api.sent == []
