@@ -856,6 +856,51 @@ def test_a_refused_live_leg_sells_back_the_filled_one(tmp_path, monkeypatch):
     assert len(back[0]["price"].split(".")[1]) >= 2
 
 
+
+def test_a_live_basket_the_pool_cannot_cover_sends_no_leg(tmp_path, monkeypatch):
+    """2026-12-29 02:12: a 28-leg basket fit the pool by the strategy's exact fees, but each
+    leg reserved the pool's flat fee allowance as it was submitted, so the largest leg was
+    refused after the other 27 filled, leaving a one-sided basket to sell back. The whole
+    basket is now checked against the pool's cash before any leg is sent."""
+    import time
+    api = _LiveApi()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    for k, v in {"latency": 0.0, "min_net": 0.1, "max_apr": None, "min_gap_age": 0.0, "max_feed_lag": 1e12,
+                 "confirm_seconds": 0, "bankroll": 100.0}.items():
+        setattr(engine.cfg, k, v)
+    engine.universe = {"E": {"title": "t", "category": "c", "class": "EXHAUSTIVE", "numeric": True, "eligible": True, "tickers": ["A", "B"],
+                             "settle_ts": time.time() + 86400, "fee_type": "quadratic", "fee_mult": 1.0}}
+    engine.ticker_event = {"A": "E", "B": "E"}
+    feed = _feed(["A", "B"])
+    feed.store = engine.store
+    engine.feed, engine.store.stream_since = feed, 0.0
+    engine.store.snapshot("A", [(0.39, 100)], [(0.59, 100)])
+    engine.store.snapshot("B", [(0.59, 100)], [(0.39, 100)])
+    engine.store.delta("A", "no", 0.65, 100)
+    engine.dirty.add("E")
+    checked = []
+
+    def refuse_second(orders, context):
+        checked.append([o["ticker"] for o in orders])
+        return orders, {"status": "rejected", "reason": "insufficient_cash", "reserved": "9", "order": orders[-1]}
+
+    monkeypatch.setattr(engine, "_check_legs", refuse_second)
+    asyncio.run(engine._allocate())
+    assert sorted(checked[0]) == ["A", "B"] and api.sent == []
+    rejects = [e["data"] for e in store.events("live") if e["data"].get("kind") == "reject"]
+    assert rejects[-1]["reason"] == "leg_refused" and rejects[-1]["why"] == "insufficient_cash"
+    assert not [e for e in store.events("live") if e["data"].get("kind") == "basket_execution"]
+
+
+def test_the_live_basket_check_uses_the_pool_budget(tmp_path, monkeypatch):
+    _, engine = _live_engine(tmp_path, monkeypatch, _LiveApi())
+    legs = [{"client_order_id": f"c{i}", "ticker": t, "side": "bid", "count": "100", "price": "0.60",
+             "time_in_force": "immediate_or_cancel"} for i, t in enumerate(["A", "B"])]  # $120 against $100
+    orders, refused = engine._check_legs(legs, {})
+    assert refused is not None
+    assert orders == legs and refused["reason"] == "insufficient_cash" and refused["order"]["ticker"] == "B"
+    assert engine._check_legs(legs[:1], {})[1] is None
+
 def _lot(market, qty, cost, trade="T1", side="yes", trade_side="long", legs=("A", "B")):
     from decimal import Decimal
     return {"market": market, "side": side, "quantity": Decimal(str(qty)), "cost": Decimal(str(cost)),
