@@ -24,7 +24,14 @@ dev = [
     "pytest>=8",
     "basedpyright>=1.30",
     "deptry>=0.23",
+    # param_grid (a study; the trader itself does not need them)
+    "httpx>=0.27",
+    "numpy>=2",
+    "orjson>=3.10",
 ]
+
+[tool.deptry.per_rule_ignores]
+DEP004 = ["httpx", "numpy", "orjson"]
 
 [tool.basedpyright]
 typeCheckingMode = "standard"

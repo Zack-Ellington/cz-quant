@@ -322,6 +322,15 @@ added = "2026-12-24"
 
 [[allow]]
 rule = "CZ009"
+path = "strategies/kalshi-sum-check-unwind/param_grid/tape_filter.py"
+key = "noqa:S301"
+count = 1
+reason = "Unpickles only the working files this study wrote itself, outside the repo."
+owner = "Zack-Ellington"
+added = "2026-12-26"
+
+[[allow]]
+rule = "CZ009"
 path = "strategies/kalshi-sum-check-unwind/tests/test_unwind.py"
 key = "pyright:reportAttributeAccessIssue"
 count = 1
@@ -401,5 +410,13 @@ rule = "CZ015"
 path = "reports/capacity/compare.py"
 count = 2
 reason = "Report: compares finished trials from their ledgers, read-only (mode=ro)."
+owner = "Zack-Ellington"
+added = "2026-12-30"
+
+[[allow]]
+rule = "CZ015"
+path = "strategies/kalshi-sum-check-unwind/param_grid/prior.py"
+count = 2
+reason = "Study: reads a paper ledger read-only (mode=ro) for leg survival."
 owner = "Zack-Ellington"
 added = "2026-12-30"
