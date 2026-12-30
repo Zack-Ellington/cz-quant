@@ -96,6 +96,15 @@ def test_a_listed_outcome_that_does_not_happen_is_a_loss(tmp_path):
     assert result["halts"] == 1
 
 
+def test_the_replay_trades_under_the_strategys_approved_list(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(trial, "load_approvals", lambda: {"events": {"KXT-1"}, "series": set()})
+    monkeypatch.setattr(trial.GridTrial, "halt", lambda self, reason: seen.append(self.approvals))
+    meta = meta_of(event("KXT-1", closes=T0 + 300, settled=T0 + 400, values=("0.0000", "0.0000", "0.0000")))
+    trial.run(trial.Script(tape(tmp_path, meta, gap_lines())), 100, SETTINGS)
+    assert seen == [{"events": {"KXT-1"}, "series": set()}]
+
+
 def test_a_gap_that_closes_before_the_order_arrives_misses_a_leg(tmp_path):
     result = trial.run(trial.Script(tape(tmp_path, meta_of(event("KXT-1")), gap_lines(close=0.09))), 100, SETTINGS)
     (t,) = result["trades"]

@@ -420,3 +420,11 @@ count = 2
 reason = "Study: reads a paper ledger read-only (mode=ro) for leg survival."
 owner = "Zack-Ellington"
 added = "2026-12-30"
+
+[[allow]]
+rule = "CZ015"
+path = "strategies/kalshi-sum-check-unwind/param_grid/history_fetch.py"
+count = 1
+reason = "Study: keeps downloaded public prices in its own SQLite file, not a ledger."
+owner = "Zack-Ellington"
+added = "2026-12-30"

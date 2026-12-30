@@ -1,7 +1,105 @@
-# Plan: run the parameter grid on six months of Kalshi's public history
+# The parameter grid on six months of Kalshi's public history
 
-Written 2026-12-28. Status: **proposal, nothing built**. The feasibility scripts, their data and output are
-in `~/czquant-runs/sum-unwind-history/feasibility`.
+Planned and built 2026-12-28, searched 2026-12-29. Status: **results below**. The feasibility scripts,
+their data and output are in `~/czquant-runs/sum-unwind-history/feasibility`, the download in `history.sqlite3`
+beside them.
+
+```
+uv run python -m param_grid history_fetch --db history.sqlite3
+uv run python -m param_grid history_gaps --db history.sqlite3 --out gaps.pkl
+uv run python -m param_grid history_trial --gaps gaps.pkl --out results.jsonl --sizes sizes.json --draws 30 --only-safe --to 2026-11-01
+```
+
+## Results, 2026-12-29, sports included
+
+9,255 gaps in 3,072 of 41,699 events, July 1 to December 27 17:55 UTC. Run at commit 1597060 by `search-safe.sh`;
+output in `results-safe/`, gaps in `gaps-safe.pkl`. YES on every leg is bought only where a listed outcome must
+win (`coverage.py`), the rule PR 94 adds to the strategy.
+
+**Which events are traded matters far more than any setting.** Settled events with a gap that could be bought
+(up to 20 sets, loosest rules, one basket per event and side):
+
+| | Events | Paid nothing | Promised | Got |
+|---|---:|---:|---:|---:|
+| Allowed: NO on every leg, or a listed outcome must win | 793 | 0 | $114 | $114 |
+| Blocked: YES on every leg, winner may not be listed | 130 | 9 | $26 | -$153 |
+
+Earned on a $100 pool, sizes drawn from the recordings, mean of 30 draws:
+
+| Settings | No block, Jul-Oct | No block, Nov-Dec | Block, Jul-Oct | Block, Nov-Dec |
+|---|---:|---:|---:|---:|
+| Recordings' winner | -$80 | +$9 | +$17 (50% APR) | +$8 (48% APR) |
+| Live settings | -$57 | +$3 | +$10 (30% APR) | +$4 (24% APR) |
+| **Best of the 570 with the block, Jul-Oct** | not run | not run | +$19 (57% APR) | +$9 (55% APR) |
+
+| | Minimum APR | Reserve | Reserve is for | Share per event | Minimum profit |
+|---|---:|---:|---|---:|---:|
+| Best | 35% | 50% | 100% APR within 30 days | 50% | $0.05 |
+| Recordings' winner | 35% | 15% | 100% APR within 30 days | 35% | $0.05 |
+| Live | none | 30% | 100% APR within 7 days | 20% | $0.10 |
+
+- **The order held.** Rank correlation between the periods is 0.85 (0.73, 0.92 and 0.95 with flat 10, 20 and 40). No
+  setting had a losing basket. The best ranks 41 of 570 in November and December, the live settings 539 and then 529.
+- **The first place is a tie.** The 15 best settings are within 0.5 points: minimum APR 35% or 100%, reserve 15 to 50%, 50% per
+  event, $0.05. The three reserve settings make almost no difference, so 50% is not better than 30%.
+- **Minimum APR works only together with a larger share.** On the live settings, 35% alone changes 30% / 24% APR to
+  29% / 29%. With $0.05 minimum profit it is 36% / 36%, and with 35% per event as well 50% / 49%.
+- **The share per event is the weakest conclusion.** It gives the largest gain with drawn sizes, but flat 10 and
+  20 see no gain from it. No basket failed here, so the test puts no price on having half the pool in one event.
+- **$0.05 minimum profit beats $0.10** with drawn sizes and flat 10 and 20; flat 40 sees no difference.
+
+Mean APR of all settings with each value, drawn sizes, Jul-Oct / Nov-Dec:
+
+| Minimum APR | | Reserve | | Share per event | | Minimum profit | |
+|---|---:|---|---:|---|---:|---|---:|
+| none | 37% / 28% | 0% | 41% / 34% | 20% | 33% / 30% | $0.05 | 45% / 40% |
+| 10% | 41% / 31% | 15% | 42% / 36% | 35% | 45% / 40% | $0.10 | 40% / 35% |
+| 20% | 46% / 37% | 30% | 43% / 37% | 50% | 50% / 42% | | |
+| 35% | 45% / 43% | 50% | 44% / 40% | | | | |
+| 100% | 44% / 47% | | | | | | |
+
+**What sports and the approved series add** (Nov-Dec APR, best / live settings): with both 55% / 24%, without sports 52% / 22%,
+without the approved series 47% / 21%, without either 44% / 19%. In July to October they change nothing: sports that were
+already archived are not in the download, and the approved series hardly had gaps. The best settings beat the
+live ones in all 30 draws of both periods, with and without them.
+
+**Decided before and after seeing results.** Before: July to October chooses, the first row by `robust` wins, drawn
+sizes are the main result. After seeing the losses: the block, and the two approved families of series
+(`KXAAAGASCD`, `KXCBD`), whose rules were read. "None failed" is therefore partly by construction, and needs new
+data to confirm. The strategy's rule and this one were written separately and agree on every YES basket checked.
+
+**Do not read the APRs as forecasts.** Sizes come from 74 gaps on a few days, every order fills whole, and gaps
+shorter than a minute are missing.
+
+**Earlier runs, replaced by this one:** `results/` and `results-fixed/` (no sports; "proven" events only, which left out the
+approved series). They chose nearly the same settings: 35%, 30%, 300% within 30 days, 50%, $0.05.
+
+## Changed during the download, 2026-12-28
+
+The archive in scope is 145,000 markets, not 74,000, which put the download at about two days. Three changes:
+
+- An hour is kept only if every outcome had an ask (or every one a bid) and something is left after fees.
+- An archived event is dropped once the outcomes fetched so far rule out a gap at every hour.
+- Sports come last. No setting traded them on the recorded days, so `history_gaps` runs without them until they are in.
+
+On the recorded days the filter keeps all 7,653 gap-minutes found without any filter, and none of 1,500 downloaded
+events was dropped wrongly.
+
+## The gate, passed 2026-12-28
+
+Mean APR of the settings at each minimum APR, all recorded days, 32 settings (`gate.log`):
+
+| Minimum APR | Full replay | 20 sets per gap | Sizes drawn from recordings |
+|---|---:|---:|---:|
+| none | 20% | 25% | 23% |
+| 10% | 27% | 28% | 24% |
+| 20% | 28% | 34% | 27% |
+| 35% | 29% | 45% | 31% |
+| 100% | 31% | 76% | 29% |
+
+A flat 20 sets still overstates high minimum APRs, so the drawn sizes are the main result and 10, 20 and 40 are checks.
+Of the 74 gaps the sizes come from (`sizes.json`), 50 had nothing to buy. They are from the same days and only a
+few dozen events, so the gate shows the method can work, not that these sizes hold in July.
 
 ## Verdict
 
@@ -46,7 +144,7 @@ Candles for the 5.7 recorded days (8,530 markets) were compared with the full re
    - List events and archived markets; keep those `catalog.tradable` accepts.
    - Fetch hourly candles. Drop hours in which even the lowest asks add up to $1 or more. In the test this kept
      all 41 gaps of a minute or more and 4 to 18% of event-hours.
-   - Fetch minute candles for the hours left, and trades for the gaps found.
+   - Fetch minute candles for the hours left. Trades are not fetched yet: they would be a check on the winners.
 2. **`history_gaps.py`: find gaps.** At each minute's close, use the strategy's own classifier, coverage check,
    fees, 5% hurdle and APR ceiling. A gap is one episode until it has been gone for 5 minutes.
 3. **`history_trial.py`: simulate.** Same cash, reserve, share-per-event and minimum-profit rules, buying at the
