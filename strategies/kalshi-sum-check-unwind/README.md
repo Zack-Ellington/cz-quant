@@ -225,6 +225,38 @@ Run separate comparison groups for different assumed depths. The report
 automatically reads pinned historical metadata for conditional settlement
 projections. These simulations establish results under the stated assumptions.
 
+## Run the parameter grid on downloaded history
+
+`history_engine.py` runs this same trial on the history that `param_grid history_fetch` (PR 89) downloads,
+so nothing is downloaded twice. `pin` writes PR 89's minute candles as the pinned input this source reads.
+`grid` writes one config per combination of PR 87's 570 settings and runs each through `runner.run`.
+Rank the ledgers with the capacity report.
+
+```sh
+uv run python history_engine.py pin  --db ~/czquant-runs/sum-unwind-history/history.sqlite3 \
+    --runs RUNS --start 2026-07-01 --stop 2026-12-27T17:00
+uv run python history_engine.py grid --runs RUNS --start 2026-07-01 --stop 2026-12-27T17:00 --out OUT \
+    --capital 100 --survival SURVIVAL.json --workers 3
+```
+
+Each config uses the live trader's settings (`trade.sh`, `presets/low.json`, `approvals.json`, 76 ms latency)
+except the combination's own. Assumed depth is 20 contracts a side, and a quote lasts 60 s.
+
+How close a trial is to the live trader:
+
+- **The same code:** entry rules, sizing, caps, reserve, fees, repair, reconcile, the broker and the
+  ledger. Only the event loop and the fill model differ.
+- **Fills:** the paper broker fills against the assumed depth at the closing quote. Real depth, queue
+  position and other traders are unknown. This is the largest difference, and the grid cannot measure it.
+- **Time:** quotes are minute closes. A gap that lived under a minute is missed, and one that lived
+  between closes is assumed to have lasted. `min_gap_age` and feed-lag checks see candle time, not
+  websocket time.
+- **Coverage:** PR 89 kept minute candles only for hours that could have held a gap. No quotes exist
+  outside them, so nothing trades there. Held baskets still settle at their recorded results.
+- **Fees:** the current schedule is assumed throughout. PR 89 kept no dated fee changes.
+- **Survival table:** the live table was built from December recordings. On earlier months it knows
+  the future, so frozen tables built from earlier data are better for out-of-sample checks.
+
 ## Run the service
 
 The service reads current market data and resumes an existing portfolio. Use
