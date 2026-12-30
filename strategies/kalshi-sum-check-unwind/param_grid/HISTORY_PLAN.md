@@ -182,5 +182,7 @@ Left out at first:
 - A flat 20 sets is about $20, so at $100 it cannot tell a 20% share per event from 35% or 50%. The cash-pool
   answer is the size assumption multiplied out.
 - Partial fills and sell-backs cannot be simulated; they need a charge taken from the recordings.
+- The replay of later recordings (2026-12-30, [README.md](README.md)) had one traded event, so it does not confirm the best
+  settings. It showed that baskets with many legs can fail while their orders are being sent, which this study does not charge for.
 - Fees, rules and expected settlement times are as published now, not as they were then.
 - The live trader shares this PC's address, so the download stays slow and backs off when refused.

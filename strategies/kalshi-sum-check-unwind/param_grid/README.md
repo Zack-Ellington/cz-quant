@@ -8,6 +8,59 @@ ones, and repeats the grid at the size where cash stops binding.
 
 Nothing here changes the live run.
 
+## Retest on unseen recordings (2026-12-30)
+
+**It cannot choose between settings, but it found a cost the grid leaves out: the live trader sends a
+basket's orders one at a time, and a many-leg basket can fail while they are being sent.**
+
+Three settings were fixed before any result was seen and replayed at $100 on 2026-12-27 17:56 to
+2026-12-30 02:24 UTC (56.5 hours, entries blocked for 3.5), with the block of PR 94 on. *Best* is the
+six-month winner in [HISTORY_PLAN.md](HISTORY_PLAN.md); *top* and *live* are as below. The whole grid ran as
+background.
+
+| | Best | Top | Live |
+|---|---:|---:|---:|
+| New hours: profit (APR) | $0.19 (13.9%) | $0.14 (10.3%) | $0.10 (7.7%) |
+| All days since Dec 22 as one run, not independent | $0.66 (24.8%) | $0.84 (30.9%) | $0.59 (21.7%) |
+
+All 570 combinations traded one event, KXBTCY-27JAN0100, and none lost. They differ only in how much went into
+it, so this says nothing about the minimum APR or the reserve.
+
+**Orders do not arrive together.** The replay lands every leg 76 ms after the decision. The live trader draws each
+order from czquant's shared budget of 15 requests a second (`czquant.ratelimit`), so the 28 legs of
+KXBTCY-27JAN0100 take about 1.8 s. Profit on the new hours with the orders spread out that way:
+
+| Send order | Best | Top | Live |
+|---|---:|---:|---:|
+| All at once, as in the grid | $0.19 | $0.14 | $0.10 |
+| Paced, lowest strike first | $0.24 | $0.15 | $0.12 |
+| Paced, highest strike first | -$1.02 | -$0.39 | -$0.73 |
+| Paced, shuffled (three seeds) | $0.24, $0.19, $0.21 | -$0.39 each | $0.12, -$0.73, -$0.75 |
+| Paced, most expensive leg first | $0.19 | $0.14 | $0.10 |
+| Worst case: every order 2 s late | -$1.02 | -$0.39 | -$0.73 |
+
+Every loss is the same basket, Dec 28 02:55:51 UTC: the $0.29 leg next to the current Bitcoin price rose after 0.8 s,
+its order missed, and the other 27 legs were sold back. One such failure costs more than several good baskets
+earn. Which settings lost is luck, not a ranking. Over all days since Dec 22 the paced result again depends on the order:
+
+| All days since Dec 22, profit | Best | Top | Live |
+|---|---:|---:|---:|
+| All at once | $0.66 | $0.84 | $0.59 |
+| Paced, lowest strike first | $0.66 | $0.84 | $0.60 |
+| Paced, shuffled (one seed) | $0.61 | $0.61 | $0.33 |
+| Paced, most expensive leg first | $0.66 | $0.84 | $0.59 |
+
+Most-expensive-first was tried after seeing which leg failed, on a handful of baskets, so it is a lead and not a
+proven fix. It fits the cause: only the few legs near the current value move, and the one-cent legs hardly do.
+The six-month study assumes every basket fills whole. Of its 7,348 allowed gaps 72% have ten legs or fewer
+(under 0.7 s to send), 13% have 11 to 20 and 16% more.
+
+**Checked against the live trader's own two baskets in these hours:**
+- KXLLM1-26DEC31, 8 legs, Dec 28 15:20 UTC: with the block off, the replay buys the same 20 sets within about a second,
+  at $19.88 against $19.83 paid. The block now refuses this event.
+- KXBTCY-27JAN0100, Dec 29 02:12 UTC: the replay sees the same gap and buys 30 s earlier. Live, 27 legs filled whole at
+  the quoted prices and the last was refused by the trader's own cash check, not by the market. PR 93 fixes that.
+
 ## Findings (2026-12-27)
 
 **A 35% minimum APR scores best over the 5.7 days recorded, but nothing has confirmed it:** on the
@@ -71,6 +124,8 @@ it was stopped.
 - Gap survival: closed gaps the paper trial recorded before the tape starts (`prior.py`).
 - New days: the market monitor's own captures, 2026-12-26 00:39 to 2026-12-27 17:55 UTC (105 sessions,
   23 GB), in `~/czquant-runs/market-monitor-captures/raw`, with events and results fetched 2026-12-27.
+- Retest: the captures from 2026-12-27 17:56 to 2026-12-30 02:24 UTC (108 sessions, 32 GB), events fetched 2026-12-30.
+  Run at PR 89's 22a52f6 merged with PR 94 by `replay-1230.py`; `-slow`, `-paced` and `-dear` beside it are the order timings.
 - Working files and results: `~/czquant-runs/sum-unwind-grid`.
 
 ## Method
@@ -110,8 +165,10 @@ which moment it looks at depends on the updates before it.
 - Replayed orders do not move other traders. Large pools' results are the least reliable.
 - Expected settlement times and rules are as published on the fetch date, not at the time.
 - The live run is on an older commit (a6c8680) with somewhat different entry rules.
+- All legs of a basket arrive together in the replay. Live they are sent at 15 a second, so results for events with
+  many legs are too good (see the retest).
 - Settings chosen here must be confirmed on recordings not used to choose them. The captures up to
-  2026-12-27 17:55 UTC have now been looked at; only later ones are unseen.
+  2026-12-30 02:24 UTC have now been looked at; only later ones are unseen.
 
 ## Run it
 
