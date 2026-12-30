@@ -12,7 +12,8 @@ CHILD = "import sys, time; from czquant import ratelimit\nfor _ in range(10): ra
 def test_processes_share_one_request_rate(tmp_path, monkeypatch):
     monkeypatch.setenv("STRATEGY_RUNS_DIR", str(tmp_path))
     start = time.time()
-    children = [subprocess.Popen([sys.executable, "-c", CHILD], stdout=subprocess.PIPE, text=True) for _ in range(3)]
+    children = [subprocess.Popen([sys.executable, "-c", CHILD], stdout=subprocess.PIPE, text=True)
+                for _ in range(3)]
     ends = [float(c.communicate()[0]) for c in children]
     # 30 requests at 40 per second need at least 0.725 s between the first and the last, whichever process sends them.
     assert max(ends) - start >= 0.7

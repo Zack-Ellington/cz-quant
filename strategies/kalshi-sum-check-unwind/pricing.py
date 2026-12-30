@@ -6,7 +6,6 @@ import math
 from dataclasses import dataclass
 
 # Kalshi fee schedule: fee = round_up_to_cent(coef * multiplier * C * P * (1 - P)).
-TAKER_COEF = 0.07
 MAKER_COEF = 0.0175
 # fee_type values seen on GET /series. Combo maker fees only apply to combo orders,
 # so single-market resting orders on those series are maker-free.
@@ -78,10 +77,6 @@ def round_up_cent(x: float) -> float:
     return math.ceil(round(x * 100, 6)) / 100
 
 
-def taker_fee(fee_base: float, fee_type: str, multiplier: float) -> float:
-    return round_up_cent(TAKER_COEF * multiplier * fee_base)
-
-
 def maker_fee(fee_base: float, fee_type: str, multiplier: float) -> float:
     if fee_type not in MAKER_FEE_TYPES:
         return 0.0
@@ -116,9 +111,3 @@ def maker_sell_price(book: Book, price_ranges) -> float:
     if bid is None or ask - t > bid + 1e-9:
         return round(ask - t, 6)
     return ask
-
-
-def price_str(price) -> str:
-    """Kalshi dollar price: at least two decimals ("0.2" is rejected as precision -1), at most four."""
-    text = f"{round(float(price), 4):.4f}".rstrip("0")
-    return text + "0" * max(0, 2 - len(text.split(".")[1]))

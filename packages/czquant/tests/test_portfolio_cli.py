@@ -4,7 +4,6 @@ import sys
 from decimal import Decimal
 
 import pytest
-
 from czquant.cli import main
 from czquant.portfolios import create, delete, details
 from czquant.store import Store, utc

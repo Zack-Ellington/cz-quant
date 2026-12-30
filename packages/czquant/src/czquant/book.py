@@ -1,7 +1,9 @@
 """Pure normalization of Kalshi public orderbook data."""
-from typing import Any
 from decimal import Decimal
+from typing import Any
+
 from .store import decimal
+
 
 def levels(raw: dict[str, Any]) -> dict[str, list[tuple[Decimal, Decimal]]]:
     book = raw.get("orderbook_fp") or raw.get("orderbook") or raw

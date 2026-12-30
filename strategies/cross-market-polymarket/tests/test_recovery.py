@@ -4,8 +4,6 @@ from decimal import Decimal as D
 import pytest
 from czquant.live import KalshiLive
 
-from tests.test_experiments import setup
-
 
 def seed(engine, role, quantity, trade="fixture"):
     """Synthetic account-monitor inventory, not a venue request."""
@@ -50,7 +48,7 @@ def test_recovery_walks_bids_below_entry_and_preserves_matched_pairs(setup, monk
 
 
 def test_fifo_closes_do_not_cause_repeated_sales_of_matched_pairs(setup, monkeypatch):
-    store, create, build = setup
+    _store, create, build = setup
     engine = build(create(mode="live"))
     seed(engine, 0, 4, "matched")
     seed(engine, 1, 4, "matched")
@@ -65,7 +63,7 @@ def test_fifo_closes_do_not_cause_repeated_sales_of_matched_pairs(setup, monkeyp
 
 
 def test_empty_book_and_partial_exit_retry_after_restart(setup, monkeypatch):
-    store, create, build = setup
+    _store, create, build = setup
     spec = create(mode="live")
     engine = build(spec)
     seed(engine, 0, "3.5")
@@ -85,7 +83,7 @@ def test_empty_book_and_partial_exit_retry_after_restart(setup, monkeypatch):
 
 
 def test_lost_repair_ack_waits_for_monitor_across_restart(setup, monkeypatch):
-    store, create, build = setup
+    _store, create, build = setup
     spec = create(mode="live")
     engine = build(spec)
     seed(engine, 0, 5)
@@ -112,7 +110,7 @@ def test_lost_repair_ack_waits_for_monitor_across_restart(setup, monkeypatch):
 
 @pytest.mark.parametrize("filled", ["0", "4", "10"])
 def test_unknown_entry_recovers_only_confirmed_imbalance(setup, monkeypatch, filled):
-    store, create, build = setup
+    _store, create, build = setup
     spec = create(mode="live")
     engine = build(spec)
 
@@ -168,7 +166,7 @@ def test_legacy_unknown_fill_halt_can_recover_without_manual_clear(setup, monkey
 
 
 def test_settlement_of_one_leg_does_not_sell_the_other(setup):
-    store, create, build = setup
+    _store, create, build = setup
     engine = build(create())
     seed(engine, 0, 5)
     seed(engine, 1, 5)

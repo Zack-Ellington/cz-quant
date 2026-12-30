@@ -1,5 +1,5 @@
 """Explicit portfolio creation and offline inspection of the common ledger."""
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -111,7 +111,7 @@ def details(store: Store, identifier: str, event_limit: int = 0) -> dict[str, An
         unit = next((p for p in reporting_units(store) if p['id'] == identifier), None)
         if unit is None:
             raise ValueError(f'unknown portfolio or pool: {identifier}')
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         events = store.events(until=now.isoformat())
         marks = {e['data']['ticker']: e for e in active_events(events) if e['type'] == 'market'}
         states = {pid: portfolio_state(store, pid) for pid in unit['pools']}

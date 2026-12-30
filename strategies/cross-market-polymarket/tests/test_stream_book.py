@@ -1,21 +1,26 @@
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
-from stream_book import StreamBook, QuoteUnavailable
-from tests.test_experiments import setup
+from stream_book import QuoteUnavailable, StreamBook
 
 
-def message(age=0, state="MARKET_STATE_OPEN", slug="game"):
+def fake(**fields: Any) -> Any:
+    """A duck-typed stand-in for a venue client."""
+    return SimpleNamespace(**fields)
+
+
+def message(age: float = 0, state="MARKET_STATE_OPEN", slug="game"):
     return {"marketData": {"marketSlug": slug, "state": state,
-        "transactTime": datetime.fromtimestamp(time.time() - age, timezone.utc).isoformat(),
+        "transactTime": datetime.fromtimestamp(time.time() - age, UTC).isoformat(),
         "bids": [{"px": {"value": ".60"}, "qty": "100"}],
         "offers": [{"px": {"value": ".62"}, "qty": "100"}]}}
 
 
 def feed():
-    return StreamBook(SimpleNamespace(), "game", 2)
+    return StreamBook(fake(), "game", 2)
 
 
 def test_snapshot_freshness_and_disconnect():
@@ -63,7 +68,7 @@ def test_duplicate_or_old_messages_do_not_refresh_age():
 def test_reconnect_clears_cache_and_signs_again(monkeypatch):
     from contextlib import contextmanager
     signatures = []
-    client = SimpleNamespace(api="https://api.polymarket.us", headers=lambda *a: signatures.append(a) or {})
+    client = fake(api="https://api.polymarket.us", headers=lambda *a: signatures.append(a) or {})
     f = StreamBook(client, "game", 2)
     f.accept(message())
     calls = []
@@ -74,7 +79,7 @@ def test_reconnect_clears_cache_and_signs_again(monkeypatch):
         if len(calls) == 1:
             raise ConnectionError("disconnected")
         f.stop.set()
-        yield SimpleNamespace(send=lambda s: None)
+        yield fake(send=lambda s: None)
     monkeypatch.setattr("stream_book.connect", connection)
     monkeypatch.setattr(f.stop, "wait", lambda *a: None)
     f._run()
@@ -87,7 +92,7 @@ def test_a_silent_subscription_is_replaced(monkeypatch):
     """Polymarket US can answer a subscription made as a market opens with an old CLOSED snapshot
     and then never publish to it, while new subscriptions get the live book."""
     from contextlib import contextmanager
-    client = SimpleNamespace(api="https://api.polymarket.us", headers=lambda *a: {})
+    client = fake(api="https://api.polymarket.us", headers=lambda *a: {})
     f = StreamBook(client, "game", 2)
     clock = [0.0]
     monkeypatch.setattr("stream_book.time.monotonic", lambda: clock[0])
@@ -103,8 +108,8 @@ def test_a_silent_subscription_is_replaced(monkeypatch):
         def recv(self, timeout):
             if not self.sent:
                 self.sent = True
-                return '{"marketData": {"marketSlug": "game", "state": "MARKET_STATE_CLOSED", ' \
-                       '"transactTime": "2026-12-07T01:03:01Z", "bids": [], "offers": []}}'
+                return ('{"marketData": {"marketSlug": "game", "state": "MARKET_STATE_CLOSED", '
+                        '"transactTime": "2026-12-07T01:03:01Z", "bids": [], "offers": []}}')
             clock[0] += 1  # one quiet second per poll
             raise TimeoutError
 
@@ -123,9 +128,9 @@ def test_a_silent_subscription_is_replaced(monkeypatch):
 
 
 def test_a_live_subscription_is_kept(monkeypatch):
-    from contextlib import contextmanager
     import json
-    client = SimpleNamespace(api="https://api.polymarket.us", headers=lambda *a: {})
+    from contextlib import contextmanager
+    client = fake(api="https://api.polymarket.us", headers=lambda *a: {})
     f = StreamBook(client, "game", 2)
     clock = [0.0]
     monkeypatch.setattr("stream_book.time.monotonic", lambda: clock[0])
@@ -152,7 +157,7 @@ def test_a_live_subscription_is_kept(monkeypatch):
 
 
 def test_execution_pricing_never_falls_back_to_rest(setup, monkeypatch):
-    store, create, build = setup
+    _store, create, build = setup
     engine = build(create())
     f = StreamBook(engine.poly, engine.pair.polymarket_market, 2)
     engine.stream_book = f

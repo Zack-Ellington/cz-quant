@@ -9,9 +9,9 @@ from decimal import Decimal
 from typing import Any
 from urllib.parse import urlsplit
 
-from websockets.sync.client import connect
 from czquant.kalshi import Kalshi
 from stream_book import QuoteUnavailable
+from websockets.sync.client import connect
 
 log = logging.getLogger(__name__)
 
@@ -145,7 +145,8 @@ class KalshiStreamBook:
                             continue
             except Exception as exc:
                 if not self.stop.is_set():
-                    log.warning("Kalshi book connection failed (%s: %s); rebuilding snapshots", type(exc).__name__, exc)
+                    log.warning("Kalshi book connection failed (%s: %s); rebuilding snapshots", type(exc).__name__, exc,
+                                exc_info=True)
             finally:
                 self.socket = None
                 self.clear()

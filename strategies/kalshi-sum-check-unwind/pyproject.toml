@@ -20,15 +20,20 @@ link-mode = "copy"
 czquant = { path = "../../packages/czquant", editable = true }
 
 [dependency-groups]
-dev = ["pytest>=8", "basedpyright>=1.30"]
+dev = [
+    "pytest>=8",
+    "basedpyright>=1.30",
+    "deptry>=0.23",
+]
 
 [tool.basedpyright]
-typeCheckingMode = "basic"
+typeCheckingMode = "standard"
+reportUnusedVariable = "error"
+reportUnusedImport = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
 venvPath = "."
 venv = ".venv"
-exclude = ["tests", ".venv"]
-# sum_history.py reuses the cross-market history study's Kalshi readers.
-extraPaths = ["../cross-market-polymarket"]
+exclude = [".venv"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

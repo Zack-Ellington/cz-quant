@@ -1,6 +1,8 @@
 """Execution facts and independent measurement for Kalshi strategies."""
 from typing import TYPE_CHECKING
+
 from .store import Store
+
 if TYPE_CHECKING:
     from .broker import Broker
 

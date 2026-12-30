@@ -4,7 +4,6 @@ import sys
 from decimal import Decimal
 
 import pytest
-
 from czquant import Broker, Store, accounts, kalshi
 from czquant.accounting import portfolio_state
 from czquant.cli import main

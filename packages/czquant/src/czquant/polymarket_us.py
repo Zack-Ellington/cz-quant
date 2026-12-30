@@ -33,16 +33,18 @@ import base64
 import json
 import os
 import time
+from collections.abc import Iterator
 from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
+from .broker import Broker, execution_summary
 from .http_errors import raise_for_status
 from .kalshi import KEEPALIVE_SECONDS
-from .broker import Broker, execution_summary
+from .order_guard import guard
 from .paper import Paper
 from .store import decimal
 
@@ -153,7 +155,7 @@ class PolymarketUS:
         self._last = 0.0
 
     @classmethod
-    def from_env(cls, authenticated: bool = True, dry_run: bool = False) -> "PolymarketUS":
+    def from_env(cls, authenticated: bool = True, dry_run: bool = False) -> PolymarketUS:
         key_id = os.environ.get("POLYMARKET_US_KEY_ID") if authenticated else None
         key = None
         if key_id:
@@ -172,7 +174,8 @@ class PolymarketUS:
         if not self.authenticated:
             raise ValueError("Polymarket US credentials are required, and POLYMARKET_US_KEY_ID is not set in "
                              "this shell: load the strategy's .env first (bash: set -a; source .env; set +a)")
-        assert self.key is not None and self.key_id is not None
+        if self.key is None or self.key_id is None:
+            raise RuntimeError("self.key and self.key_id not set")
         ts = str(int(time.time() * 1000))
         signature = self.key.sign((ts + method + path).encode())
         return {"X-PM-Access-Key": self.key_id, "X-PM-Timestamp": ts,
@@ -186,6 +189,7 @@ class PolymarketUS:
 
     def _request(self, method: str, base: str, path: str, signed: bool, params: Any = None,
                  body: dict[str, Any] | None = None) -> Any:
+        guard("Polymarket US", method, path)
         for attempt in range(5 if method == "GET" else 1):
             self._pace()
             headers = self.headers(method, path) if signed else {}

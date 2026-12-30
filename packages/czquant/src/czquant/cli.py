@@ -1,10 +1,16 @@
-"""Operator commands; no strategy discovery or execution framework."""
+"""Operator commands and dispatch to strategy-owned runners."""
 from __future__ import annotations
+
 import argparse
+import contextlib
 import logging
+import math
 import sqlite3
 from decimal import InvalidOperation
 from pathlib import Path
+
+from . import launcher
+from .kalshi_tape import DEFAULT_CHUNK_SECONDS, DEFAULT_MAX_BYTES, DEFAULT_MIN_FREE_BYTES
 from .store import Store, encode
 
 
@@ -12,6 +18,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--runs-dir', default=None)
     commands = parser.add_subparsers(dest='command', required=True)
+    strategy = commands.add_parser('strategy', help='run a configured strategy in its locked environment')
+    projects = launcher.discover()
+    strategy.add_argument('id', choices=sorted(projects))
+    strategy.add_argument('--config', type=Path, required=True, metavar='FILE')
     pool = commands.add_parser('pool', help='create an explicitly funded paper cash pool at one venue')
     pool.add_argument('id')
     pool.add_argument('--venue', required=True, choices=['kalshi', 'polymarket', 'polymarket-us'])
@@ -28,10 +38,27 @@ def main() -> None:
     portfolio_inspect.add_argument('--events', type=int, default=0, metavar='N', help='include the last N ledger events')
     portfolio_delete = portfolio_actions.add_parser('delete', help='retire a flat portfolio; retain ledger history')
     portfolio_delete.add_argument('id')
+    archive = commands.add_parser('archive', help='verify a sealed Kalshi universe recording')
+    archive.add_argument('path', type=Path)
+    archive.add_argument('--freeze', type=Path, help='pin this sealed prefix in a new directory')
     monitor = commands.add_parser('monitor')
-    monitor.add_argument('component', choices=['market','account','polymarket','polymarket-us'])
+    monitor.add_argument('component', choices=['market','marks','account','polymarket','polymarket-us'])
     monitor.add_argument('--once', action='store_true')
     monitor.add_argument('--interval', type=float, default=60)
+    monitor.add_argument('--tick-ms', type=int, choices=(100, 1000), help='universe depth interval in ms (default 100)')
+    monitor.add_argument('--refresh-seconds', type=float, help='universe catalog refresh period (default 600)')
+    monitor.add_argument('--event', help='fixed Kalshi event to record without opening a ledger')
+    monitor.add_argument('--record', type=Path, help='new universe directory, or single-event path with --event')
+    monitor.add_argument('--samples', type=int, help='stop after this many market polls')
+    monitor.add_argument('--stream', action='store_true', help='record Kalshi WebSocket depth between monitor passes')
+    monitor.add_argument('--start', help='inclusive recording start with UTC offset')
+    monitor.add_argument('--stop', help='exclusive recording stop with UTC offset')
+    monitor.add_argument('--clock-offset-ms', type=float, help='measured local minus venue time in milliseconds')
+    monitor.add_argument('--clock-uncertainty-ms', type=float, help='maximum absolute clock error in milliseconds')
+    monitor.add_argument('--retries', type=int, help='transport retries in separate session directories')
+    monitor.add_argument('--chunk-seconds', type=float, help='rotate compressed segments after this duration')
+    monitor.add_argument('--min-free-bytes', type=int, help='preserve this much disk space')
+    monitor.add_argument('--max-bytes', type=int, help='uncompressed byte budget per session')
     dashboard = commands.add_parser('dashboard', help='live portfolio comparison in the browser (read-only)')
     dashboard.add_argument('--host', default='127.0.0.1')
     dashboard.add_argument('--port', type=int, default=8790)
@@ -114,7 +141,80 @@ def main() -> None:
     transfer.add_argument('--amount-cents',type=int,required=True)
     transfer.add_argument('--exchange-index',type=int,default=0)
     args = parser.parse_args()
+    if args.command == 'strategy':
+        try:
+            raise SystemExit(launcher.run(projects[args.id], args.config, args.runs_dir))
+        except (OSError, ValueError) as exc:
+            strategy.error(str(exc))
     logging.basicConfig(level=logging.INFO)
+    if args.command == 'archive':
+        from .kalshi_archive import archive_info, freeze
+        try:
+            print(encode(freeze(args.path, args.freeze) if args.freeze else archive_info(args.path)))
+        except (ValueError, OSError) as exc:
+            archive.error(str(exc))
+        return
+    if args.command == 'monitor':
+        options = (args.tick_ms, args.refresh_seconds, args.event, args.record, args.samples, args.start, args.stop, args.clock_offset_ms,
+                   args.clock_uncertainty_ms, args.retries, args.chunk_seconds, args.min_free_bytes, args.max_bytes)
+        if args.component == 'market' and args.record is None:
+            parser.error('use monitor market --record DIR for depth, or monitor marks for ledger references')
+        if not args.stream and all(value is None for value in options):
+            from .monitor import run_monitor
+            run_monitor(args.runs_dir, 'market' if args.component == 'marks' else args.component, args.interval, args.once)
+            return
+        from .kalshi_market import window
+        from .kalshi_recording import record
+        if args.component == 'market' and args.event is None and args.record is not None:
+            from .kalshi_collection import collect
+            logging.getLogger('httpx').setLevel(logging.WARNING)
+            refresh = 600 if args.refresh_seconds is None else args.refresh_seconds
+            if (args.record.suffix == '.jsonl' or args.samples is not None or not math.isfinite(refresh)
+                    or refresh <= 0 or (args.retries or 0) < 0 or args.clock_offset_ms is not None
+                    or args.clock_uncertainty_ms is not None or args.interval != 60):
+                parser.error('universe recording requires a directory, --refresh-seconds and --tick-ms for cadence')
+            try:
+                collect(args.record, interval_ms=args.tick_ms or 100, refresh=refresh, start=args.start, stop=args.stop,
+                        once=args.once, retries=args.retries or 0,
+                        chunk_seconds=DEFAULT_CHUNK_SECONDS if args.chunk_seconds is None else args.chunk_seconds,
+                        min_free_bytes=DEFAULT_MIN_FREE_BYTES if args.min_free_bytes is None else args.min_free_bytes,
+                        max_bytes=DEFAULT_MAX_BYTES if args.max_bytes is None else args.max_bytes)
+            except (FileExistsError, ValueError) as exc:
+                parser.error(str(exc))
+            return
+        if args.tick_ms is not None or args.refresh_seconds is not None:
+            parser.error('--tick-ms and --refresh-seconds require monitor market --record DIR without --event')
+        if args.component != 'market' or not args.event or args.record is None:
+            parser.error('recording requires monitor market --event TICKER --record PATH')
+        if args.samples is not None and (args.once or args.samples < 1):
+            parser.error('--samples must be positive and cannot be combined with --once')
+        if not math.isfinite(args.interval) or args.interval <= 0:
+            parser.error('recording requires a positive finite --interval')
+        if args.retries is not None and args.retries < 0:
+            parser.error('--retries must be nonnegative')
+        if args.record.suffix == '.jsonl' and (args.retries or args.chunk_seconds is not None):
+            parser.error('retries and rotation require a directory')
+        offset, error = args.clock_offset_ms, args.clock_uncertainty_ms
+        clock = {}
+        if offset is not None or error is not None:
+            if (offset is None or error is None or not math.isfinite(offset)
+                    or not math.isfinite(error) or error < 0):
+                parser.error('provide a finite clock offset and finite nonnegative uncertainty together')
+            clock = {'offset_ms': offset, 'uncertainty_ms': error}
+        try:
+            window(args.start, args.stop)
+        except ValueError as exc:
+            parser.error(str(exc))
+        try:
+            record(args.record, args.event, websocket=args.stream, interval=args.interval,
+                   samples=1 if args.once else args.samples, start=args.start, stop=args.stop, clock=clock,
+                   retries=args.retries or 0,
+                   chunk_seconds=DEFAULT_CHUNK_SECONDS if args.chunk_seconds is None else args.chunk_seconds,
+                   min_free_bytes=DEFAULT_MIN_FREE_BYTES if args.min_free_bytes is None else args.min_free_bytes,
+                   max_bytes=DEFAULT_MAX_BYTES if args.max_bytes is None else args.max_bytes)
+        except FileExistsError as exc:
+            parser.error(str(exc))
+        return
     store = Store(args.runs_dir)
     if args.command == 'pool':
         store.create_pool(args.id, args.venue.replace('-', '_'), args.cash, label=args.label)
@@ -140,16 +240,12 @@ def main() -> None:
         finally:
             store.close()
         return
-    elif args.command == 'monitor':
-        from .monitor import run_monitor
-        run_monitor(str(store.root), args.component, args.interval, args.once)
     elif args.command == 'dashboard':
         import asyncio
+
         from .dashboard import serve
-        try:
+        with contextlib.suppress(KeyboardInterrupt):
             asyncio.run(serve(str(store.root), args.host, args.port, args.interval, args.step))
-        except KeyboardInterrupt:
-            pass
     elif args.command == 'report':
         from .report import generate
         result = generate(str(store.root),args.since,args.until,args.output)

@@ -2,8 +2,8 @@
 
 import httpx
 import pytest
-
 from czquant.kalshi import Kalshi
+from czquant.order_guard import _sending
 from czquant.polymarket import Polymarket
 from czquant.polymarket_us import PolymarketUS
 
@@ -24,13 +24,16 @@ def test_venue_error_logging(venue, statuses, monkeypatch, caplog):
             client = Kalshi(authenticated=False)
             client.http.close()
             client.http = http
-            call = lambda: client.get("/markets", params={"secret": "private-query"})
+            def call():  # pyright: ignore[reportRedeclaration]
+                return client.get("/markets", params={"secret": "private-query"})
         elif venue == "Polymarket":
             client = Polymarket(http=http, min_interval=0)
-            call = lambda: client._request("GET", client.gamma + "/markets", params={"secret": "private-query"})
+            def call():
+                return client._request("GET", client.gamma + "/markets", params={"secret": "private-query"})
         else:
             client = PolymarketUS(http=http, min_interval=0)
-            call = lambda: client.public("/markets", params={"secret": "private-query"})
+            def call():
+                return client.public("/markets", params={"secret": "private-query"})
         if statuses[-1] == 200:
             assert call() == {"message": "venue explanation"}
             assert "HTTP error" not in caplog.text
@@ -57,7 +60,7 @@ def test_kalshi_failed_write_is_not_retried(monkeypatch, caplog):
     client.http.close()
     with httpx.Client(transport=httpx.MockTransport(reject)) as http:
         client.http = http
-        with pytest.raises(httpx.HTTPStatusError):
+        with pytest.raises(httpx.HTTPStatusError), _sending():
             client.create_order({"private": "request-body"})
     assert len(requests) == 1
     assert "Unavailable" in caplog.text

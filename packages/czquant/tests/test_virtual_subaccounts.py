@@ -3,14 +3,22 @@ while others trade, market scopes, netting, lot moves, and reconciliation."""
 from decimal import Decimal as D
 
 import pytest
-
 from czquant import Broker, Store
 from czquant.accounting import portfolio_state
-from czquant.accounts import (allocate, book_reserve_difference, close_sub, members, move_lots, open_sub,
-                              register_kalshi, register_paper, register_polymarket_us, summary)
+from czquant.accounts import (
+    allocate,
+    book_reserve_difference,
+    close_sub,
+    members,
+    move_lots,
+    open_sub,
+    register_kalshi,
+    register_paper,
+    register_polymarket_us,
+    summary,
+)
 from czquant.monitor import account_pass, polymarket_us_pass
 from czquant.operator import map_live
-
 from test_polymarket_us import SLUG, TICKER, FakeUS
 
 
@@ -306,9 +314,9 @@ def test_the_account_monitor_finishes_an_order_once(tmp_path):
     store.db.execute("INSERT INTO orders(id,portfolio_id,run_id,request,context,status,reserved,venue_id) "
                      "VALUES('c1','a','r',?,'{}','acknowledged','5','v1')",
                      ('{"ticker":"M","side":"bid","count":"10","price":"0.4"}',))
-    api.orders = [{"order_id": "v1", "status": "canceled", "fill_count_fp": "0"}]
+    api.orders = [{"order_id": "v1", "status": "canceled", "fill_count_fp": "0"}]  # pyright: ignore[reportAttributeAccessIssue]
     original = api.pages
-    api.pages = lambda path, key, **p: iter(api.orders) if path == "/portfolio/orders" else original(path, key, **p)
+    api.pages = lambda path, key, **p: iter(api.orders) if path == "/portfolio/orders" else original(path, key, **p)  # pyright: ignore[reportAttributeAccessIssue]
     for _ in range(3):
         account_pass(store, api)
     finished = [e for e in store.events("a", kinds=("order",)) if e["data"].get("status") == "canceled"]
@@ -352,5 +360,7 @@ def test_latest_health_returns_the_newest_record_per_component(tmp_path):
     store.append("health", {"component": "account", "status": "healthy"}, at="2100-01-01T00:00:00+00:00")
     store.append("health", {"component": "polymarket_us", "status": "healthy"}, at="2100-01-01T00:00:05+00:00")
     store.append("health", {"component": "account", "status": "degraded"}, at="2100-01-01T00:00:10+00:00")
-    assert store.latest_health("account")["data"]["status"] == "degraded"
-    assert store.latest_health("polymarket_us")["data"]["status"] == "healthy"
+    account, us_health = store.latest_health("account"), store.latest_health("polymarket_us")
+    assert account is not None and us_health is not None
+    assert account["data"]["status"] == "degraded"
+    assert us_health["data"]["status"] == "healthy"

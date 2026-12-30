@@ -28,7 +28,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -148,7 +148,7 @@ class Ledger:
         """
         portfolios = reporting_units(self.store)
         self.units = portfolios
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if not portfolios:
             self._read_new()
             return
@@ -208,7 +208,7 @@ class Ledger:
         if changed:
             self.backfill(resume=False)
         self._read_new()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         rows, appended = [], {}
         for p in units:
             pid = p["id"]
@@ -251,7 +251,8 @@ def _share(rows: list[dict[str, Any]], key: str) -> float | None:
 
 async def serve(root: str | None, host: str = "127.0.0.1", port: int = 8790, interval: float = 5.0,
                 step: float = 300.0) -> None:
-    from websockets.asyncio.server import broadcast, serve as ws_serve
+    from websockets.asyncio.server import broadcast
+    from websockets.asyncio.server import serve as ws_serve
     from websockets.datastructures import Headers
     from websockets.http11 import Response
 
@@ -340,7 +341,7 @@ Unrealized is shown only when every open lot has a midpoint; "marked" covers the
 <script>
 const $=id=>document.getElementById(id);let series={},state=null;
 const num=v=>v===null||v===undefined?null:Number(v);
-const money=v=>{v=num(v);if(v===null)return'<span class="muted">—</span>';const c=v>0.0049?'pos':v<-0.0049?'neg':'';return`<span class="${c}">${v<0?'−':''}$${Math.abs(v).toFixed(2)}</span>`};
+const money=v=>{v=num(v);if(v===null)return'<span class="muted">—</span>';const c=v>0.0049?'pos':v<-0.0049?'neg':'';return`<span class="${c}">${v<0?'\u2212':''}$${Math.abs(v).toFixed(2)}</span>`};
 const pct=v=>v===null||v===undefined?'—':(100*v).toFixed(0)+'%';
 const ago=t=>{if(!t)return'never';const s=(Date.now()-new Date(t))/1000;return s<90?`${s|0}s ago`:s<5400?`${(s/60)|0}m ago`:`${(s/3600).toFixed(1)}h ago`};
 const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();

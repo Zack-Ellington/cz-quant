@@ -1,8 +1,10 @@
 """Conservative limit-price budgets for two-leg Kalshi/Polymarket US baskets."""
-from decimal import Decimal, ROUND_CEILING
-from typing import Any, Callable
+from collections.abc import Callable
+from decimal import ROUND_CEILING, Decimal
+from typing import Any
 
 D = Decimal
+ZERO = D("0")
 
 
 def fee_bound(leg: dict[str, Any], price: Decimal, quantity: int) -> Decimal:
@@ -16,7 +18,7 @@ def cost(leg: dict[str, Any], price: Decimal, quantity: int) -> Decimal:
 
 
 def limit_for(leg: dict[str, Any], quantity: int, budget: Callable[[int], Decimal],
-              fundable: Callable[[Decimal], bool], minimum: Decimal = D("0")) -> Decimal | None:
+              fundable: Callable[[Decimal], bool], minimum: Decimal = ZERO) -> Decimal | None:
     """Highest valid tick funded at full size and safe for every integer partial fill."""
     tick = D(leg["tick"])
     if not tick.is_finite() or tick <= 0:
@@ -39,10 +41,10 @@ def split_limits(legs: list[dict[str, Any]], quantity: int, edge: Decimal,
     originals = [D(leg["limit"]) for leg in legs]
     result = []
     for i, leg in enumerate(legs):
-        def budget(n: int) -> Decimal:
-            costs = [cost(l, p, n) for l, p in zip(legs, originals)]
+        def budget(n: int, i: int = i) -> Decimal:
+            costs = [cost(l, p, n) for l, p in zip(legs, originals, strict=True)]
             return costs[i] + (n * (1 - edge) - sum(costs)) / 2
-        price = limit_for(leg, quantity, budget, lambda p: fundable(leg, p), originals[i])
+        price = limit_for(leg, quantity, budget, lambda p, leg=leg: fundable(leg, p), originals[i])
         if price is None:
             return None
         result.append({**leg, "limit": str(price), "fee": str(fee_bound(leg, price, quantity))})
@@ -50,10 +52,10 @@ def split_limits(legs: list[dict[str, Any]], quantity: int, edge: Decimal,
     # already allocated limit. Tick rounding and pool caps can leave usable slack.
     for i in sorted(range(len(result)), key=lambda i: D(result[i].get("depth", "0"))):
         leg = result[i]
-        def remaining(n: int) -> Decimal:
+        def remaining(n: int, i: int = i) -> Decimal:
             return n * (1 - edge) - sum(cost(other, D(other["limit"]), n)
                                         for j, other in enumerate(result) if j != i)
-        price = limit_for(leg, quantity, remaining, lambda p: fundable(leg, p), D(leg["limit"]))
+        price = limit_for(leg, quantity, remaining, lambda p, leg=leg: fundable(leg, p), D(leg["limit"]))
         if price is not None:
             result[i] = {**leg, "limit": str(price), "fee": str(fee_bound(leg, price, quantity))}
     return result

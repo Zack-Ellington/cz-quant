@@ -14,6 +14,37 @@ the code under the other:
 The live run reads the survival table the paper run builds each night
 (`~/sum-unwind-paper/runs/survival.json`). Each run logs its deploys in `<dir>/deploys.log`.
 
+## Portfolio selection
+
+Before switching to this version, group each existing pool once in its own
+ledger. The paper unit uses portfolio `sum-unwind-paper`. The live unit uses
+portfolio `sum-unwind-live`. Both select the existing pools in the table.
+Setup checks the selection before it switches the checkout. It cannot provision
+a new allocation. For a new paper ledger, follow the
+[paper portfolio setup](../../strategies/kalshi-sum-check-unwind/README.md#run-the-service)
+with these IDs.
+
+For an existing paper ledger, save the following config outside Git and use
+[`czquant portfolios create --config`](../../docs/cli.md) with
+`STRATEGY_RUNS_DIR=$HOME/sum-unwind-paper/runs`. A list of existing pool IDs
+preserves the balances, holdings, history and pool-specific kill switch.
+
+```yaml
+id: sum-unwind-paper
+pools: [kalshi-sum-check-unwind-v3]
+```
+
+For an existing live mapping the operator uses the corresponding config in
+`STRATEGY_RUNS_DIR=$HOME/runs`. Creating this group does not start the service.
+
+```yaml
+id: sum-unwind-live
+pools: [live-sum-check-kalshi]
+```
+
+The ledger determines capital. Remove the old `SUM_LIVE_BANKROLL` entry and
+any `--bankroll` flag before the next live deployment.
+
 ## Deploying
 
 From Git Bash on the PC, in the uncommitted kit folder `~/czquant-runs/vm-sum-unwind/`
@@ -34,7 +65,7 @@ bash deploy.sh --secret ./kalshi.env=sum-unwind/kalshi.env   # also copy a secre
 2. Run `deploy/sum-unwind/remote-setup.sh` from that clone, which
    - stops if the clone has uncommitted changes or the commit is on no branch of origin;
    - live: stops if `sum-live` or `sum-live-monitor` is running, or if `live.env`
-     is missing, not mode 600, or sets no `SUM_LIVE_BANKROLL`;
+     is missing or lacks mode 600 permissions;
    - installs uv with the official installer if it is missing (`UV_VERSION` pins one);
    - runs `uv sync --locked` and `uv run --locked pytest -q` in the strategy;
    - points the run's `cz-quant` symlink at the new clone and logs it in its `deploys.log`;
@@ -73,6 +104,6 @@ Neither step deletes anything; the live ledger `~/runs` is not touched.
 | `ledger_export.py` | daily export and prune of old scan rows (`sum-unwind-export.*`) |
 | `sum-unwind-settle.*` | settles finished paper baskets every 15 minutes |
 | `sum-unwind-survival.*` | nightly gap survival table used by the entry gate |
-| `sum-live.service`, `sum-live-monitor.service`, `live-monitor.sh` | live trader (**real orders**) and its account monitor. `~/sum-unwind/live.env` (mode 600, not in git) sets `SUM_LIVE_BANKROLL` and `SUM_LIVE_ARGS` (e.g. `--hold-trade <id>`; add `--dry-run` to send nothing). Setup installs them for `--run live` but never starts them |
+| `sum-live.service`, `sum-live-monitor.service`, `live-monitor.sh` | live trader (**real orders**) and its account monitor. `~/sum-unwind/live.env` (mode 600, outside Git) sets `SUM_LIVE_ARGS`. Add `--dry-run` to send nothing. Setup installs the units for `--run live` and leaves them stopped. |
 
 Not in git: `vm-host.txt`, secrets, ledgers, `exports/`, logs.

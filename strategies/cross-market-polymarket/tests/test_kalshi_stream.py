@@ -1,10 +1,16 @@
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
+
 import pytest
 from kalshi_stream import KalshiStreamBook
 from stream_book import QuoteUnavailable
-from tests.test_experiments import setup
+
+
+def fake(**fields: Any) -> Any:
+    """A duck-typed stand-in for a venue client."""
+    return SimpleNamespace(**fields)
 
 
 def snapshot(ticker='A', seq=1):
@@ -13,7 +19,7 @@ def snapshot(ticker='A', seq=1):
 
 
 def ready():
-    f = KalshiStreamBook(SimpleNamespace(), ['A', 'B'], 2)
+    f = KalshiStreamBook(fake(), ['A', 'B'], 2)
     f.accept(snapshot()); f.accept(snapshot('B', 2)); f.confirmed_pong()
     return f
 
@@ -69,7 +75,7 @@ def test_gap_reconnects_and_resigns(monkeypatch):
     import json
     from contextlib import contextmanager
     signatures, subscriptions = [], []
-    client = SimpleNamespace(base='https://external-api.kalshi.com/trade-api/v2', headers=lambda *a: signatures.append(a) or {})
+    client = fake(base='https://external-api.kalshi.com/trade-api/v2', headers=lambda *a: signatures.append(a) or {})
     f = KalshiStreamBook(client, ['A', 'B'], 2)
     class Socket:
         def send(self, data): subscriptions.append(data)
@@ -96,7 +102,7 @@ def test_scan_and_submission_have_no_rest_fallback(setup, monkeypatch):
     engine = build(create()); basket = engine.scan()
     assert basket is not None
     tickers = sorted({t for t, _ in engine.pair.contracts('kalshi')})
-    f = KalshiStreamBook(SimpleNamespace(), tickers, 2)
+    f = KalshiStreamBook(fake(), tickers, 2)
     for seq, ticker in enumerate(tickers, 1): f.accept(snapshot(ticker, seq))
     f.confirmed_pong(); engine.kalshi_stream = f
     monkeypatch.setattr(engine.kalshi, 'book', lambda *a: pytest.fail('REST fallback'))
@@ -116,7 +122,7 @@ def test_missing_pong_invalidates_quiet_connection(monkeypatch):
     from contextlib import contextmanager
     clock = [100.0]
     monkeypatch.setattr('kalshi_stream.time.monotonic', lambda: clock[0])
-    client = SimpleNamespace(base='https://external-api.kalshi.com/trade-api/v2', headers=lambda *a: {})
+    client = fake(base='https://external-api.kalshi.com/trade-api/v2', headers=lambda *a: {})
     f = KalshiStreamBook(client, ['A', 'B'], 2)
     class Socket:
         def send(self, data): pass
@@ -141,7 +147,7 @@ def test_connection_loss_after_fill_blocks_hedge_and_preserves_repair(setup, mon
         leg['depth'] = '1' if leg['venue'] == 'kalshi' else '100'
     monkeypatch.setattr(engine, 'price_pair', lambda **_: (basket, 'ok'))
     tickers = sorted({t for t, _ in engine.pair.contracts('kalshi')})
-    f = KalshiStreamBook(SimpleNamespace(), tickers, 2)
+    f = KalshiStreamBook(fake(), tickers, 2)
     for seq, ticker in enumerate(tickers, 1): f.accept(snapshot(ticker, seq))
     f.confirmed_pong(); engine.kalshi_stream = f
     first = min(basket.legs, key=lambda leg: float(leg['depth']))
@@ -157,7 +163,7 @@ def test_connection_loss_after_fill_blocks_hedge_and_preserves_repair(setup, mon
 
 def test_a_snapshot_without_one_side_is_an_empty_side():
     # A decided market: Kalshi omits the side that has no resting orders.
-    f = KalshiStreamBook(SimpleNamespace(), ['A', 'B'], 2)
+    f = KalshiStreamBook(fake(), ['A', 'B'], 2)
     one_sided = snapshot()
     del one_sided['msg']['no_dollars_fp']
     f.accept(one_sided); f.accept(snapshot('B', 2)); f.confirmed_pong()
@@ -169,7 +175,7 @@ def test_a_pong_noticed_late_still_counts(monkeypatch, caplog):
     from contextlib import contextmanager
     clock = [100.0]
     monkeypatch.setattr('kalshi_stream.time.monotonic', lambda: clock[0])
-    client = SimpleNamespace(base='https://external-api.kalshi.com/trade-api/v2', headers=lambda *a: {})
+    client = fake(base='https://external-api.kalshi.com/trade-api/v2', headers=lambda *a: {})
     f = KalshiStreamBook(client, ['A', 'B'], 2)
     calls = []
     class Socket:

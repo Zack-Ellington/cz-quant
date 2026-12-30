@@ -8,15 +8,15 @@ import sqlite3
 import threading
 import uuid
 import warnings
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Iterator
-
+from typing import Any
 
 _clock_lock = threading.Lock()
-_last_time = datetime.min.replace(tzinfo=timezone.utc)
+_last_time = datetime.min.replace(tzinfo=UTC)
 
 
 def utc() -> str:
@@ -26,9 +26,9 @@ def utc() -> str:
     events written back to back share a timestamp and fall on report-window edges.
     Each call is at least one microsecond after the previous one.
     """
-    global _last_time
+    global _last_time  # noqa: PLW0603 -- one process-wide monotonic clock
     with _clock_lock:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if now <= _last_time:
             now = _last_time + timedelta(microseconds=1)
         _last_time = now
@@ -39,7 +39,7 @@ def canonical_time(value: str) -> str:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         raise ValueError("timestamp requires a UTC offset")
-    return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    return parsed.astimezone(UTC).isoformat(timespec="microseconds")
 
 
 def encode(value: Any) -> str:
@@ -62,7 +62,16 @@ LOCK_TIMEOUT_SECONDS = 300
 
 
 class Store:
-    def __init__(self, root: str | Path | None = None):
+    @classmethod
+    def open_existing(cls) -> Store:
+        """Open the ledger named by STRATEGY_RUNS_DIR only when it already exists."""
+        root = os.environ.get("STRATEGY_RUNS_DIR")
+        if not root or not (Path(root).expanduser() / "accounting.sqlite3").is_file():
+            raise ValueError("set STRATEGY_RUNS_DIR to an existing ledger with an active portfolio")
+        return cls(root)
+
+    def __init__(self, root: str | Path | None = None, *, effective_time: Callable[[], float] | None = None):
+        self._effective_time = effective_time
         self.root = Path(root or os.environ.get("STRATEGY_RUNS_DIR", "runs")).expanduser()
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "accounting.sqlite3"
@@ -105,6 +114,12 @@ class Store:
                 metadata TEXT NOT NULL);
         """)
 
+    def timestamp(self) -> str:
+        """Return the current economic timestamp. Replay retains physical recording time separately."""
+        if self._effective_time is None:
+            return utc()
+        return datetime.fromtimestamp(self._effective_time(), UTC).isoformat(timespec="microseconds")
+
     @contextmanager
     def transaction(self) -> Iterator[None]:
         if self.db.in_transaction:
@@ -139,8 +154,9 @@ class Store:
                     raise ValueError(f"conflicting evidence for source {source}")
                 return prior["record_id"]
         identifier, now = uuid.uuid4().hex, utc()
+        effective = canonical_time(at) if at else self.timestamp() if self._effective_time else now
         self.db.execute("INSERT INTO events(record_id,source_key,portfolio_id,run_id,type,effective_at,recorded_at,data) VALUES(?,?,?,?,?,?,?,?)",
-                        (identifier, source, portfolio, run, kind, canonical_time(at) if at else now, now, payload))
+                        (identifier, source, portfolio, run, kind, effective, now, payload))
         return identifier
 
     def create(self, identifier: str, cash: str = "1000", mode: str = "paper", **metadata: Any) -> None:
@@ -164,7 +180,7 @@ class Store:
             if self.db.execute("SELECT 1 FROM portfolios WHERE id=?", (identifier,)).fetchone() or self.db.execute(
                     'SELECT 1 FROM reporting_portfolios WHERE id=?', (identifier,)).fetchone():
                 raise ValueError(f"cash pool or portfolio already exists: {identifier}; reopen it instead")
-            self.db.execute("INSERT INTO portfolios VALUES(?,?,?,?)", (identifier, mode, utc(), encode(metadata)))
+            self.db.execute("INSERT INTO portfolios VALUES(?,?,?,?)", (identifier, mode, self.timestamp(), encode(metadata)))
             self.db.execute('INSERT INTO cash_pools VALUES(?,?)', (identifier, venue))
             if mode == "paper" and fund:
                 self.append("transaction", {"reason": "funding", "cash_delta": str(decimal(cash)),
@@ -188,7 +204,7 @@ class Store:
             if self.db.execute('SELECT 1 FROM portfolios WHERE id=?', (identifier,)).fetchone():
                 raise ValueError('portfolio ID conflicts with a cash pool or legacy portfolio')
             self.db.execute('INSERT INTO reporting_portfolios VALUES(?,?,?,?)',
-                            (identifier, utc(), encode(pools), label))
+                            (identifier, self.timestamp(), encode(pools), label))
 
     def add_to_portfolio(self, identifier: str, pools: list[str]) -> None:
         """Add pools to a reporting portfolio, e.g. a virtual subaccount opened mid-run.
@@ -275,11 +291,10 @@ class Store:
                 args.extend(kinds)
         table = ("events INDEXED BY events_pool_type" if kinds is not None else
                  "events INDEXED BY events_portfolio") if portfolio is not None else "events"
-        sql = f"SELECT * FROM {table}" + (" WHERE " + " AND ".join(conditions) if conditions else "")
+        sql = f"SELECT * FROM {table}" + (" WHERE " + " AND ".join(conditions) if conditions else "")  # noqa: S608 -- fixed table names and ? placeholders
         if split and observations:
-            selected = common + ["type='observation'", "json_extract(data, '$.kind') IN ("
-                                 + ",".join("?" for _ in observations) + ")"]
-            sql += " UNION ALL SELECT * FROM events INDEXED BY events_pool_observation WHERE " + " AND ".join(selected)
+            selected = [*common, "type='observation'", "json_extract(data, '$.kind') IN (" + ",".join("?" for _ in observations) + ")"]
+            sql += " UNION ALL SELECT * FROM events INDEXED BY events_pool_observation WHERE " + " AND ".join(selected)  # noqa: S608 -- fixed columns and ? placeholders
             args.extend([*common_args, *observations])
         return [{**dict(r), "data": json.loads(r["data"])} for r in self.db.execute(sql + " ORDER BY effective_at,sequence", args)]
 

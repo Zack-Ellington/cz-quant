@@ -25,16 +25,14 @@ import concurrent.futures as cf
 import json
 import random
 import statistics
-import sys
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cross-market-polymarket"))
-from history_study import KALSHI, dollars, get, kalshi_markets, ts  # noqa: E402
+from kalshi_history import KALSHI, dollars, get, kalshi_markets, ts
 
-SINCE = datetime(2025, 12, 18, tzinfo=timezone.utc)
-UNTIL = datetime(2026, 12, 18, tzinfo=timezone.utc)
+SINCE = datetime(2025, 12, 18, tzinfo=UTC)
+UNTIL = datetime(2026, 12, 18, tzinfo=UTC)
 GROUPS = {
     "Tennis": ["KXATPMATCH", "KXWTAMATCH", "KXATPCHALLENGERMATCH", "KXITFMATCH", "KXITFWMATCH"],
     "Esports": ["KXCS2MAP", "KXCS2GAME", "KXDOTA2MAP", "KXLOLGAME", "KXVALORANTGAME"],
@@ -121,7 +119,7 @@ def fetch(out: Path, per_series: int, workers: int) -> None:
     (out / "multipliers.json").write_text(json.dumps(multipliers))
     (out / "jobs.json").write_text(json.dumps([[g, e["event"]] for g, e in jobs]))
     with cf.ThreadPoolExecutor(workers) as pool:
-        for n, result in enumerate(pool.map(lambda j: fetch_event(out, j[1]), jobs), 1):
+        for n, _result in enumerate(pool.map(lambda j: fetch_event(out, j[1]), jobs), 1):
             if n % 50 == 0:
                 print(f"  {n}/{len(jobs)}", flush=True)
 
@@ -165,12 +163,12 @@ def analyze(out: Path) -> None:
         data = json.loads(path.read_text())
         s = stats[group]
         for w in range(len(data["windows"])):
-            run, side = 0, None
+            run = 0
             states = minute_states(data, w, multipliers.get(data["series"], 1.0))
             if any(states):
                 s["events"].add(event)
                 s["series"].add(data["series"])
-            for st in states + [None]:
+            for st in [*states, None]:
                 gap = st is not None and (st[0] or st[1])
                 if st is not None:
                     s["minutes"] += 1

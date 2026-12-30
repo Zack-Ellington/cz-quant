@@ -1,6 +1,7 @@
 from decimal import Decimal as D
 
-from slippage import cost, split_limits, second_limit
+import pytest
+from slippage import cost, second_limit, split_limits
 
 
 def legs():
@@ -12,7 +13,7 @@ def test_split_preserves_floor_for_every_partial_quantity():
     original = legs()
     result = split_limits(original, 36, D("0.01"), lambda leg, p: True)
     assert result is not None
-    assert all(D(a["limit"]) > D(b["limit"]) for a, b in zip(result, original))
+    assert all(D(a["limit"]) > D(b["limit"]) for a, b in zip(result, original, strict=True))
     for n in range(1, 37):
         assert sum(cost(l, D(l["limit"]), n) for l in result) <= n * D("0.99")
 
@@ -41,9 +42,6 @@ def test_small_partial_fee_rounding_can_refuse_basket():
 def test_no_second_leg_when_actual_fee_exhausts_budget():
     assert second_limit(legs()[1], 1, D("0.01"), D("0.60"), D("0.40"), lambda p: True) is None
 
-
-from tests.test_experiments import setup
-import pytest
 
 
 @pytest.mark.parametrize("mode", ["paper", "live"])

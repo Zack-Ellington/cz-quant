@@ -1,0 +1,6 @@
+{
+  "live": true,
+  "dry_run": true,
+  "max_apr": 20.0,
+  "poll_seconds": 2.0
+}

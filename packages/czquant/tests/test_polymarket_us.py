@@ -2,16 +2,23 @@
 import base64
 from decimal import Decimal as D
 
-import pytest
 import httpx
+import pytest
 from cryptography.hazmat.primitives.asymmetric import ed25519
-
 from czquant import Broker, Store
 from czquant.live import KalshiLive
 from czquant.monitor import polymarket_us_pass
 from czquant.operator import map_live_cross
-from czquant.polymarket_us import (PolymarketUS, PolymarketUSLive, fee, kalshi_layout, load_key,
-                                   normalize_market, order_body)
+from czquant.order_guard import OrderGuardError, _sending, guard
+from czquant.polymarket_us import (
+    PolymarketUS,
+    PolymarketUSLive,
+    fee,
+    kalshi_layout,
+    load_key,
+    normalize_market,
+    order_body,
+)
 
 SLUG = "aec-nba-bos-sac-2026-11-21"
 TICKER = "PMUS:" + SLUG
@@ -34,7 +41,7 @@ def test_http_error_logs_response_and_preserves_rejection(body, caplog):
     client.http.close()
     with httpx.Client(transport=httpx.MockTransport(reject)) as http:
         client.http = http
-        with pytest.raises(httpx.HTTPStatusError) as caught:
+        with pytest.raises(httpx.HTTPStatusError) as caught, _sending():
             client.private("POST", "/v1/orders", body={"private_request": "not-for-logs"})
     assert caught.value.response.status_code == 403
     assert caught.value.response.text == body
@@ -121,10 +128,11 @@ class FakeUS(PolymarketUS):
         super().__init__("key", ed25519.Ed25519PrivateKey.generate(), min_interval=0, dry_run=dry_run)
         self.sent, self.executions, self.state = [], executions, state
         self.cash, self.held, self.orders, self.market_status = D("500"), {}, {}, "MARKET_STATUS_OPEN"
-        self.settlement = None
+        self.settlement: str | None = None
 
     def private(self, method, path, params=None, body=None):
         if method == "POST" and path == "/v1/orders":
+            assert body is not None
             self.sent.append(body)
             execs = self.executions if self.executions is not None else [
                 {"id": f"e{len(self.sent)}", "lastShares": str(body["quantity"]), "lastPx": {"value": body["price"]["value"]},
@@ -227,6 +235,7 @@ def advancing(us, activity, balance):
 def test_an_advanced_deposit_is_cash_at_once_and_counted_once(live):
     store, us, _ = live
     pending = advancing(us, deposit("PENDING"), {"currentBalance": "551", "depositReservation": "51"})
+    status: dict = {}
     for _ in range(2):
         status = polymarket_us_pass(store, pending)
         assert status["status"] == "healthy", status["discrepancies"]
@@ -266,7 +275,7 @@ def test_two_live_brokers_share_a_portfolio_and_only_kalshi_gets_the_subaccount(
     assert p["status"] == "filled" and D(p["filled"]) == 4
     assert us.sent[0]["intent"] == "ORDER_INTENT_BUY_SHORT" and us.sent[0]["price"]["value"] == "0.86"
     state = poly_broker.state()
-    lot = [lot for lot in state.lots.values() if lot["market"] == TICKER][0]
+    lot = next(lot for lot in state.lots.values() if lot["market"] == TICKER)
     assert lot["side"] == "no" and lot["quantity"] == 4  # Sacramento (NO) at 1 - 0.86
     # 4 x 0.14 + 0.05 fee came out of Polymarket US cash only; Kalshi's waits for its monitor.
     assert state.venue_cash["polymarket_us"] == D("500") - D("0.56") - D("0.05")
@@ -290,8 +299,8 @@ def test_dry_run_signs_but_sends_nothing(live):
     us, kalshi = FakeUS(dry_run=True), FakeKalshi()
     broker = Broker(store, "x:kalshi", KalshiLive(kalshi, dry_run=True))
     poly_broker = Broker(store, "x:polymarket_us", PolymarketUSLive(us))
-    for broker, ticker in ((poly_broker, TICKER), (broker, "KXNBAGAME-26NOV21BOSSAC-BOS")):
-        result = broker.submit({"ticker": ticker, "side": "bid", "count": "4", "price": "0.5",
+    for b, ticker in ((poly_broker, TICKER), (broker, "KXNBAGAME-26NOV21BOSSAC-BOS")):
+        result = b.submit({"ticker": ticker, "side": "bid", "count": "4", "price": "0.5",
                                 "time_in_force": "immediate_or_cancel"})
         assert result["status"] == "dry_run" and result["filled"] == "0"
     assert us.sent == [] and kalshi.sent == []
@@ -336,7 +345,7 @@ def test_the_monitor_settles_paper_lots_without_credentials(tmp_path):
     broker.submit({"ticker": TICKER, "side": "ask", "count": "10", "price": "0.62", "time_in_force": "immediate_or_cancel"})
     assert [lot["side"] for lot in broker.state().lots.values()] == ["no"]  # Kings at 0.38
     unauthenticated = PolymarketUS(min_interval=0)
-    unauthenticated.public = us.public  # type: ignore[method-assign]
+    unauthenticated.public = us.public
     us.market_status, us.settlement = "MARKET_STATUS_RESOLVED", "0"  # Kings win: YES settles at 0
     status = polymarket_us_pass(store, unauthenticated)
     assert status["settled_lots"] == 1 and not broker.state().lots
@@ -493,3 +502,25 @@ def test_kalshi_invalid_cost_evidence_does_not_invent_zero_fees(live, fields):
     assert result['filled'] == '4' and 'execution' not in result
     assert broker.available < broker.state().cash
     assert store.events('x:kalshi', kinds=('observation',), observations=('execution_evidence_unavailable',))
+
+
+class GuardedKalshi(FakeKalshi):
+    """A Kalshi fake that applies the real order guard, as the real client does."""
+
+    def create_order(self, order):
+        guard("Kalshi", "POST", "/portfolio/events/orders")
+        return super().create_order(order)
+
+
+def test_broker_is_the_only_way_through_the_order_guard(live):
+    store, _, _ = live
+    kalshi = GuardedKalshi()
+    with pytest.raises(OrderGuardError):
+        kalshi.create_order({"ticker": "T"})
+    assert kalshi.sent == []
+    broker = Broker(store, "x:kalshi", KalshiLive(kalshi))
+    result = broker.submit({"ticker": "KXNBAGAME-26NOV21BOSSAC-BOS", "side": "bid", "count": "4", "price": "0.55",
+                            "time_in_force": "immediate_or_cancel"})
+    assert result["status"] == "filled" and len(kalshi.sent) == 1
+    with pytest.raises(OrderGuardError):  # the permission ends with the broker's call
+        kalshi.create_order({"ticker": "T"})

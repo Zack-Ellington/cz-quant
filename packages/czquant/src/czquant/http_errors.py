@@ -13,7 +13,8 @@ def raise_for_status(response: httpx.Response, venue: str) -> None:
         response.raise_for_status()
     except httpx.HTTPStatusError:
         text = response.text
-        log.error("%s HTTP error: method=%s path=%s status=%s body=%r truncated=%s",
+        # Not log.exception: the traceback would carry the request URL, query string and all.
+        log.error("%s HTTP error: method=%s path=%s status=%s body=%r truncated=%s",  # noqa: TRY400
                   venue, response.request.method, response.request.url.path,
                   response.status_code, text[:8192], len(text) > 8192)
         raise

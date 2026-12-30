@@ -1,9 +1,10 @@
 """The quote-to-order path: diagnostics after orders, the recheck shortcut, leg order
 and the per-scan record."""
-import pytest
+import itertools
+from typing import Any
 
+import pytest
 import trader
-from tests.test_experiments import setup  # noqa: F401  (fixture)
 
 
 def scans(store):
@@ -87,11 +88,12 @@ def test_only_real_order_clients_are_kept_warm(setup, mode, dry_run):
 
 def test_live_engine_warms_both_venues_order_clients():
     from types import SimpleNamespace as NS
+
     from czquant.kalshi import Kalshi
     from czquant.live import KalshiLive
     from czquant.polymarket_us import PolymarketUS, PolymarketUSLive
     kalshi, us = Kalshi(authenticated=False), PolymarketUS()
-    engine = NS(live=True, cfg=NS(dry_run=False),
+    engine: Any = NS(live=True, cfg=NS(dry_run=False),
                 brokers={"kalshi": NS(adapter=KalshiLive(kalshi)), "polymarket_us": NS(adapter=PolymarketUSLive(us))})
     assert {id(c) for c in trader.Engine.order_clients(engine)} == {id(kalshi), id(us)}
 
@@ -217,7 +219,7 @@ def test_book_updates_between_scans_are_priced_together(setup, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         engine.run()
     publisher.join()
-    gaps = [b - a for a, b in zip(times, times[1:])]
+    gaps = [b - a for a, b in itertools.pairwise(times)]
     assert all(.15 <= g < 1 for g in gaps), gaps  # not one per 5 ms update, nor the 5 s watchdog (Windows clocks tick ~15 ms)
 
 
@@ -228,7 +230,7 @@ def test_min_scan_seconds_must_not_be_negative(setup):
 
 
 def test_recovery_reruns_only_when_the_ledger_changed(setup, monkeypatch):
-    store, create, build = setup
+    _store, create, build = setup
     engine = build(create(), min_edge=.9)  # scans only: nothing traded
     calls = []
     original = engine._recover
@@ -331,6 +333,7 @@ def test_a_pair_with_no_gap_before_fees_skips_sizing_with_the_same_reason(setup,
 
 def test_measured_routes_without_a_gap_price_only_one_set():
     from decimal import Decimal as D
+
     import scan_capture
     from sum_check import Offer
     offers = {"0": [Offer("0", "kalshi", "K", ((D(".50"), D(100)),), fee_multiplier=D(1)),

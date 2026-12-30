@@ -26,9 +26,10 @@ import os
 import sqlite3
 import statistics
 import time
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from czquant.config import load_config
 
@@ -55,7 +56,7 @@ def read(db: sqlite3.Connection, portfolios: Iterable[str], after: int = 0) -> l
     """Orders, scans, rejects and basket results of these pools, in sequence order."""
     pools = list(portfolios)
     rows = db.execute(
-        "SELECT sequence, portfolio_id, type, effective_at, data FROM events WHERE sequence > ? AND portfolio_id IN ("
+        "SELECT sequence, portfolio_id, type, effective_at, data FROM events WHERE sequence > ? AND portfolio_id IN ("  # noqa: S608 -- only ? placeholders
         + ",".join("?" for _ in pools) + ") AND (type = 'order' OR (type = 'observation' AND "
         "json_extract(data, '$.kind') IN ('scan_complete', 'reject', 'basket_execution'))) ORDER BY sequence",
         [after, *pools]).fetchall()
@@ -100,7 +101,7 @@ def row(scan: dict[str, Any], gone: dict[str, Any], pending: list[dict[str, Any]
     read_at = ts(quote["kalshi_read_at"]) if quote.get("kalshi_read_at") else scan["at"]
     gone_quote = gone["data"].get("quote") or {}
     gone_at = ts(gone_quote["kalshi_read_at"]) if gone_quote.get("kalshi_read_at") else gone["at"]
-    out: dict[str, Any] = {k: None for k in FIELDS}
+    out: dict[str, Any] = dict.fromkeys(FIELDS)
     out.update(detected_at=datetime.fromtimestamp(read_at).astimezone().isoformat(timespec="milliseconds"),
                edge_visible_ms=ms(read_at, gone_at), expected_net=(scan["data"].get("basket") or {}).get("net"))
     books = quote.get("books") or {}
@@ -169,13 +170,20 @@ def summary(rows: list[dict[str, Any]]) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--config", required=True, help="experiment config (its portfolio names the pools)")
+    p.add_argument("--config", required=True, help="experiment config with portfolio ID or archived pool mapping")
     p.add_argument("--csv", help="append one row per finished opportunity here")
     p.add_argument("--since", default="", help="only opportunities recorded after this ISO time")
     p.add_argument("--follow", type=float, help="keep running, checking every N seconds")
     a = p.parse_args(argv)
-    pools = list(load_config(a.config)["portfolio"].values())
+    portfolio = load_config(a.config)["portfolio"]
     db = connect(Path(os.environ["STRATEGY_RUNS_DIR"]) / "accounting.sqlite3")
+    if isinstance(portfolio, dict):
+        pools = list(portfolio.values())
+    else:
+        group = db.execute("SELECT pools FROM reporting_portfolios WHERE id=?", (portfolio,)).fetchone()
+        if group is None:
+            p.error(f"unknown portfolio {portfolio}")
+        pools = json.loads(group[0])
     after = 0
     if a.since:
         found = db.execute("SELECT min(sequence) FROM events WHERE recorded_at >= ?", [a.since]).fetchone()[0]

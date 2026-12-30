@@ -1,7 +1,7 @@
 # Kalshi sum check: unwind
 
-The [Kalshi sum check](../kalshi_sum_check/) paper trader, with one change: what
-happens when a basket fills only some of its legs.
+This variant of [Kalshi sum check](../kalshi_sum_check/) repairs partial baskets.
+The service supports paper and live execution. Historical trials are paper only.
 
 The base strategy keeps a partial basket as it is. On 2026-10-28 that left the
 Brewers–Rays Game 4 basket holding 106 Rays contracts with no Milwaukee hedge. The
@@ -21,21 +21,180 @@ Every unwind is recorded as a `basket_unwind` observation that lists, per leg, t
 excess contracts and how many were sold. The selling legs are fills on the same
 `trade_id`, so the shared report and dashboard show the unwind's cost in realized P&L.
 
-## Run
+Discovery checks eligibility again for held events. If an event loses approval,
+fails the event filters or lacks a qualifying payout date, the service and
+replay block new baskets until it qualifies again. They continue to track
+existing positions and allow reduce-only repairs and settlement.
+An inactive leg blocks a new basket unless the venue has finalized or
+settled that leg as NO with a zero YES payout.
 
-Use a separate paper cash pool, so this strategy's results can be compared with
-the base sum check and the retry variant.
+## Replay a recording
 
-```bash
-uv sync
-uv run czquant pool sum-unwind --venue kalshi --cash 1000
-export STRATEGY_RUNS_DIR=... CZQUANT_PORTFOLIO=sum-unwind
-uv run python unwind.py --preset low --feed rest
+Use a sealed [Kalshi market recording](../../docs/services/market-monitor.md).
+Set `KALSHI_HISTORY_DIR` to the [recording root](../../docs/services/market-monitor.md#replay-a-date-range).
+Choose a window within one continuous session. Collection can continue.
+Each trial uses a fresh paper ledger with its own capital and rejects
+`broker.portfolio`. Output paths resolve relative to the YAML.
+For an explicit archive or single-event recording, `market.dataset` still
+accepts a path relative to the YAML.
+All events in one trial compete for the same cash. The strategy ranks
+visible opportunities by descending APR, with event ticker as the tie
+breaker. After each basket it rechecks depth, risk limits, open slots
+and the remaining balance. Recorded payouts release capital for reuse.
+At the cutoff the ledger retains available active books for open holdings
+with their original receipt times. Only actual payouts and fills change cash.
+
+```yaml
+market:
+  source: replay
+  venue: kalshi
+  start: "2026-12-25T22:59:20Z"
+  stop: "2026-12-25T23:00:50Z"
+broker:
+  mode: paper
+  capital: 100
+  output: trial-100
+  latency_ms: 20
+strategy:
+  max_event_frac: 0.20
+  max_sets: 500
+  reserve_frac: 0.30
+  min_gap_age: 0.05
 ```
 
-Every flag of the base trader works here (`--help` lists them). The engine is a
-local copy of the base strategy's modules, presets and `approvals.json`; edit
-them here without affecting the base strategy.
+From the repository root, run two trials on the same recording and window.
+Use capital 1000 and a new output directory in the second config. Each
+command prints the ledger path. Keep other settings identical for the
+[allocation comparison](../../reports/capacity/README.md). To compare strategy
+settings, hold capital constant and add `--rank` to the report command.
+
+```sh
+uv run --locked czquant strategy kalshi-sum-check-unwind --config "$TRIAL_DIR/100.yaml"
+uv run --locked czquant strategy kalshi-sum-check-unwind --config "$TRIAL_DIR/1000.yaml"
+uv run --locked --project reports/capacity python reports/capacity/compare.py \
+  "$TRIAL_DIR/trial-100" "$TRIAL_DIR/trial-1000" --rate 0.05
+```
+
+Date-range replay requires `market.start` and `market.stop` as ISO timestamps
+with a UTC offset. Start is inclusive. Stop is exclusive. Only explicit
+dataset paths support omitted bounds. A growing or interrupted universe
+archive always requires a stop within sealed coverage. Use a window with at least two observations. A trial starts flat
+with the books available at that instant. The trial clock advances through gap timers,
+order arrivals, repair attempts and reconciliation. Settlement requires a
+recorded final payout. An unresolved position remains open. A truncated
+repair prevents trial completion. For chronological evaluation, use the same
+boundary for one window's stop and the next window's start. Keep the later
+window out of parameter selection. Each window starts with fresh capital.
+
+Each config can change the following strategy settings. Fractions are in
+units of one. Time settings use seconds unless the name specifies days
+or milliseconds.
+
+| Decision | Settings |
+|---|---|
+| Allocation limits | `max_sets`, `max_event_frac`, `max_total_frac`, `max_open_events` |
+| Capital reserve | `reserve_frac`, `reserve_min_apr`, `reserve_max_days` |
+| Entry and freshness | `min_gap_age`, `max_feed_lag`, `min_net`, `risk_free`, `min_apr`, `max_apr`, `max_days` |
+| Gap survival | `survival_table`, `min_survival`, `survival_prior`, `miss_loss_frac` |
+| Next entry | `cooldown`, `miss_cooldown` |
+| Repair | `unwind_slippage`, `unwind_delay`, `unwind_attempts`, `reconcile_every`, `reconcile_after` |
+
+- Universe archives use `sampled-websocket-v1`. The broker fills against
+  the last visible depth at arrival, less prior paper consumption. The
+  ledger records the sample interval in milliseconds. Price changes between
+  samples, including cancellations before an order arrives, can be invisible.
+  Treat fill rates and P&L as estimates at the recorded resolution.
+- Single-event REST trials assume displayed depth persists between polls. They measure
+  behavior on samples and cannot resolve brief gaps between them.
+- Single-event WebSocket trials make decisions in local receipt order. A separate
+  execution reader applies exchange-timed changes through each simulated
+  arrival, including changes received later. The manifest must supply
+  `offset_ms` (local minus exchange time) and `uncertainty_ms`. A missing or
+  decreasing exchange timestamp, a future timestamp beyond that bound, or an
+  update within the bound plus 1 ms of an order arrival invalidates the trial.
+  Each arrival also requires a later exchange update beyond that bound.
+
+The ledger records the execution model, source checksums, environment,
+clock evidence and effective settings. All basket legs share one configured
+latency. Trials use recorded series fees and assume no impact on other
+traders. Extra stream confirmation is off. Candidate approvals default to
+empty. To include reviewed candidates, supply lists of event and series
+tickers under `strategy.approvals.events` and `strategy.approvals.series`.
+To enable expected miss losses, set `strategy.survival_table` to a
+frozen table built before the trial with matching `min_gap_age`. Its content
+hash is logged. With that table, `strategy.miss_loss_frac` defaults to 0.024.
+
+## Run the service
+
+The service reads current market data and resumes an existing portfolio. Use
+one active Kalshi trading pool in the selected mode. Other venues stay untouched.
+The broker reads capital and open positions from that pool at each startup.
+Set [STRATEGY_RUNS_DIR](../../docs/cli.md#state-directory) before creating or
+selecting a portfolio. Run the following commands from the repository root.
+
+For a new paper allocation, save this as `portfolio.yaml` outside the checkout.
+If you already have a Kalshi paper pool, use its string ID in `pools` instead
+of the new pool definition to retain its history.
+
+```yaml
+id: sum-paper
+pools:
+  - id: sum-paper-kalshi
+    venue: kalshi
+    cash: 1000
+```
+
+Create the portfolio once. Save a separate `service.yaml` in the same directory.
+This configuration simulates fills with a 20 ms latency using public REST books.
+
+```yaml
+market:
+  source: live
+  venue: kalshi
+  feed: rest
+broker:
+  mode: paper
+  portfolio: sum-paper
+  latency_ms: 20
+strategy:
+  max_sets: 500
+  max_event_frac: 0.20
+  reserve_frac: 0.30
+  min_gap_age: 0.05
+```
+
+```bash
+uv run --locked czquant portfolios create --config "$EXPERIMENT_DIR/portfolio.yaml"
+uv run --locked czquant strategy kalshi-sum-check-unwind --config "$EXPERIMENT_DIR/service.yaml"
+```
+
+On restart, run only the second command. `market.feed` defaults to `auto` and
+also accepts `ws` or `rest`. The paper latency defaults to 300 ms. Strategy
+settings include the sizing and entry parameters above, `unwind_slippage`,
+`unwind_delay`, `unwind_attempts` and a list of `hold_trades` IDs. A
+`survival_table` path resolves relative to the config. By default the service
+reads `approvals.json`. An explicit `strategy.approvals` replaces that list.
+
+**Real orders require explicit live mode.** Select a separately mapped
+[live allocation](../../docs/services/kalshi-broker.md#live-cash-pools) on
+exchange 0, set `broker.mode: live`, remove `latency_ms` and supply that
+portfolio ID. Use `broker.dry_run: true` to record requests without sending
+orders. Live execution otherwise requires credentials and can trade immediately.
+Keep the independent [account monitor](../../docs/services/account-monitor.md)
+running for live fills and settlements. Run `czquant monitor marks` for paper
+settlements.
+
+For direct service flags, run `uv run --locked python unwind.py --help` from
+this strategy directory. Supply `--portfolio sum-paper` or set
+`CZQUANT_PORTFOLIO` to the portfolio ID. Add `--check-portfolio` to print the
+resolved pool without opening a feed or submitting orders. The direct CLI
+defaults to paper. Only `--live` selects live execution.
+
+Use optional `market.start` and `market.stop` (or `--start` and `--stop`) with
+UTC offsets. The process waits until start before opening the service. At stop
+it blocks new baskets and lets active orders and their repairs finish. Use
+either `--stop` or `--duration`. Independent monitors must continue while
+orders or positions remain open.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -45,10 +204,8 @@ them here without affecting the base strategy.
 
 ## Cloud operation
 
-The cloud VM runs this on the websocket feed (`--feed ws --latency 0.2`) with its own ledger
-under `~/sum-unwind/runs`. The deploy kit lives outside the repo in
-`czquant-runs/vm-sum-unwind/`: `bash deploy.sh user@host` installs and starts it, a daily
-timer exports old heartbeats and book snapshots, and a PC task pulls them and prunes the VM.
+See the [deployment kit](../../deploy/sum-unwind/README.md) for service options,
+ledger locations, timers and live safeguards.
 
 Fixes made for streaming (December 2026):
 
@@ -84,7 +241,7 @@ reach the arrival time, the rest thread and ledger overhead); basket write media
 ### Settlement
 
 `sum-unwind-settle.timer` runs `settle_due.py` every 15 minutes. It asks Kalshi for the
-status of every held market and runs one `czquant monitor market` pass only when one is
+status of every held market and runs one `czquant monitor marks` pass only when one is
 final; otherwise it writes nothing. Log: `runs/logs/settle.log`.
 
 Each basket's result is computed from its own fills (`trade_pnls`), because the ledger

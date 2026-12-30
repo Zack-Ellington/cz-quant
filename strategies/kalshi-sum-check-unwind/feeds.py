@@ -44,7 +44,7 @@ def _levels(msg: dict, side: str):
 class LocalBook:
     """One market's bids, keyed by price, from Kalshi's YES and NO perspectives."""
 
-    __slots__ = ("yes", "no", "updated", "snapshot_at", "top_yes", "top_no", "moved")
+    __slots__ = ("moved", "no", "snapshot_at", "top_no", "top_yes", "updated", "yes")
 
     def __init__(self):
         self.yes: dict[float, float] = {}
@@ -55,12 +55,12 @@ class LocalBook:
         self.top_yes = self.top_no = 0.0
         self.moved = True
 
-    def snapshot(self, yes, no):
+    def snapshot(self, yes, no, *, received=None):
         self.yes = {p: q for p, q in yes if q > 0}
         self.no = {p: q for p, q in no if q > 0}
         self.top_yes, self.top_no = max(self.yes, default=0.0), max(self.no, default=0.0)
         self.moved = True
-        self.updated = self.snapshot_at = time.time()
+        self.updated = self.snapshot_at = time.time() if received is None else received
 
     def apply_delta(self, side: str, price: float, delta: float):
         levels = self.yes if side == "yes" else self.no
@@ -95,7 +95,8 @@ class OrderBookStore:
     The engine rebuilds the overlay from open trades in the ledger on start.
     """
 
-    def __init__(self, on_update=None, refill_seconds: float = 300.0):
+    def __init__(self, on_update=None, refill_seconds: float = 300.0, *, now=None):
+        self.now = now or time.time
         self.books: dict[str, LocalBook] = defaultdict(LocalBook)
         # ticker -> {(side, price): [qty, gone_since or None]}
         self.consumed: dict[str, dict[tuple[str, float], list]] = defaultdict(dict)
@@ -115,7 +116,7 @@ class OrderBookStore:
         b = self.books[ticker]
         overlay = self.consumed.get(ticker)
         if overlay:
-            now = time.time()
+            now = self.now()
             for key, entry in list(overlay.items()):
                 side, price = key
                 if price in (b.yes if side == "yes" else b.no):
@@ -127,8 +128,8 @@ class OrderBookStore:
         if self.on_update:
             self.on_update(ticker)
 
-    def snapshot(self, ticker, yes, no):
-        self.books[ticker].snapshot(yes, no)
+    def snapshot(self, ticker, yes, no, *, received=None):
+        self.books[ticker].snapshot(yes, no, received=self.now() if received is None else received)
         self._changed(ticker)
 
     def delta(self, ticker, side, price, delta):
@@ -179,14 +180,15 @@ class OrderBookStore:
         books = [b for b in (self.books.get(t) for t in tickers) if b is not None and b.updated]
         if len(books) != len(tickers):
             return float("inf")
-        times = [time.time() if self._live(b) else b.updated for b in books]
+        now = self.now()
+        times = [now if self._live(b) else b.updated for b in books]
         return max(times) - min(times)
 
     def age(self, ticker) -> float:
         b = self.books.get(ticker)
         if not b or not b.updated:
             return float("inf")
-        return 0.0 if self._live(b) else time.time() - b.updated
+        return 0.0 if self._live(b) else self.now() - b.updated
 
 
 class KalshiWSFeed:
@@ -215,7 +217,8 @@ class KalshiWSFeed:
         self.wanted = set(tickers)
 
     async def _subscribe(self, tickers):
-        assert self._ws is not None
+        if self._ws is None:
+            raise RuntimeError("self._ws not set")
         for i in range(0, len(tickers), SUBSCRIBE_CHUNK):
             chunk = tickers[i : i + SUBSCRIBE_CHUNK]
             cid = self._next_id
@@ -233,7 +236,8 @@ class KalshiWSFeed:
 
     async def _resubscribe(self, sid):
         """Messages were lost on `sid`: cancel it and subscribe every market it carried."""
-        assert self._ws is not None
+        if self._ws is None:
+            raise RuntimeError("self._ws not set")
         tickers = self._sid_tickers.pop(sid, [])
         self._seq.pop(sid, None)
         self._dead.add(sid)
@@ -318,7 +322,7 @@ class KalshiWSFeed:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # network drop, auth refusal, server close
-                log.warning("websocket disconnected: %s", e)
+                log.warning("websocket disconnected: %s", e, exc_info=True)
             self.connected = False
             self.store.stream_since = None  # books age from their last message until resubscribed
             self.reconnects += 1
@@ -361,7 +365,7 @@ class RestPollFeed:
                     books = await asyncio.to_thread(self.client.orderbooks, tickers[i : i + 100])
                 except Exception as e:
                     self.errors += 1
-                    log.warning("orderbook poll failed: %s", e)
+                    log.warning("orderbook poll failed: %s", e, exc_info=True)
                     continue
                 for t, raw in books.items():
                     b = parse_book(raw)

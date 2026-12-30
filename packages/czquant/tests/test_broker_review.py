@@ -3,18 +3,18 @@
 Written in the review of the broker merge (#17). The amend, venue-ID, correction and
 fill-quarantine tests pinned defects found there; they pass with the fixes.
 """
+import contextlib
 import json
 import random
 import threading
-from decimal import Decimal as D, ROUND_CEILING
+from decimal import ROUND_CEILING
+from decimal import Decimal as D
+from typing import ClassVar
 
 import pytest
-
 from czquant import Broker, Store
 from czquant.monitor import account_pass
 from czquant.paper import Paper
-
-
 
 # --------------------------------------------------------------------------- fixtures
 
@@ -214,7 +214,7 @@ def test_amend_or_cancel_refuses_an_order_without_a_venue_id(tmp_path):
     store.append("transaction", {"reason": "funding", "cash_delta": "1000", "external_delta": "1000", "legs": []}, "live")
 
     class LostAck:
-        amended = []
+        amended: ClassVar[list] = []
 
         def create_order(self, order):
             raise TimeoutError("acknowledgement lost")
@@ -233,7 +233,7 @@ def test_amend_or_cancel_refuses_an_order_without_a_venue_id(tmp_path):
 
 
 def test_amend_records_a_durable_audit_trail(tmp_path):
-    store, broker, adapter = live_order(tmp_path)
+    store, broker, _adapter = live_order(tmp_path)
     broker.amend("o1", {"price": "0.42"})
     kinds = [e["data"].get("kind") for e in store.events() if e["type"] == "observation"]
     assert kinds[-2:] == ["amend_intent", "amend_acknowledged"]
@@ -241,7 +241,7 @@ def test_amend_records_a_durable_audit_trail(tmp_path):
 
 
 def test_correcting_a_fill_lets_the_real_fill_book(tmp_path):
-    store, broker, _ = live_order(tmp_path)
+    _store, broker, _ = live_order(tmp_path)
     broker.fill("o1", "10", "0.40", "0.17", "bad-source", {})
     bad = next(iter(broker.state().lots))
     broker.correct([bad], "misattributed fill")
@@ -322,7 +322,7 @@ def test_lost_acknowledgement_is_recovered_from_the_order_list(tmp_path):
 
 
 def test_partial_fill_then_cancel_releases_reservation_only_when_counts_agree(tmp_path):
-    store, broker, adapter = live_order(tmp_path)
+    store, broker, _adapter = live_order(tmp_path)
     broker.cancel("o1")
     assert store.reserved("live") > 0  # still waiting for the venue
     order = {"order_id": "venue-1", "client_order_id": "o1", "status": "canceled", "fill_count_fp": "6"}
@@ -333,7 +333,7 @@ def test_partial_fill_then_cancel_releases_reservation_only_when_counts_agree(tm
 
 
 def test_fill_exceeding_order_count_is_quarantined_not_crash_the_monitor(tmp_path):
-    store, broker, _ = live_order(tmp_path, count="5")
+    store, _broker, _ = live_order(tmp_path, count="5")
     # Venue reports more than we asked for (amend raced, or a bad mapping).
     status = account_pass(store, Account([fill("f1", 8, "0.40", 1)], []))
     assert status["status"] == "degraded"
@@ -379,17 +379,14 @@ def test_cached_state_always_equals_a_full_replay(tmp_path, seed):
             opens = [e["record_id"] for e in store.events("p", kinds=("transaction",))
                      if e["data"].get("legs") and D(e["data"]["legs"][0]["quantity_delta"]) > 0]
             if opens:
-                try:
+                with contextlib.suppress(ValueError):  # would orphan a later close: rolled back
                     broker.correct([rng.choice(opens)], "fixture")
-                except ValueError:
-                    pass  # would orphan a later close: rolled back
         else:
-            with pytest.raises(RuntimeError):
-                with store.transaction():
-                    store.append("transaction", {"reason": "fill", "cash_delta": "-4", "fee": "0", "legs": [
-                        {"market": "M", "side": "yes", "quantity_delta": "10", "price": "0.4"}]}, "p")
-                    broker.state()  # caches the uncommitted row...
-                    raise RuntimeError("abort")  # ...which the rollback must discard
+            with pytest.raises(RuntimeError), store.transaction():
+                store.append("transaction", {"reason": "fill", "cash_delta": "-4", "fee": "0", "legs": [
+                    {"market": "M", "side": "yes", "quantity_delta": "10", "price": "0.4"}]}, "p")
+                broker.state()  # caches the uncommitted row...
+                raise RuntimeError("abort")  # ...which the rollback must discard
         assert same(broker.state(), full(store, "p")), step
 
 

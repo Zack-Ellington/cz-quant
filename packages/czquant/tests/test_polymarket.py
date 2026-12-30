@@ -3,7 +3,6 @@ import json
 from decimal import Decimal as D
 
 import pytest
-
 from czquant import Broker, Store
 from czquant.book import levels
 from czquant.monitor import market_pass, polymarket_pass

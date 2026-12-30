@@ -3,7 +3,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from settle_due import due  # noqa: E402
+from settle_due import due
 
 
 class Api:

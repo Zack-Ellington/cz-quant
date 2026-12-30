@@ -1,7 +1,6 @@
 """The primary account (subaccount 0) as a live portfolio: opt-in, flat, named by omission."""
 import httpx
 import pytest
-
 from czquant import Broker, Store
 from czquant.monitor import account_pass
 from czquant.operator import map_live

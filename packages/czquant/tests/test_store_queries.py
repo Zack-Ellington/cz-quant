@@ -3,6 +3,18 @@ import pytest
 from czquant import Store
 
 
+@pytest.mark.parametrize("root", [None, "", "missing", "."])
+def test_open_existing_never_initializes_a_ledger(tmp_path, monkeypatch, root):
+    monkeypatch.chdir(tmp_path)
+    if root is None:
+        monkeypatch.delenv("STRATEGY_RUNS_DIR", raising=False)
+    else:
+        monkeypatch.setenv("STRATEGY_RUNS_DIR", root)
+    with pytest.raises(ValueError, match="STRATEGY_RUNS_DIR"):
+        Store.open_existing()
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize('pool', [None, 'a'])
 @pytest.mark.parametrize('kinds', [None, (), ('transaction',), ('observation',), ('transaction', 'observation')])
 @pytest.mark.parametrize('observations', [None, (), ('halt',)])
@@ -36,6 +48,7 @@ def test_recovery_query_uses_selective_pool_indexes(tmp_path):
 
 def test_writers_wait_minutes_for_the_ledger_lock(tmp_path):
     import sqlite3
+
     from czquant.store import LOCK_TIMEOUT_SECONDS, Store
     store = Store(tmp_path)
     holder = sqlite3.connect(store.path, timeout=0, isolation_level=None)

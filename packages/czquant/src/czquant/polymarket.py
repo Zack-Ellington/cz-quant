@@ -28,14 +28,14 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Iterator
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any, Iterator
+from typing import Any
 
 import httpx
 
-from .http_errors import raise_for_status
-
 from .broker import Broker
+from .http_errors import raise_for_status
 from .paper import Paper
 from .store import decimal
 
@@ -137,7 +137,7 @@ class Polymarket:
         self._markets: dict[str, tuple[float, dict[str, Any]]] = {}  # token -> (read at, gamma market)
 
     @classmethod
-    def from_env(cls) -> "Polymarket":
+    def from_env(cls) -> Polymarket:
         return cls(os.environ.get("POLYMARKET_GAMMA_URL", GAMMA), os.environ.get("POLYMARKET_CLOB_URL", CLOB))
 
     def _request(self, method: str, url: str, **kwargs: Any) -> Any:

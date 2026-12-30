@@ -2,7 +2,6 @@
 from decimal import Decimal
 
 import pytest
-
 from czquant import Broker, Store
 
 
@@ -49,6 +48,7 @@ def test_one_transaction_records_what_separate_submits_would(tmp_path):
 def test_legs_count_against_the_same_cash_and_one_refusal_records_none(tmp_path):
     b = broker(tmp_path, cash="7")  # each leg reserves 3.00 plus fees: the third does not fit
     orders, refused = b.record_basket([leg("A"), leg("B"), leg("C")], {"trade_id": "t"})
+    assert refused is not None
     assert orders == [] and refused["reason"] == "insufficient_cash" and refused["order"]["ticker"] == "C"
     assert b.orders() == [] and b.available == Decimal(7) and b.adapter.sent == []
     assert [e["data"]["kind"] for e in b.store.events("p", kinds=("observation",))] == ["order_rejected"]
@@ -77,3 +77,34 @@ def test_live_pools_cannot_record_a_basket(tmp_path):
     b.mode = "live"
     with pytest.raises(ValueError, match="paper"):
         b.record_basket([leg("A")])
+
+
+# check_basket: the same cumulative checks, read-only, for live pools whose legs are
+# submitted one by one.
+
+def test_check_basket_refuses_a_basket_whose_legs_together_exceed_the_pool(tmp_path):
+    b = broker(tmp_path, cash="7")  # each leg reserves 3.00 plus fees: the third does not fit
+    refused = b.check_basket([leg("A"), leg("B"), leg("C")])
+    assert refused is not None and refused["reason"] == "insufficient_cash" and refused["order"]["ticker"] == "C"
+    assert b.orders() == [] and b.available == Decimal(7) and b.adapter.sent == []
+    assert [e["data"]["kind"] for e in b.store.events("p", kinds=("observation",))] == ["order_rejected"]
+
+
+def test_check_basket_passes_a_basket_that_fits_and_reserves_nothing(tmp_path):
+    b = broker(tmp_path, cash="7")
+    assert b.check_basket([leg("A"), leg("B")]) is None
+    assert b.orders() == [] and b.available == Decimal(7)
+    assert b.store.events("p", kinds=("observation",)) == []
+    assert b.submit(leg("A"))["status"] == "canceled"  # the broker is usable afterwards
+
+
+def test_check_basket_counts_the_fee_reserve_of_many_cheap_legs(tmp_path):
+    # The 2026-12-29 live basket: 27 legs near 0.001 and one at 0.565, 10 sets each. The
+    # strategy's exact fees made it fit $10.06; the pool reserves 0.0175 a contract per leg
+    # (0.18 a leg), so the legs together need about $14.8 and the big leg was refused.
+    b = broker(tmp_path, cash="10.06")
+    cheap = [leg(f"K-{i}", price="0.003") for i in range(27)]
+    refused = b.check_basket([*cheap, leg("K-BIG", price="0.565")])
+    assert refused is not None and refused["reason"] == "insufficient_cash"
+    assert b.orders() == []
+

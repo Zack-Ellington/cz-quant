@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import json
+import itertools
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -12,7 +12,6 @@ from typing import Any
 from .accounting import State, active_events, combine_states, replay
 from .book import levels
 from .store import Store, decimal, encode, utc
-
 
 # A one-sided book is valued at the middle of its quote range when that range is this
 # tight: a $0.99 YES bid with no seller (the outcome all but decided) marks at $0.995.
@@ -148,14 +147,14 @@ def compare(store: Store, start: str, end: str, recorded: str | None = None) -> 
                             and (last-timestamp(health[-1]['effective_at'])).total_seconds()<=120)
         cashflow = b['contributed'] - a['contributed']
         pnl = b['equity'] - a['equity'] - cashflow if a['equity'] is not None and b['equity'] is not None else None
-        flows = any(current['contributed'] != previous['contributed'] for previous, current in zip(rows, rows[1:]))
+        flows = any(current['contributed'] != previous['contributed'] for previous, current in itertools.pairwise(rows))
         ret = pnl / a['equity'] if complete and not flows and a['equity'] else None
         peak = Decimal(1)
         growth = Decimal(1)
         drawdown = Decimal(0)
         utilization = Decimal(0)
         seconds = Decimal(str((last-first).total_seconds()))
-        for previous, row in zip(rows, rows[1:]):
+        for previous, row in itertools.pairwise(rows):
             if complete:
                 flow = row['contributed'] - previous['contributed']
                 if previous['equity'] > 0:
@@ -164,8 +163,8 @@ def compare(store: Store, start: str, end: str, recorded: str | None = None) -> 
                 drawdown = max(drawdown, (peak-growth)/peak)
                 dt = Decimal(str((timestamp(row['time'])-timestamp(previous['time'])).total_seconds()))
                 utilization += (previous['cost']/previous['equity'] if previous['equity'] else Decimal(0))*dt
-        fills = sum(1 for e in events if e['portfolio_id'] == portfolio and e['type']=='execution' and first < timestamp(e['effective_at']) <= last)
         own = [e for e in events if e['portfolio_id'] in members and first < timestamp(e['effective_at']) <= last]
+        fills = sum(e['type']=='execution' for e in own)
         policies = sorted({e['data']['evidence'].get('policy','live') for e in own if e['type']=='execution'})
         health_coverage = {}
         for component in ('market','account','polymarket_us'):

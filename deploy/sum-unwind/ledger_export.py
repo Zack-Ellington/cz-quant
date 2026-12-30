@@ -24,7 +24,7 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 LEDGER = Path(os.environ.get("STRATEGY_RUNS_DIR", Path.home() / "runs")) / "accounting.sqlite3"
@@ -52,11 +52,11 @@ def sha256(path: Path) -> str:
 def export() -> None:
     EXPORTS.mkdir(parents=True, exist_ok=True)
     after = int(STATE.read_text()) if STATE.exists() else 0
-    cutoff = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     db = connect()
     cols = [r[1] for r in db.execute("PRAGMA table_info(events)")]
     # Highest sequence recorded before the cutoff bounds this file, so files never overlap.
-    upto = db.execute(f"SELECT max(sequence) FROM events WHERE sequence>? AND {WHERE} AND recorded_at<?",
+    upto = db.execute(f"SELECT max(sequence) FROM events WHERE sequence>? AND {WHERE} AND recorded_at<?",  # noqa: S608 -- fixed SQL fragments and ? placeholders
                       (after, *KINDS, cutoff.isoformat())).fetchone()[0]
     if upto is None:
         print("nothing to export")
@@ -65,15 +65,15 @@ def export() -> None:
     data, tmp = EXPORTS / f"{name}.jsonl.gz", EXPORTS / f".{name}.jsonl.gz.part"
     rows = 0
     with gzip.open(tmp, "wt", encoding="utf-8") as out:
-        cur = db.execute(f"SELECT * FROM events WHERE sequence>? AND sequence<=? AND {WHERE} ORDER BY sequence",
+        cur = db.execute(f"SELECT * FROM events WHERE sequence>? AND sequence<=? AND {WHERE} ORDER BY sequence",  # noqa: S608 -- fixed SQL fragments and ? placeholders
                          (after, upto, *KINDS))
         for row in cur:
-            out.write(json.dumps(dict(zip(cols, row)), separators=(",", ":")) + "\n")
+            out.write(json.dumps(dict(zip(cols, row, strict=True)), separators=(",", ":")) + "\n")
             rows += 1
     tmp.rename(data)
     manifest = {"file": data.name, "rows": rows, "after_sequence": after, "upto_sequence": upto,
                 "recorded_before": cutoff.isoformat(), "kinds": KINDS, "sha256": sha256(data),
-                "bytes": data.stat().st_size, "created": datetime.now(timezone.utc).isoformat()}
+                "bytes": data.stat().st_size, "created": datetime.now(UTC).isoformat()}
     (EXPORTS / f"{name}.json").write_text(json.dumps(manifest, indent=1))
     STATE.write_text(str(upto))
     print(f"exported {rows} rows to {data.name} ({data.stat().st_size / 1e6:.1f} MB)")
@@ -85,10 +85,10 @@ BOOKS = ("type='market' AND recorded_at<? AND sequence NOT IN "
 
 def export_books() -> None:
     EXPORTS.mkdir(parents=True, exist_ok=True)
-    cutoff = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     db = connect()
     cols = [r[1] for r in db.execute("PRAGMA table_info(events)")]
-    rows = db.execute(f"SELECT * FROM events WHERE {BOOKS} ORDER BY sequence", (cutoff.isoformat(),)).fetchall()
+    rows = db.execute(f"SELECT * FROM events WHERE {BOOKS} ORDER BY sequence", (cutoff.isoformat(),)).fetchall()  # noqa: S608 -- fixed SQL fragments and ? placeholders
     if not rows:
         print("no book snapshots to export")
         return
@@ -100,11 +100,11 @@ def export_books() -> None:
         return
     with gzip.open(tmp, "wt", encoding="utf-8") as out:
         for row in rows:
-            out.write(json.dumps(dict(zip(cols, row)), separators=(",", ":")) + "\n")
+            out.write(json.dumps(dict(zip(cols, row, strict=True)), separators=(",", ":")) + "\n")
     tmp.rename(data)
     manifest = {"file": data.name, "rows": len(rows), "type": "market", "first_sequence": lo, "last_sequence": hi,
                 "recorded_before": cutoff.isoformat(), "sha256": sha256(data),
-                "bytes": data.stat().st_size, "created": datetime.now(timezone.utc).isoformat()}
+                "bytes": data.stat().st_size, "created": datetime.now(UTC).isoformat()}
     (EXPORTS / f"{name}.json").write_text(json.dumps(manifest, indent=1))
     print(f"exported {len(rows)} book snapshots to {data.name} ({data.stat().st_size / 1e6:.1f} MB)")
 
@@ -118,7 +118,7 @@ def prune_books(path: Path, manifest: dict, data: Path) -> None:
     deleted = 0
     for i in range(0, len(sequences), BATCH):
         chunk = sequences[i:i + BATCH]
-        deleted += db.execute(f"DELETE FROM events WHERE type='market' AND sequence IN ({','.join('?' * len(chunk))})",
+        deleted += db.execute(f"DELETE FROM events WHERE type='market' AND sequence IN ({','.join('?' * len(chunk))})",  # noqa: S608 -- fixed SQL fragments and ? placeholders
                               chunk).rowcount
     db.execute("PRAGMA wal_checkpoint(PASSIVE)")
     data.unlink()
@@ -141,20 +141,21 @@ def prune(name: str) -> None:
         return prune_books(path, manifest, data)
     db = connect()
     lo, hi = manifest["after_sequence"], manifest["upto_sequence"]
-    present = db.execute(f"SELECT count(*) FROM events WHERE sequence>? AND sequence<=? AND {WHERE}",
+    present = db.execute(f"SELECT count(*) FROM events WHERE sequence>? AND sequence<=? AND {WHERE}",  # noqa: S608 -- fixed SQL fragments and ? placeholders
                          (lo, hi, *KINDS)).fetchone()[0]
     if present not in (0, manifest["rows"]):
         sys.exit(f"ledger has {present} matching rows, export has {manifest['rows']}; nothing deleted")
     deleted, start = 0, lo
     while start < hi:  # short transactions so the traders' writes are never held up for long
         end = min(start + BATCH * 4, hi)
-        deleted += db.execute(f"DELETE FROM events WHERE sequence>? AND sequence<=? AND {WHERE}",
+        deleted += db.execute(f"DELETE FROM events WHERE sequence>? AND sequence<=? AND {WHERE}",  # noqa: S608 -- fixed SQL fragments and ? placeholders
                               (start, end, *KINDS)).rowcount
         start = end
     db.execute("PRAGMA wal_checkpoint(PASSIVE)")
     data.unlink()
     path.unlink()
     print(f"pruned {deleted} rows from the ledger; removed {data.name}")
+    return None
 
 
 if __name__ == "__main__":

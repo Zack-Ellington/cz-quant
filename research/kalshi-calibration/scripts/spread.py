@@ -13,7 +13,7 @@ import numpy as np
 from scipy import stats
 
 sys.path.insert(0, "src")
-from calibration.analysis import THRESHOLDS, HOUR, holm, ttest  # noqa
+from calibration.analysis import THRESHOLDS, HOUR, holm, ttest  # noqa: E402
 
 ALPHA = 0.02
 data = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("data")

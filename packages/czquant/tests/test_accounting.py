@@ -1,12 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from decimal import Decimal as D
-from datetime import datetime,timedelta
+from typing import ClassVar
+
 import pytest
 from czquant import Broker, Store
+from czquant.monitor import account_pass, market_pass
 from czquant.paper import Paper
-from czquant.monitor import market_pass, account_pass
 from czquant.report import compare, generate
 from czquant.store import utc
+
 
 class Venue:
     final = False
@@ -171,7 +174,7 @@ def test_collateral_release_is_not_profit(tmp_path):
 
 
 def test_funding_changes_are_not_returns(tmp_path):
-    store,b,_=setup(tmp_path);start=utc()
+    store,_b,_=setup(tmp_path);start=utc()
     store.append('transaction',{'reason':'funding','cash_delta':'100','external_delta':'100','fee':'0','legs':[]},'p')
     metric=compare(store,start,utc())[0][0]
     assert metric['net_pnl']==0 and metric['time_weighted_return']==0 and metric['max_drawdown']==0
@@ -179,14 +182,15 @@ def test_funding_changes_are_not_returns(tmp_path):
 
 
 def test_offline_report_import_has_no_execution_imports():
-    import subprocess,sys
-    result=subprocess.run([sys.executable,'-c',"import czquant.report,sys; assert 'czquant.broker' not in sys.modules; assert 'czquant.kalshi' not in sys.modules"],capture_output=True)
+    import subprocess
+    import sys
+    result=subprocess.run([sys.executable,'-c',"import czquant.report,sys; assert 'czquant.broker' not in sys.modules; assert 'czquant.kalshi' not in sys.modules"],capture_output=True,check=False)
     assert result.returncode==0,result.stderr
 
 def test_live_mapping_and_transfer_idempotency(tmp_path):
     from czquant.operator import map_live, transfer
     class Account:
-        calls=[]
+        calls: ClassVar[list] = []
         def pages(self,*args,**kwargs):return iter([])
         def get(self,*args,**kwargs):return {'balance':10000}
         def request(self,method,path,data): self.calls.append(data);return {'transfer_id':'venue'}

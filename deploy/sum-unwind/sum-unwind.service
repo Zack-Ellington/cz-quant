@@ -3,7 +3,7 @@ Description=Paper Kalshi sum check with unwind (websocket books, cloud)
 After=network-online.target
 
 [Service]
-ExecStart=%h/sum-unwind-paper/cz-quant/deploy/sum-unwind/run.sh
+ExecStart=%h/sum-unwind-paper/cz-quant/deploy/sum-unwind/run.sh --portfolio sum-unwind-paper
 KillSignal=SIGINT
 Restart=on-failure
 RestartSec=30

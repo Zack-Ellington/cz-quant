@@ -9,17 +9,35 @@ dependencies = ["cryptography>=42", "httpx>=0.27", "plotly>=5.24", "websockets>=
 czquant = "czquant.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "basedpyright>=1.30"]
+dev = [
+    "pytest>=8",
+    "basedpyright>=1.30",
+    "import-linter>=2.1",
+    "deptry>=0.23",
+]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.basedpyright]
-typeCheckingMode = "basic"
+typeCheckingMode = "standard"
+reportUnusedVariable = "error"
+reportUnusedImport = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
 venvPath = "."
 venv = ".venv"
-exclude = ["tests", ".venv"]
+exclude = [".venv"]
 
 [tool.uv]
 link-mode = "copy"
+
+[tool.importlinter]
+root_package = "czquant"
+
+[[tool.importlinter.contracts]]
+name = "Reporting never imports execution or venue clients (design principle 7)"
+type = "forbidden"
+source_modules = ["czquant.report", "czquant.dashboard", "czquant.accounting"]
+forbidden_modules = ["czquant.broker", "czquant.live", "czquant.paper", "czquant.kalshi",
+                     "czquant.polymarket", "czquant.polymarket_us", "czquant.operator"]
