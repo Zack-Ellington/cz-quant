@@ -25,7 +25,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from classifier import CANDIDATE_REASON, EXHAUSTIVE, UNKNOWN, classify
-from czquant import Broker, Store, basket, gapgate
+from czquant import Broker, Store, basket, gapgate, ratelimit
 from czquant.accounting import active_events
 from czquant.accounts import active_pools
 from czquant.basket import classify as classify_legs
@@ -128,6 +128,10 @@ class Config:
     # stamped up to this long after detection; give up if the feed is further behind than that.
     confirm_seconds: float = 0.01
     confirm_timeout: float = 0.15
+    # A basket's orders go out one by one at Kalshi's request limit, not together: 28 legs take
+    # about 2 s. Paper and replayed legs arrive at this rate too (0: all at once). Live, the
+    # machine-wide budget sets the pace (czquant.ratelimit) and this is not used.
+    order_rps: float = ratelimit.DEFAULT_RPS
     min_scan_seconds: float = 0.005  # spacing between evaluation passes while prices move
     watchdog_seconds: float = 0.2  # re-try blocked opportunities when no price changes
 
@@ -140,6 +144,19 @@ def load_approvals(path: str = APPROVALS) -> dict:
         return {"events": set(d.get("events") or []), "series": set(d.get("series") or [])}
     except FileNotFoundError:
         return {"events": set(), "series": set()}
+
+
+def riskiest_first(orders: list) -> list:
+    """The order to send a basket's legs in: the price nearest 50 cents first.
+
+    A leg that moves before its order arrives is missed, and the rest are sold back at a loss.
+    Prices near 0 or 1 hardly move; the ones near the middle do, so they must not wait behind
+    twenty one-cent legs. For YES on every leg this is the most expensive leg first.
+    """
+    def swing(order: dict) -> float:
+        price = float(order["price"])
+        return price * (1 - price)
+    return sorted(orders, key=swing, reverse=True)
 
 
 def is_priority(days: float, apr: float, cfg) -> bool:
@@ -948,17 +965,17 @@ class Engine:
                    "gate": (self.episodes.get(r.event) or {}).get("gate")}
         orders = []
         for leg in r.legs:  # IDs set here, so legs can be sent before the basket is recorded
-
             prices = [price for price, qty in leg["levels"] if qty > 0]
             limit = max(prices) if r.side == "long" else min(prices)
             orders.append({"client_order_id": str(uuid.uuid4()), "ticker": leg["ticker"], "side": "bid" if r.side == "long" else "ask",
                 "count": str(r.sets), "price": price_str(limit),
                 "time_in_force": "immediate_or_cancel", "self_trade_prevention_type": "taker_at_cross"})
-        return context, orders
+        return context, riskiest_first(orders)
 
     async def _dispatch(self, r, timing, detected, trade_id, context, orders):
-        # All legs at once, off the event loop: each leg's book is read at nearly the same
-        # moment (sequential legs drifted ~0.4 s apart each) and the feed keeps running.
+        # Every leg on its own thread, off the event loop: no leg waits for another's answer
+        # and the feed keeps running. They leave in the order of `orders`, spaced by the
+        # request limit (live) or `order_rps` (paper).
         loop = asyncio.get_running_loop()
         legs_at: dict[str, list] = {}
         timing["send"] = round((time.time() - detected) * 1000, 1)
@@ -974,8 +991,9 @@ class Engine:
         recorded: Future = self._recorder.submit(self._check_legs if self.cfg.live else self._record_legs, orders, context)
         recorded.add_done_callback(lambda _: timing.__setitem__("recorded", round((time.time() - detected) * 1000, 1)))
         self._sent_trades[trade_id] = time.time()  # left to its own repair for a while
-        results = await asyncio.gather(*(loop.run_in_executor(self._leg_pool, self._send_leg, order, legs_at, recorded, context)
-                                         for order in orders), return_exceptions=True)
+        turns = ratelimit.Turns(len(orders))
+        results = await asyncio.gather(*(loop.run_in_executor(self._leg_pool, self._send_leg, order, legs_at, recorded, context, (turns, i))
+                                         for i, order in enumerate(orders)), return_exceptions=True)
         if status is not None:
             await status
         orders, refused = recorded.result()
@@ -1038,10 +1056,13 @@ class Engine:
     def _check_legs(self, orders, context):
         return orders, self._leg_broker().check_basket(orders)
 
-    def _send_leg(self, order, legs_at: dict, recorded: Future | None = None, context: dict | None = None):
-        """Send one leg once its basket is recorded. Its order arrives `latency` after this
-        thread started. `legs_at` gets when the thread started and its result was in."""
+    def _send_leg(self, order, legs_at: dict, recorded: Future | None = None, context: dict | None = None,
+                  place: tuple[ratelimit.Turns, int] | None = None):
+        """Send one leg once its basket is recorded. A paper order arrives `latency` after this
+        thread started, plus its wait for the legs before it. `place` is its position among them.
+        `legs_at` gets when the thread started and its result was in."""
         started = time.time()
+        turns, i = place or (ratelimit.Turns(1), 0)
         try:
             if recorded is not None:
                 recorded_orders, refused = recorded.result()
@@ -1049,10 +1070,12 @@ class Engine:
                     return None
                 order = next(o for o in recorded_orders if o["client_order_id"] == order["client_order_id"])
             if isinstance(self.broker.adapter, TimedPaper):
-                TimedPaper._local.arrive_at = started + self.broker.adapter._latency
+                queued = i / self.cfg.order_rps if self.cfg.order_rps else 0.0
+                TimedPaper._local.arrive_at = started + self.broker.adapter._latency + queued
             try:
                 if self.cfg.live:
-                    return self._leg_broker().submit(order, context)
+                    with turns.turn(i):
+                        return self._leg_broker().submit(order, context)
                 return self._leg_broker().send_recorded(order)
             finally:
                 TimedPaper._local.arrive_at = None
@@ -1217,6 +1240,8 @@ def main(argv=None, engine_cls=None, add_arguments=None):
                    help=f"highest APR a trade may have, e.g. 20 = 2000%% (default {d.max_apr}; 'none' to unset)")
     p.add_argument("--min-net", type=float, default=d.min_net, help="minimum profit after fees per trade, $ (0.10)")
     p.add_argument("--latency", type=float, default=d.latency, help="seconds between decision and re-check (0.3)")
+    p.add_argument("--order-rps", dest="order_rps", type=float, default=d.order_rps,
+                   help="paper: a basket's orders arrive at this many a second; 0 is all at once (15)")
     p.add_argument("--confirm", type=float, default=d.confirm_seconds,
                    help="streamed books: re-check on everything Kalshi published up to X seconds after detection (0.01)")
     p.add_argument("--cooldown", type=float, default=d.cooldown, help="seconds before trading an event again (30)")

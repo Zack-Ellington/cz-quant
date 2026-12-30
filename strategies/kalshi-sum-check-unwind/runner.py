@@ -150,12 +150,18 @@ class Trial(UnwindEngine):
         self.market.advance_to(at)
 
     async def _wait(self, seconds: float):
-        at = self._now() + seconds + self.cfg.latency
+        await self._arrive(self._now() + seconds + self.cfg.latency)
+
+    async def _arrive(self, at: float):
         if at >= self.end:
-            raise EOFError("repair arrival at or after stop")
+            raise EOFError("order arrival at or after stop")
         await self._advance_to(at)
         if self.execution_books is not None:
             self.execution_books.arrive()
+
+    def _queued(self, i: int) -> float:
+        """How long a basket's order waits for the `i` sent before it."""
+        return i / self.cfg.order_rps if self.cfg.order_rps else 0.0
 
     async def submit_legs(self, orders: list, context: dict) -> list:
         return [self.broker.submit(order, context) for order in orders]
@@ -167,10 +173,15 @@ class Trial(UnwindEngine):
             return {"trade_id": trade_id, "refused": refused}
         self._sent_trades[trade_id] = self._now()
         await self._wait(0)
-        results = [self.broker.send_recorded(order) for order in orders]
+        first, results = self._now(), []
+        for i, order in enumerate(orders):
+            if queued := self._queued(i):
+                await self._arrive(first + queued)
+            results.append(self.broker.send_recorded(order))
         results, outcomes, failure = classify(orders, results)
         self.broker.observe("basket_execution", {"context": context, "outcomes": outcomes,
-                                               "timing_ms": {"arrival": self.cfg.latency * 1000}})
+                                               "timing_ms": {"arrival": self.cfg.latency * 1000,
+                                                             "last_arrival": round((self._now() - self._sent_trades[trade_id]) * 1000, 1)}})
         if failure is not None:
             raise failure
         if len({Decimal(o["filled"]) for o in outcomes}) > 1:
@@ -221,7 +232,7 @@ class Trial(UnwindEngine):
                 reason = why if final is None else "side_flipped"
             else:
                 reason, _ = self._entry_check(final, age, lag)
-                arrival = self._now() + cfg.latency
+                arrival = self._now() + cfg.latency + self._queued(len(final.legs) - 1)
                 if not reason and arrival >= self.end:
                     reason = "outside_capture"
                 if not reason:
@@ -368,7 +379,7 @@ def run(path: Path) -> Path:
     allowed = {"max_sets", "max_event_frac", "reserve_frac", "min_gap_age", "min_net", "risk_free",
                "max_total_frac", "max_open_events", "reserve_min_apr", "reserve_max_days", "min_apr", "max_days",
                "min_survival", "miss_loss_frac", "survival_prior", "max_feed_lag", "reconcile_every", "reconcile_after",
-               "max_apr", "unwind_slippage", "unwind_delay", "unwind_attempts", "cooldown", "miss_cooldown"}
+               "max_apr", "unwind_slippage", "unwind_delay", "unwind_attempts", "cooldown", "miss_cooldown", "order_rps"}
     approvals = _approvals(settings.pop("approvals", {}))
     table = settings.pop("survival_table", None)
     if table is None and {"min_survival", "miss_loss_frac", "survival_prior"} & settings.keys():

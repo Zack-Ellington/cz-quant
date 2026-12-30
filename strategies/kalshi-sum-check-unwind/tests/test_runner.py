@@ -32,6 +32,7 @@ def poll(seconds, *, miss=False, final=False, gap=True):
 
 
 def config(tmp_path, rows, capital=100, mode="paper", *, clock=None, window=None, **settings):
+    """Legs arrive together unless a test sets `order_rps`: most of these check exact arrival times."""
     path = tmp_path / f"{capital}.yaml"
     policy = "websocket" if rows and "stream" in rows[0] else "rest"
     tape = tmp_path / "event.jsonl"
@@ -41,7 +42,7 @@ def config(tmp_path, rows, capital=100, mode="paper", *, clock=None, window=None
                 data.write(row)
     path.write_text(json.dumps({"market": {"source": "replay", "dataset": "event.jsonl", **(window or {})},
                                "broker": {"capital": capital, "mode": mode, "latency_ms": 20, "output": str(capital)},
-                               "strategy": settings}))
+                               "strategy": {"order_rps": 0, **settings}}))
     return path
 
 
@@ -82,6 +83,28 @@ def test_arrival_after_leg_disappears_unwinds(tmp_path):
     assert [e["effective_at"][-12:] for e in facts if e["type"] == "execution"] == ["070000+00:00", "090000+00:00"]
 
 
+def test_replayed_legs_arrive_one_by_one(tmp_path):
+    facts = events(config(tmp_path, [poll(0), poll(1), poll(2, final=True)], order_rps=15))
+    fills = [e["effective_at"][-12:] for e in facts if e["type"] == "execution"]
+    assert fills == ["070000+00:00", "136667+00:00"]
+    timing = next(e["data"]["timing_ms"] for e in facts if e["data"].get("kind") == "basket_execution")
+    assert timing == {"arrival": 20.0, "last_arrival": 86.7}
+
+
+def test_a_later_leg_misses_a_price_that_moved_after_the_first_arrived(tmp_path):
+    rows = [poll(0), poll(0.1, miss=True), poll(1), poll(2, final=True)]
+    together = events(config(tmp_path, rows, capital=100))
+    assert not any(e["data"].get("kind") == "basket_unwind" for e in together)
+    paced = events(config(tmp_path, rows, capital=101, order_rps=15))
+    assert any(e["data"].get("kind") == "basket_unwind" for e in paced)
+
+
+def test_a_basket_whose_last_leg_would_arrive_after_the_capture_is_not_sent(tmp_path):
+    facts = events(config(tmp_path, [poll(0), poll(0.1)], order_rps=15))  # legs at 0.070 and 0.137 s
+    assert not any(e["type"] == "order" for e in facts)
+    assert any(e["data"].get("reason") == "outside_capture" for e in facts)
+
+
 def test_gap_closes_before_timer_or_appears_too_late(tmp_path):
     facts = events(config(tmp_path, [poll(0), poll(0.04, gap=False), poll(1), poll(1.06)]))
     assert not any(e["type"] == "order" for e in facts)
@@ -99,7 +122,7 @@ def test_truncated_repair_cannot_complete(tmp_path):
 
 
 @pytest.mark.parametrize("kwargs", [{"mode": "live"}, {"capital": -100}, {"max_sets": 1.5},
-                                    {"max_event_frac": 1.1}, {"unknown": 1}, {"min_net": float("nan")},
+                                    {"max_event_frac": 1.1}, {"unknown": 1}, {"min_net": float("nan")}, {"order_rps": -1},
                                     {"max_total_frac": 1.1}, {"max_open_events": 1.5},
                                     {"approvals": {"series": "A"}}, {"approvals": {"typo": []}}])
 def test_invalid_run_creates_no_pool(tmp_path, kwargs):
@@ -549,5 +572,5 @@ def test_unresolved_inactive_middle_strike_blocks_reentry(tmp_path):
         archive.write({"kind": "heartbeat", "at": START + 0.26})
     facts = events(path)
     orders = [e["data"]["order"]["ticker"] for e in facts if e["type"] == "order" and e["data"]["status"] == "intent"]
-    assert orders == ["L", "M", "H"], orders
+    assert orders == ["L", "H", "M"], orders  # one basket, the 46 cent legs first
     assert baskets(facts) == ["E"]
