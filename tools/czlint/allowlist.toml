@@ -375,6 +375,14 @@ added = "2026-12-25"
 
 [[allow]]
 rule = "CZ015"
+path = "strategies/kalshi-sum-check-unwind/history_engine.py"
+count = 1
+reason = "Study: reads the downloaded price history read-only (mode=ro), not a ledger."
+owner = "Zack-Ellington"
+added = "2026-12-30"
+
+[[allow]]
+rule = "CZ015"
 path = "reports/cross-market/cross_market_dashboard.py"
 count = 3
 reason = "Dashboard reads the ledger read-only (mode=ro)."

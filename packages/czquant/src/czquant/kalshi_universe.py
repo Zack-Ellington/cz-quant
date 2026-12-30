@@ -89,11 +89,11 @@ class KalshiUniverse:
         if self._markets.keys() - members.keys():
             raise ValueError("unresolved market missing from refresh")
         self._markets = members
-        if self._depth is None:
+        if self._depth is None and wanted:
             self._depth = KalshiDepth(list(wanted))
-        else:
+        elif self._depth is not None:
             self._depth.wanted.update(wanted)
-        self._unseen = wanted - self._depth.books.keys()
+        self._unseen = wanted - self._depth.books.keys() if self._depth is not None else wanted
         self.discovery = True
         self.changed.update(members)
 
@@ -115,7 +115,7 @@ class KalshiUniverse:
                         self.discovery = True
                         self.refresh = None
         elif kind == "ready":
-            if self._unseen or not self._markets:
+            if self._unseen:
                 raise ValueError("missing opening depth")
             self._ready = True
         elif kind == "lifecycle":

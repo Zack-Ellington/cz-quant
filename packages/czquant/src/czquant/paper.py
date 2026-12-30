@@ -24,6 +24,15 @@ class Paper:
         self._fee_schedule = fee_schedule
         self.series: dict[str, Any] = {}
 
+    @staticmethod
+    def replenish(broker: Broker, tickers: list[str]) -> None:
+        """Restore displayed paper liquidity for these markets in this broker's pool."""
+        store = broker.store
+        with store.transaction():
+            if store.db.execute("SELECT 1 FROM sqlite_master WHERE name='consumed'").fetchone():
+                store.db.executemany("DELETE FROM consumed WHERE portfolio=? AND market=?",
+                                    [(broker.pool_id, ticker) for ticker in tickers])
+
     def fee_schedule(self, market: dict[str, Any]) -> dict[str, Any]:
         """Use the supplied reader, or fetch and cache the market's Kalshi series."""
         if self._fee_schedule is not None:
