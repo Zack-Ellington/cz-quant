@@ -1,0 +1,52 @@
+id: kalshi-sum-check
+title: Buy (or sell) every outcome of an exhaustive Kalshi event when the prices don't add up to $1
+claim: >
+  In Kalshi events whose markets are mutually exclusive and exhaustive, exactly one YES
+  pays $1, so when the asks walked to a target size sum below $1 after fees (long), or
+  the bids sum above $1 after fees (short), buying every leg locks in the difference.
+mechanism: >
+  Each outcome's order book is quoted separately; no participant is obliged to keep the
+  whole set priced consistently, so the sum drifts away from $1 when one leg moves.
+falsified_if:
+  - Gaps that survive fees are too rare or too small to cover the capital locked until settlement.
+  - Legs cannot be filled together often enough; partial baskets carry unhedged exposure.
+
+author: user                  # recorded on 2026-12-21: the sum-check idea was user generated
+lineage: []
+origin:
+  kinds: [theory]
+  sources: [strategies/kalshi_sum_check/README.md]
+
+operational:
+  venues: [kalshi]
+  market_groups: [all mutually exclusive, exhaustive events]
+  legs: 2 or more, sent together
+  order_type: IOC per leg (paper simulation)
+  latency_budget_ms: null     # not measured for the base trader
+  data: REST polling or websocket books
+  holding: until settlement
+  capital_per_trade: per-preset size
+  capital_total: paper pool
+  turnover: low; capital locked until settlement
+  host: laptop (paper)
+  shared_parts: [czquant broker and ledger, market monitor]
+  new_parts_needed: []
+
+goals:                        # written 2026-12-22 when the bank was created, after the fact
+  paper: complete baskets with positive net after fees across market groups
+  live: superseded by kalshi-sum-check-unwind before any live run
+  scale_when: not applicable; superseded
+  kill_when: a partial basket can lose more than the basket's edge (it did, see the unwind variant)
+
+status:
+  stage: retired
+  since: 2026-10-28
+  owner: user
+  reason: superseded by kalshi-sum-check-unwind after a partial basket held unhedged exposure (2026-10-28)
+  decision_log:
+    - 2026-10-24 paper trader added (commit 51450ba)
+    - "2026-10-28 superseded: the Brewers–Rays Game 4 basket filled one side only (106 Rays, no Milwaukee hedge)"
+evidence:
+  code: [strategies/kalshi_sum_check]
+lessons:
+  - A basket that fills only some legs is a directional bet; keeping it as is turns an arbitrage into a gamble.

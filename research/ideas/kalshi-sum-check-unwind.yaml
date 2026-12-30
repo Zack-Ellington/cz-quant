@@ -1,0 +1,73 @@
+id: kalshi-sum-check-unwind
+title: Kalshi sum check that sells back partial baskets
+claim: >
+  In Kalshi events with exhaustive, mutually exclusive outcomes, ask-sum gaps below $1
+  after fees appear across rates, economics, earnings-date and index-range events; once
+  a gap is 50 ms old it usually survives our ~150 ms send time, and selling back the
+  excess of a partial basket keeps the cost of misses small enough to leave the
+  strategy profitable on capital locked until settlement.
+mechanism: >
+  Each outcome's book is quoted separately and nobody keeps the whole set priced; gaps
+  in slow-moving event groups (rates, economics, earnings dates) last minutes, unlike
+  in-game sports where they close within 50 ms.
+falsified_if:
+  - Survival of gaps that reach 50 ms falls below 60% over 200 gaps.
+  - Realized profit per settled live basket is below zero over 30 settled baskets.
+  - Missed baskets cost more than the edge of the complete ones over the same period.
+
+author: user                  # recorded on 2026-12-21: user generated
+lineage:
+  - {idea: kalshi-sum-check, relation: fix}
+origin:
+  kinds: [theory, research, loop-feedback]
+  sources:
+    - strategies/kalshi-sum-check-unwind/README.md
+    - Brewers–Rays Game 4 partial basket, 2026-10-28 (kalshi_sum_check paper run)
+    - strategies/kalshi-sum-check-unwind/sum_history.py year study (1,348 events, 2026-12-19)
+    - survival table from kalshi-sum-check-unwind-v2 and v3 paper pools (2026-12-19)
+
+operational:
+  venues: [kalshi]
+  market_groups: [rates, economics, earnings dates, index ranges, other non-live-game events]
+  excluded: [live tennis, esports, team-sport games (gaps close within 50 ms)]
+  legs: 2-12, sent together; partial fills repaired by selling back the excess
+  order_type: taker IOC; reduce-only IOC sell-backs
+  latency_budget_ms: 150      # detection to all legs sent; measured ~110-130 ms
+  data: streamed Kalshi order books (websocket)
+  holding: until settlement (days to weeks)
+  capital_per_trade: $20 cap per event
+  capital_total: $100 live pool (Kalshi subaccount 1)
+  turnover: low; capital locked until settlement
+  host: GCP VM e2-highcpu-2 (us-east4); fits (~3% CPU)
+  shared_parts: [czquant broker and ledger, KalshiLive, TimedPaper, gapgate, account monitor, reconcile loop]
+  new_parts_needed: []
+
+goals:                        # written 2026-12-22 when the bank was created, after live start
+  paper: met before live (v3 paper pool, 12 of 12 baskets fully filled)
+  live: 30 settled baskets with realized APR per capital-day >= 8% and missed-basket loss below 0.024 of capital
+  scale_when: live goals met with no open incidents; next step $250 (user approves)
+  kill_when: two consecutive losing weeks of settled baskets, or all-leg fill rate below 60% over 50 baskets
+
+status:
+  stage: live
+  since: 2026-12-21
+  owner: user
+  decision_log:
+    - 2026-10-28 unwind variant added after the base trader's partial basket (commit 609df56)
+    - 2026-12-19 entry gates added (gap age, feed freshness, survival); live tennis, esports and team-sport games excluded
+    - 2026-12-20 paper v3 met its bar (12 of 12 baskets fully filled)
+    - 2026-12-21 live approved by user on Kalshi subaccount 1 with $100
+    - 2026-12-21 first live basket stranded one leg (price format bug); position sold by the user, -$2.04; fixed (PR #50)
+    - "2026-12-21 three complete live baskets: KXMETAEARN-Q42026, KXINXVSINXEW-26DEC31, KXLLMH2H-26DEC31METAOPEN"
+evidence:
+  pools: [kalshi-sum-check-unwind-v2, kalshi-sum-check-unwind-v3, live-sum-check-kalshi]
+  tables: ["VM: ~/sum-unwind/runs/survival.json (nightly)"]
+  prs: [50, 56]
+  code: [strategies/kalshi-sum-check-unwind]
+lessons:
+  - Gaps in rates and economics events lasted 2+ minutes in 88% of cases (year study); live tennis, esports and team-sport games closed within 50 ms.
+  - Gaps that are already 50 ms old survive another 150 ms far more often (84% of 67 in paper) than new ones (32%).
+  - A missed basket costs about 2.4% of its capital on average once sold back.
+  - Kalshi refuses prices with fewer than two decimals ("0.2"); a refused leg after another fills strands a position.
+  - Live pools record each order as it is sent; whole-basket recording is a paper-only feature.
+  - Restarts must recover one-sided positions from the ledger (reconcile loop), not only from the basket in flight.
