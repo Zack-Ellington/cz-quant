@@ -22,7 +22,7 @@ def _recordings(root: Path) -> Iterator[tuple[Path, Row]]:
         _check_manifest(meta)
         if (any(not isinstance(meta.get(k), str) or not meta[k].strip() for k in ("session", "environment"))
                 or not isinstance(meta.get("clock"), dict)
-                or type(meta.get("interval_ms")) is not int or meta["interval_ms"] <= 0
+                or type(meta.get("interval_ms")) is not int or meta["interval_ms"] < 0
                 or any(type(meta.get(k)) not in (float, int) or not math.isfinite(meta[k]) for k in ("start", "end"))
                 or meta["start"] > meta["end"]):
             raise ValueError(f"invalid Kalshi history manifest in {path}")

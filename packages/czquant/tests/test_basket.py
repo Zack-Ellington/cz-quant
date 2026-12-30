@@ -40,6 +40,66 @@ def test_stranded_reads_each_legs_own_contract():
     assert basket.stranded(lots, hold={"t"}) == []
 
 
+def _tx(record, reason, market, delta, cash, trade=None, side="yes", **context):
+    context = {**({"trade_id": trade} if trade else {}), **context}
+    return {"type": "transaction", "record_id": record, "data": {"reason": reason, "cash_delta": cash, "context": context,
+            "legs": [{"market": market, "side": side, "quantity_delta": delta, "price": "0"}]}}
+
+
+def test_own_lots_take_a_sale_from_its_own_trade_then_the_oldest():
+    legs = [{"ticker": "A", "contract": "YES", "qty": 10}, {"ticker": "B", "contract": "YES", "qty": 10}]
+    events = [_tx("1", "fill", "A", "10", "-4", "old", intended_legs=legs), _tx("2", "fill", "B", "10", "-5", "old", intended_legs=legs),
+              _tx("3", "fill", "A", "6", "-3", "new", intended_legs=legs), _tx("4", "fill", "A", "-4", "1.6", "new", repair="unwind")]
+    lots, settled = basket.own_lots(events)
+    assert {i: (lot["quantity"], lot["cost"]) for i, lot in lots.items()} == {"1": (10, 4), "2": (10, 5), "3": (2, 1)}
+    assert settled == set()
+    [s] = basket.stranded(lots, settled=settled)
+    assert (s["trade_id"], s["ticker"], s["excess"], s["entry"]) == ("new", "A", Decimal(2), 0.5)
+    # More than the trade holds, or a sale with no trade: the rest comes from the oldest lots, as in the pool.
+    lots, _ = basket.own_lots([*events, _tx("5", "fill", "A", "-3", "1", "new"), _tx("6", "fill", "A", "-1", "0.4")])
+    assert {i: lot["quantity"] for i, lot in lots.items()} == {"1": 8, "2": 10}
+    lots, settled = basket.own_lots([*events, _tx("7", "settlement", "A", "-12", "0", "old")])
+    assert {i: lot["quantity"] for i, lot in lots.items()} == {"2": 10} and settled == {"A"}
+    assert basket.stranded(lots, settled=settled) == []
+
+
+def test_own_lots_hold_what_the_pool_holds_in_every_market():
+    """Only the split between trades may differ from the pool's own accounting."""
+    from czquant.accounting import replay
+    rng = random.Random(7)
+    for _ in range(50):
+        events, held = [], {}
+        for n in range(40):
+            key = market, side = rng.choice("AB"), rng.choice(["yes", "no"])
+            if held.get((market, "no" if side == "yes" else "yes")):
+                continue
+            sell = bool(held.get(key)) and rng.random() < 0.5
+            qty = rng.randint(1, held[key]) if sell else rng.randint(1, 9)
+            held[key] = held.get(key, 0) + (-qty if sell else qty)
+            tx = _tx(str(n), "fill", market, str(-qty if sell else qty), "1" if sell else "-1", rng.choice(["x", "y", None]), side)
+            events.append({**tx, "effective_at": str(n)})
+        totals = [{}, {}]
+        for total, lots in zip(totals, (replay(events).lots, basket.own_lots(events)[0]), strict=True):
+            for lot in lots.values():
+                key = lot["market"], lot["side"]
+                total[key] = total.get(key, 0) + lot["quantity"]
+        assert totals[0] == totals[1] == {k: v for k, v in held.items() if v}
+
+
+def test_one_sided_reads_no_transactions_while_the_lots_are_even(tmp_path, monkeypatch):
+    h = Harness(tmp_path, make_engine)
+    engine, fake, _ = h.setup("live", unwind_attempts=0)
+    from czquant.replay import basket as priced
+    engine.execute(priced(h, 10))
+    reads = []
+    monkeypatch.setattr(basket, "own_lots", lambda events: reads.append(len(events)) or ({}, set()))
+    assert basket.one_sided(engine.broker) == [] and reads == []
+    fake.script[h.tickers[1]] = [4]
+    engine.execute(priced(h, 10))
+    basket.one_sided(engine.broker)
+    assert reads == [5]  # the funding and four fills
+
+
 def test_quote_charges_fees_and_hurdle():
     opp = Opportunity("E", [Leg("A", "bid", [(0.40, 100)]), Leg("B", "bid", [(0.50, 100)])], 1.0, 365.0)
     q = quote(opp, 10, 0.05)

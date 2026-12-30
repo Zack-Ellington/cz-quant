@@ -59,6 +59,11 @@ def test_history_includes_warmup_and_excludes_all_cutoff_rows(tmp_path):
     assert history(root, at(101), at(101.5))[1]["manifest_sha256"] != info["manifest_sha256"]
 
 
+def test_history_accepts_real_time_recordings(tmp_path):
+    record(tmp_path / "raw", 101, 102, interval=0)
+    assert history(tmp_path, at(100), at(102))[1]["interval_ms"] == 0
+
+
 def test_live_growth_freeze_and_completion_do_not_change_history(tmp_path):
     root = tmp_path / "capture" / "session-0001"
     root.parent.mkdir()
