@@ -106,7 +106,10 @@ class Config:
     unknown_mid_gap: float = 0.10
     # Paper fills stay netted from the book until their level has been gone this long.
     refill_seconds: float = 300.0
-    # UNKNOWN candidate lists (elections, nominations) trade only if listed in approvals.json.
+    # UNKNOWN events may not list the winner: YES on every leg then pays nothing. Of 143 such
+    # events with a gap (Jul-Dec 2026), 8 did. So YES baskets need the event or its series in
+    # approvals.json. NO baskets only need at most one winner and stay allowed, except on
+    # candidate lists (elections, nominations), where both sides need it. False trades them all.
     require_candidate_approval: bool = True
     # R2 reserve: this share of equity is kept for priority trades (settling within
     # reserve_max_days AND at or above reserve_min_apr). General trades can only use
@@ -130,7 +133,7 @@ class Config:
 
 
 def load_approvals(path: str = APPROVALS) -> dict:
-    """{"events": [...], "series": [...]} of candidate-list events you've read and approved."""
+    """{"events": [...], "series": [...]} of UNKNOWN events whose rules you've read and approved."""
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
@@ -620,6 +623,7 @@ class Engine:
             s = series.get(ev.get("series_ticker"), {})
             uni[tk] = {"title": ev.get("title"), "series": ev.get("series_ticker"), "category": ev.get("category"),
                        "eligible": bool(eligible),
+                       "approved": approved or not self.cfg.require_candidate_approval,
                        "class": cls, "class_reason": why, "settle_ts": settle_ts, "settle_source": settle_source,
                        "numeric": why.startswith("numeric"),
                        "fee_mult": float(s.get("fee_multiplier", 1)),
@@ -670,6 +674,8 @@ class Engine:
             return "settle_time_passed"
         if quote and sorted(leg["ticker"] for leg in quote.legs) != sorted(u["tickers"]):
             return "membership_changed"
+        if quote and quote.side == "long" and u["class"] != EXHAUSTIVE and u.get("approved") is not True:
+            return "may_not_list_winner"
         return None
 
     def evaluate(self, event, max_capital=None) -> tuple[Quote | None, str]:
@@ -691,9 +697,11 @@ class Engine:
         self.counters["evaluations"] += 1
 
         def run(cap):
-            return best_quote(event, u["tickers"], books, u["fee_mult"], days,
-                              self.cfg.risk_free, self.cfg.max_sets, max(cap, 0.0), self.cfg.min_net,
-                              self.cfg.min_apr, self.cfg.max_apr)
+            q, why = best_quote(event, u["tickers"], books, u["fee_mult"], days,
+                                self.cfg.risk_free, self.cfg.max_sets, max(cap, 0.0), self.cfg.min_net,
+                                self.cfg.min_apr, self.cfg.max_apr)
+            block = self._entry_block(event, q) if q else None
+            return (None, block) if block else (q, why)
 
         if max_capital is not None:  # opportunity scan: same cap for everyone
             return run(max_capital)
@@ -1233,7 +1241,7 @@ def main(argv=None, engine_cls=None, add_arguments=None):
     p.add_argument("--refill-seconds", type=float, default=d.refill_seconds,
                    help="seconds a filled level must be gone before its liquidity counts as new (300)")
     p.add_argument("--allow-unapproved-candidates", action="store_true",
-                   help="trade UNKNOWN candidate lists without listing them in approvals.json")
+                   help="trade every UNKNOWN event without listing it in approvals.json")
     p.add_argument("--reserve-frac", type=float, default=d.reserve_frac,
                    help="share of equity held for priority trades (0.30)")
     p.add_argument("--reserve-max-days", type=float, default=d.reserve_max_days,

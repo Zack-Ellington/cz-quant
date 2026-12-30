@@ -1082,6 +1082,48 @@ def test_live_held_event_loses_eligibility_during_confirmation(tmp_path, monkeyp
         assert sorted(o["ticker"] for o in api.sent) == ["A", "B"]
 
 
+@pytest.mark.parametrize("approvals,required,trades", [({}, True, False), ({"events": {"E"}}, True, True),
+                                                       ({"series": {"S"}}, True, True), ({}, False, True)])
+def test_yes_on_every_leg_needs_proof_or_approval(tmp_path, monkeypatch, approvals, required, trades):
+    """KXTOPMODEL-26JUL31: the asks summed under $1 because the winner was not listed. It paid nothing."""
+    api = _LiveApi()
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    monkeypatch.setattr(engine, "_now", lambda: 1704067200.0)
+    engine.cfg.min_gap_age = engine.cfg.confirm_seconds = 0
+    engine.cfg.require_candidate_approval = required
+    engine.approvals = {"events": set(), "series": set(), **approvals}
+    engine.store.exchange_ts, engine.store.stream_since = 1e12, 0
+    engine.feed = _feed(["A", "B"])
+    event = {"event_ticker": "E", "series_ticker": "S", "title": "Top AI model?", "mutually_exclusive": True, "markets": [
+        {"ticker": t, "status": "active", "yes_ask_dollars": "0.48", "expected_expiration_time": "2024-01-31T00:00:00Z"}
+        for t in ("A", "B")]}
+    for t in ("A", "B"):
+        engine.store.snapshot(t, [(0.47, 100)], [(0.52, 100)])
+    engine.universe, _ = engine._select_events([event], {"S": {"fee_multiplier": 0.5}})
+    assert engine.universe["E"]["class"] == "UNKNOWN" and engine.universe["E"]["eligible"]
+    quote, why = engine.evaluate("E")
+    engine.dirty.add("E")
+    asyncio.run(engine._allocate())
+    if trades:
+        assert quote and quote.side == "long"
+        assert sorted(o["ticker"] for o in api.sent) == ["A", "B"]
+        engine.universe["E"]["approved"] = False  # withdrawn after the quote: the last check before sending
+        assert asyncio.run(engine.send_basket(quote, {}, engine._now()))["refused"]["reason"] == "may_not_list_winner"
+        assert len(api.sent) == 2
+    else:
+        assert (quote, why) == (None, "may_not_list_winner")
+        assert not api.sent and not store.events(kinds=("order",))
+
+
+def test_no_on_every_leg_needs_only_one_winner_at_most(tmp_path, monkeypatch):
+    _, engine, _ = _two_legs(tmp_path, monkeypatch)
+    engine.universe["E"].update({"class": "UNKNOWN", "approved": False, "numeric": False})
+    engine.store.snapshot("A", [(0.55, 100)], [(0.43, 100)])
+    engine.store.snapshot("B", [(0.55, 100)], [(0.43, 100)])
+    quote, _ = engine.evaluate("E")
+    assert quote and quote.side == "short"
+
+
 @pytest.mark.parametrize("args", [
     ["--start", "2030-01-01T00:00:00"],
     ["--stop", "2020-01-01T00:00:00Z"],
