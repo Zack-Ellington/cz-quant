@@ -15,7 +15,8 @@ the same for every strategy:
     An unclear send error (timeout, 5xx, 408/409/429) stops the trader without unwinding:
     the leg may have filled, and only the account monitor can say.
   * one-sided legs held across a restart are sold back by `reconcile`, unless the trade is
-    named in `hold_trades`.
+    named in `hold_trades`. A basket is judged by its own fills (`own_lots`), over the legs
+    that have not settled: the pool closes its oldest lots first, whichever basket they are.
   * entries pass `gapgate` (gap age, feed lag, survival) and a per-book freshness check.
   * halts come from the ledger; a cleared halt stays cleared after a restart, and a settled
     loss is judged once per trade using the basket's own context, never a manual sale's.
@@ -297,11 +298,51 @@ def unwind_orders(orders: list, results: list, slippage: float) -> list[dict]:
     return out
 
 
-def stranded(lots: dict, hold=()) -> list[dict]:
-    """Legs held beyond complete sets, per trade, from the pool's open lots.
+def own_lots(events: list) -> tuple[dict[str, dict], set[str]]:
+    """The pool's open lots with every sale taken from its own trade first, and the settled markets.
+
+    The pool's accounting closes lots first in, first out, so selling back a partial basket
+    takes the lots of an older basket on the same event, and by the pool's lots both look
+    one-sided. Here a sale takes its own trade's lots, then the oldest of the others. Only
+    the split between trades differs: each market's total is the pool's.
+    """
+    lots: dict[str, dict] = {}
+    settled: set[str] = set()
+    for event in events:
+        d = event["data"]
+        if event["type"] != "transaction":
+            continue
+        context = d.get("context") or {}
+        for leg in d.get("legs") or []:
+            market, side, change = leg["market"], leg["side"], Decimal(leg["quantity_delta"])
+            if d["reason"] == "settlement":
+                settled.add(market)
+            if change > 0:
+                cost = Decimal(d.get("external_delta", "0")) - Decimal(d["cash_delta"]) - Decimal(d.get("prepaid_delta", "0"))
+                lots[event["record_id"]] = {"market": market, "side": side, "quantity": change, "cost": cost,
+                                            "context": context}
+                continue
+            tid, left = context.get("trade_id"), -change
+            mine = [(i, lot) for i, lot in lots.items() if lot["market"] == market and lot["side"] == side]
+            for i, lot in sorted(mine, key=lambda x: tid is None or x[1]["context"].get("trade_id") != tid):
+                take = min(left, lot["quantity"])
+                lot["cost"] -= lot["cost"] * take / lot["quantity"]
+                lot["quantity"] -= take
+                left -= take
+                if not lot["quantity"]:
+                    del lots[i]
+                if not left:
+                    break
+    return lots, settled
+
+
+def stranded(lots: dict, hold=(), settled=()) -> list[dict]:
+    """Legs held beyond complete sets, per trade, from lots split by `own_lots`.
 
     Lots carry their basket's context (trade_id, intended_legs). A basket holds as many
     complete sets as its least-filled leg; anything above that on a leg is one-sided.
+    A leg whose market is in `settled` has paid and is no longer missing: legs of one event
+    can settle weeks apart, and the others still make complete sets.
     Lots without intended legs (manual trades) and repair lots are not baskets.
     """
     trades: dict = {}
@@ -320,7 +361,9 @@ def stranded(lots: dict, hold=()) -> list[dict]:
         if trade_id in hold:
             continue
         c = t["context"]
-        legs = c["intended_legs"]
+        legs = [leg for leg in c["intended_legs"] if leg["ticker"] not in settled]
+        if not legs:
+            continue
         sets = min(t["legs"].get(leg["ticker"], (Decimal(0), 0))[0] for leg in legs)
         for leg in legs:
             q, cost = t["legs"].get(leg["ticker"], (Decimal(0), Decimal(0)))
@@ -328,6 +371,17 @@ def stranded(lots: dict, hold=()) -> list[dict]:
                 out.append({"trade_id": trade_id, "event": c.get("event"), "ticker": leg["ticker"],
                             "side": _contract(leg, c), "excess": q - sets, "entry": float(cost / q)})
     return out
+
+
+def one_sided(broker: Broker, hold=()) -> list[dict]:
+    """The pool's one-sided legs (`stranded`), each basket judged by its own fills.
+
+    Called every minute, so the pool's transactions are read only when its lots, already in
+    memory, look uneven for some trade. Even lots mean the baskets together are complete sets."""
+    if not stranded(broker.state().lots):
+        return []
+    lots, settled = own_lots(active_events(broker.store.events(broker.pool_id, kinds=("transaction", "correction"))))
+    return stranded(lots, hold, settled)
 
 
 def _contract(leg: dict, context: dict) -> str:
@@ -448,12 +502,11 @@ async def unwind(orders: list, results: list, context: dict, *, slippage: float,
             "planned": planned, "sold": sold}
 
 
-async def reconcile_lots(lots: dict, hold: set, *, slippage: float, held: Callable[[dict], Decimal], submit: Submit,
+async def reconcile_lots(items: list, *, slippage: float, held: Callable[[dict], Decimal], submit: Submit,
                          observe: Callable[[str, dict], Any], logger: logging.Logger = log) -> list[dict]:
-    """Sell back one-sided legs found in the pool's lots, except trades in `hold`.
+    """Sell back the one-sided legs `one_sided` found, never more than is held.
     Each attempt is recorded as `basket_reconcile`; a refusal is logged, never raised."""
     done = []
-    items = list(stranded(lots, hold))
     for it, order in zip(items, stranded_orders(items, slippage), strict=True):
         n = min(Decimal(order["count"]), Decimal(held(order)))
         if n <= 0:
@@ -792,7 +845,7 @@ class BasketEngine:
         import asyncio
         now = self.clock()
         recent = {t for t, at in self.sent_trades.items() if now - at < self.cfg.reconcile_after}
-        done = asyncio.run(reconcile_lots(self.broker.state().lots, set(self.cfg.hold_trades) | recent,
+        done = asyncio.run(reconcile_lots(one_sided(self.broker, set(self.cfg.hold_trades) | recent),
                                           slippage=self.cfg.unwind_slippage, held=self.held,
                                           submit=self._submit, observe=self.broker.observe))
         if done:

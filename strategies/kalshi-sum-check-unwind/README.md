@@ -365,6 +365,9 @@ final; otherwise it writes nothing. Log: `runs/logs/settle.log`.
 
 Each basket's result is computed from its own fills (`trade_pnls`), because the ledger
 closes the oldest lot first and can credit a settlement to another basket on the same event.
+The one-sided check that runs every `reconcile_every` seconds judges baskets the same way
+(`one_sided`), over the legs that have not settled: Kalshi can settle one leg of an event
+weeks before the others, and what is left is still a complete set.
 
 ### Price change to order
 
