@@ -386,6 +386,11 @@ time is missed, and the others are sold back at a loss.
   Baskets with many legs did better in earlier paper runs, trials and grids than they would live, so
   do not compare those with new ones. `basket_execution` in a trial records `last_arrival`.
 
+On the recordings of Dec 22 to 30, buying every basket worth $0.02 or more (up to 20 sets): 3 of 24 baskets missed a leg,
+against 7 of 27, 10 of 31 and 11 of 30 in the event's order and two shuffles, and none with every leg landing at once.
+The three were the 2nd, 4th and 7th legs out, all in KXBTCY-27JAN0100 and all in baskets promising under $0.05. So the order
+helps, and the pace still costs something. Only four events were bought, and the rule was chosen after seeing one of the failures.
+
 Sell-backs are still sent all at once in paper and replay, and in no set order live.
 
 ### Settlement
