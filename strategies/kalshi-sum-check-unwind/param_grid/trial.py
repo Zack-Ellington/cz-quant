@@ -25,7 +25,7 @@ from czquant.basket import reconcile_lots, stranded
 from czquant.kalshi_universe import KalshiUniverse
 from czquant.paper import Paper
 from feeds import OrderBookStore
-from paper_ws import Quote
+from paper_ws import Quote, load_approvals
 from pricing import Book
 from runner import Trial
 from unwind import UnwindConfig
@@ -546,7 +546,7 @@ def run(script: Script, capital: float, settings: Row, *, latency_ms: float = 76
         broker.start(Trial.strategy, "grid", {"capital": capital, "settings": settings})
         table = gapgate.SurvivalTable(survival, cfg.survival_prior) if survival else gapgate.SurvivalTable()
         cfg.start, cfg.stop = None, script.stop
-        trial = GridTrial(market, broker, cfg, script.stop, None, table, {"events": [], "series": []}, memo=memo)
+        trial = GridTrial(market, broker, cfg, script.stop, None, table, load_approvals(), memo=memo)
         truncated = False
         try:
             asyncio.run(trial.replay())
