@@ -18,6 +18,15 @@ from typing import Any
 from .kalshi_tape import Row, _encode
 
 
+def _line(row: Row) -> bytes:
+    """Encode a row. A full catalog exceeds 100 MB, so its events are encoded one at a time:
+    a single json.dumps would hold the interpreter lock for seconds and stall the socket."""
+    if row["kind"] != "catalog" or not isinstance(row.get("events"), list):
+        return _encode(row)
+    head, tail = _encode({**row, "events": []}).split(b'"events":[]', 1)
+    return head + b'"events":[' + b",".join(_encode(e)[:-1] for e in row["events"]) + b"]" + tail
+
+
 class _Coverage:
     def __init__(self):
         self.start: float | None = None
@@ -80,7 +89,7 @@ class Archive:
 
     def __init__(self, path: Path, *, environment: str, interval_ms: int, chunk_seconds: float,
                  min_free_bytes: int, max_bytes: int):
-        if (not environment or type(interval_ms) is not int or interval_ms <= 0
+        if (not environment or type(interval_ms) is not int or interval_ms < 0
                 or not math.isfinite(chunk_seconds) or chunk_seconds <= 0
                 or type(min_free_bytes) is not int or min_free_bytes < 0 or type(max_bytes) is not int or max_bytes <= 0):
             raise ValueError("invalid Kalshi archive settings")
@@ -142,12 +151,15 @@ class Archive:
             finally:
                 os.close(fd)
 
-    def write(self, row: Row) -> None:
-        """Append an unchanged observation, stopping the session on storage or continuity errors."""
+    def write(self, row: Row, line: bytes | None = None) -> None:
+        """Append an unchanged observation, stopping the session on storage or continuity errors.
+
+        line is the full row already encoded, when row only summarizes it.
+        """
         if not self._active:
             raise ValueError("Kalshi archive is closed or interrupted")
         self._active = False
-        line = _encode(row)
+        line = _line(row) if line is None else line
         now = time.monotonic()
         if now - self._checked >= 1:
             self._free = shutil.disk_usage(self.path).free

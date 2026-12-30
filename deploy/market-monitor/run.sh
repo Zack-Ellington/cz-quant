@@ -3,7 +3,7 @@
 # Started by market-monitor.service through ~/market-monitor/cz-quant -> checkouts/<sha>.
 # Each start records one session in $CAPTURE_ROOT/<UTC start>/ and ends at the next UTC
 # midnight, so a day can be verified and replayed on its own. systemd then starts the next.
-# Extra arguments go to czquant (e.g. --tick-ms 1000).
+# Records every book change (--tick-ms 0). Extra arguments go to czquant and win over these.
 set -euo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 APP=$(cd "$REPO/../.." && pwd -P)          # ~/market-monitor
@@ -45,5 +45,5 @@ STOP=$(date -u -d "tomorrow 00:00" +%FT%TZ)
 echo "$START $SHA $*" >> "$APP/commits.log"
 echo "$(date -u +%FT%TZ) recording $CAPTURE_ROOT/$START until $STOP at commit $SHA"
 cd "$REPO/packages/czquant"
-exec .venv/bin/czquant monitor market --record "$CAPTURE_ROOT/$START" --stop "$STOP" \
+exec .venv/bin/czquant monitor market --record "$CAPTURE_ROOT/$START" --stop "$STOP" --tick-ms 0 \
   --chunk-seconds 300 --min-free-bytes 5000000000 --max-bytes "$MAX_BYTES" "$@"
