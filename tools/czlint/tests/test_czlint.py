@@ -70,6 +70,15 @@ def test_project_missing_from_ci_and_stale_matrix_entry(tmp_path: Path) -> None:
     assert rules(problems) == ["CZ001", "CZ001"]
 
 
+def test_command_ownership(tmp_path: Path) -> None:
+    files = project("reports/comparison", **{"dashboard.py": "pass\n"})
+    files.update({"scripts/trial/archive.sh": "", "reports/loose/export.py": "", "reports/README.md": ""})
+    problems = repo(tmp_path, files)
+    assert rules(problems) == ["CZ001", "CZ001"]
+    assert problems[0].startswith("reports/loose/export.py:")
+    assert problems[1].startswith("scripts/trial/archive.sh:")
+
+
 def test_required_steps_and_lint_job(tmp_path: Path) -> None:
     files = project("strategies/a")
     files[".github/workflows/broker.yml"] = "on: [pull_request]\njobs:\n  t:\n    strategy:\n      matrix:\n        project: [strategies/a]\n    steps:\n      - run: uv run pytest -q\n        continue-on-error: true\n"

@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
 from . import ratelimit
 from .http_errors import raise_for_status
+from .order_guard import guard
 
 # Venues keep an idle connection open for at least 60 s; httpx's default drops it after 5 s,
 # so a rare request (an order) would otherwise pay a new TCP and TLS handshake.
@@ -39,6 +40,7 @@ class Kalshi:
 
     def headers(self, method: str, path: str) -> dict[str, str]:
         """Sign an HTTP or WebSocket handshake path, without query parameters."""
+        guard("Kalshi", method, path)
         if not self.key:
             return {}
         ts = str(int(time.time() * 1000))
@@ -51,6 +53,7 @@ class Kalshi:
     def request(self, method: str, path: str, data: dict[str, Any] | None = None,
                 params: Any = None) -> dict[str, Any]:
         url = self.base + path
+        guard("Kalshi", method, path)
         # Only reads are automatically retried. Uncertain writes are reconciled.
         for attempt in range(5 if method == "GET" else 1):
             headers = self.headers(method, urlparse(url).path)

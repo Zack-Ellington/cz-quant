@@ -8,7 +8,7 @@ stop_before_seconds before the window closes; the next window starts a new run o
 the same pools. Lots from closed windows stay in the pools until the monitors book
 their payout, and count against the capital caps until then.
 
-Config (JSON or YAML): id, portfolio {kalshi, polymarket_us}, mode, parameters, and
+Config (JSON or YAML): id, portfolio ID, mode, parameters, and
 rolling {kalshi_series, polymarket_series, index, stop_before_seconds}.
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ from czquant.kalshi import Kalshi
 from czquant.polymarket_us import PolymarketUS
 from trader import Config, Engine
 
-from experiments import Experiment, Outcome, SelectedPair
+from experiments import Experiment, SelectedPair, resolve_portfolio
 
 log = logging.getLogger("cross_market_polymarket.rolling")
 MIN_RUN_SECONDS = 60
@@ -106,11 +106,11 @@ def remaining_minutes(closes: datetime, spec: dict[str, Any]) -> float:
     return (closes.timestamp() - spec.get("stop_before_seconds", 120) - time.time()) / 60
 
 
-def build(data: dict[str, Any], pair: dict[str, Any], closes: datetime, prior: tuple[str, ...]) -> Config:
-    selected = dict(pair, outcomes=tuple(Outcome(**o) for o in pair["outcomes"]))
-    experiment = Experiment(id=data["id"], portfolio=data["portfolio"], mode=data["mode"], pair=SelectedPair(**selected))
+def build(data: dict[str, Any], pair: dict[str, Any], closes: datetime, prior: tuple[str, ...],
+          *, portfolio_id: str | None = None) -> Config:
+    experiment = Experiment(id=data["id"], portfolio=data["portfolio"], mode=data["mode"], pair=SelectedPair.from_config(pair))
     minutes = remaining_minutes(closes, data["rolling"])
-    return Config(experiment=experiment, **{**data.get("parameters", {}), "duration_minutes": minutes,
+    return Config(experiment=experiment, portfolio_id=portfolio_id, **{**data.get("parameters", {}), "duration_minutes": minutes,
                                             "settling_markets": prior})
 
 
@@ -125,6 +125,11 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     data = load_config(a.config)
     spec = data["rolling"]
+    try:
+        portfolio_id = data["portfolio"]
+        data["portfolio"] = resolve_portfolio(portfolio_id, "polymarket_us", data["mode"])
+    except (KeyError, ValueError) as exc:
+        p.error(f"invalid portfolio: {exc}")
     kalshi, us = Kalshi(authenticated=False), PolymarketUS.from_env(authenticated=False)
     last_reason = None
     deadline = time.time() + a.minutes * 60 if a.minutes else None
@@ -150,7 +155,7 @@ def main(argv: list[str] | None = None) -> None:
             prior = settling(store, data["portfolio"], pair, spec)
         finally:
             store.close()
-        cfg = build(data, pair, closes, prior)
+        cfg = build(data, pair, closes, prior, portfolio_id=portfolio_id)
         log.info("Window %s / %s until %s (start %s); %d earlier market(s) awaiting payout",
                  pair["outcomes"][0]["kalshi"], pair["polymarket_market"], closes.isoformat(),
                  pair["evidence"]["start_price"], len(prior))

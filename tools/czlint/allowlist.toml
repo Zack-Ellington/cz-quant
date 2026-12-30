@@ -44,14 +44,6 @@ added = "2026-12-24"
 
 [[allow]]
 rule = "CZ003"
-path = "strategies/cross-market-polymarket/pyproject.toml"
-count = 2
-reason = "Imports its own pair-preparation tools from scripts/cross-market-pairs (design principle 8 keeps preprocessing separate). Make that folder a project or copy the code in."
-owner = "Zack-Ellington"
-added = "2026-12-24"
-
-[[allow]]
-rule = "CZ003"
 path = "strategies/wcbb-favorites/pyproject.toml"
 count = 1
 reason = "Not type-checked yet: 19 basedpyright errors to fix first (see CZ001)."
@@ -374,7 +366,7 @@ added = "2026-12-25"
 
 [[allow]]
 rule = "CZ015"
-path = "scripts/cross-market-monitor/cross_market_dashboard.py"
+path = "reports/cross-market/cross_market_dashboard.py"
 count = 3
 reason = "Dashboard reads the ledger read-only (mode=ro)."
 owner = "Zack-Ellington"
@@ -395,3 +387,11 @@ count = 2
 reason = "Study: reads run observations read-only (mode=ro)."
 owner = "Zack-Ellington"
 added = "2026-12-25"
+
+[[allow]]
+rule = "CZ015"
+path = "reports/capacity/compare.py"
+count = 2
+reason = "Report: compares finished trials from their ledgers, read-only (mode=ro)."
+owner = "Zack-Ellington"
+added = "2026-12-30"

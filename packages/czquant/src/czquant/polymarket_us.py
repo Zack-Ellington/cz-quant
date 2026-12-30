@@ -44,6 +44,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 from .broker import Broker, execution_summary
 from .http_errors import raise_for_status
 from .kalshi import KEEPALIVE_SECONDS
+from .order_guard import guard
 from .paper import Paper
 from .store import decimal
 
@@ -188,6 +189,7 @@ class PolymarketUS:
 
     def _request(self, method: str, base: str, path: str, signed: bool, params: Any = None,
                  body: dict[str, Any] | None = None) -> Any:
+        guard("Polymarket US", method, path)
         for attempt in range(5 if method == "GET" else 1):
             self._pace()
             headers = self.headers(method, path) if signed else {}

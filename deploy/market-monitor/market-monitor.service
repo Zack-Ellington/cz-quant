@@ -1,0 +1,22 @@
+[Unit]
+Description=Kalshi market monitor (read-only order-book recording)
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/market-monitor/cz-quant/deploy/market-monitor/run.sh
+KillSignal=SIGINT
+TimeoutStopSec=60
+# Every exit starts a new session: the scheduled UTC-midnight stop, a disconnect, a sequence
+# gap or a storage limit. 78 is run.sh refusing to start. czquant itself exits 2 on some
+# venue errors, so 2 must restart.
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=78
+Nice=10
+MemoryMax=2G
+StandardOutput=append:%h/market-monitor/logs/market-monitor.log
+StandardError=append:%h/market-monitor/logs/market-monitor.log
+
+[Install]
+WantedBy=default.target

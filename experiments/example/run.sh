@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Run after preparing and reviewing candidates.json beside these configs.
-# This creates a new paper portfolio once. Restart with runner.py directly.
 set -euo pipefail
 
 : "${STRATEGY_RUNS_DIR:?Export STRATEGY_RUNS_DIR from the repo .env first}"
@@ -14,6 +13,6 @@ portfolio_id=$(uv run --locked --project packages/czquant python -c \
 
 uv run --locked --project packages/czquant czquant portfolios create --config "$experiment_dir/portfolio.example.yaml"
 uv run --locked --project packages/czquant czquant portfolios list
-uv run --locked --project strategies/cross-market-polymarket python strategies/cross-market-polymarket/runner.py \
+uv run --locked czquant strategy cross-market-polymarket \
   --config "$experiment_dir/config.example.yaml"
 uv run --locked --project packages/czquant czquant portfolios inspect "$portfolio_id" --events 20

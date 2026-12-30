@@ -7,11 +7,10 @@ import logging
 import os
 from pathlib import Path
 
-from czquant import Store
 from czquant.config import load_config
 from trader import Config, Engine
 
-from experiments import Experiment, Outcome, SelectedPair
+from experiments import Experiment, SelectedPair, resolve_portfolio
 
 log = logging.getLogger("cross_market_polymarket")
 
@@ -29,28 +28,11 @@ def load_experiment(path: str) -> Config:
         if not isinstance(index, int) or isinstance(index, bool) or not isinstance(pairs, list) or not 0 <= index < len(pairs):
             raise ValueError('pair_index must select an existing entry in the candidate pairs array')
         data['pair'] = pairs[index]
-    selected = dict(data.pop("pair"))
-    selected["outcomes"] = tuple(Outcome(**o) for o in selected["outcomes"])
+    selected = SelectedPair.from_config(data.pop("pair"))
     parameters = data.pop("parameters", {})
-    portfolio_id = data.get('portfolio') if isinstance(data.get('portfolio'), str) else None
-    if portfolio_id is not None:
-        if not os.environ.get('STRATEGY_RUNS_DIR'):
-            raise ValueError('export STRATEGY_RUNS_DIR before selecting a portfolio')
-        store = Store()
-        try:
-            group = next((p for p in store.reporting_portfolios() if p['id'] == portfolio_id), None)
-            if group is None or group.get('retired_at'):
-                raise ValueError(f'unknown or retired portfolio {portfolio_id}; select an active portfolio or use czquant portfolios create')
-            pools = {p['id']: p for p in store.pools()}
-            members = [pools[pid] for pid in group['pools']]
-            if len(members) != 2 or {p['venue'] for p in members} != {'kalshi', selected['venue']}:
-                raise ValueError('cross-market portfolio requires exactly one pool for each selected venue')
-            if any(p['mode'] != data['mode'] or p['metadata'].get('retired_at') for p in members):
-                raise ValueError('portfolio pools must be active and match the configured mode')
-            data['portfolio'] = {p['venue']: p['id'] for p in members}
-        finally:
-            store.close()
-    experiment = Experiment(pair=SelectedPair(**selected), **data)
+    portfolio_id = data.pop("portfolio")
+    pools = resolve_portfolio(portfolio_id, selected.venue, data["mode"])
+    experiment = Experiment(pair=selected, portfolio=pools, **data)
     return Config(experiment=experiment, once=once, portfolio_id=portfolio_id, **parameters)
 
 

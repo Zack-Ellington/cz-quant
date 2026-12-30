@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from .accounting import State, portfolio_state, venue_of
+from .order_guard import _sending
 from .store import Store, decimal, encode
 
 PRIMARY = 0  # the account itself; Kalshi's default when no subaccount is named
@@ -299,6 +300,32 @@ class Broker:
             return [], refused.args[0]
         return orders, None
 
+    def check_basket(self, orders: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Would every leg pass submit's checks, counting the legs before it? Read-only.
+
+        Paper and live. Live legs are submitted one by one, so without this a basket that
+        fits by the strategy's fee estimate can lose a leg to the pool's larger fee
+        reservation after the others have filled. Returns None, or the first refusal
+        (recorded as `order_rejected`). Nothing is reserved: submit checks each leg again."""
+        if self._frozen is not None:
+            raise RuntimeError("check_basket takes its own ledger read")
+        refusal = None
+        with self.store.transaction(), self.frozen():
+            for order in orders:
+                self._validate_order(order)
+                checked = self._check_budget(order)
+                if checked["status"] == "rejected":
+                    refusal = {**checked, "order": order}
+                    break
+                if self._frozen is None:
+                    raise RuntimeError("self._frozen not set")
+                self._frozen["reserved"] += decimal(checked["reserved"])
+                self._frozen["orders"].setdefault(order["ticker"], []).append(
+                    {"id": order.get("client_order_id"), "request": order, "status": "pending", "filled": "0"})
+        if refusal is not None:
+            self.observe("order_rejected", {**refusal, "basket_check": True})
+        return refusal
+
     def send_recorded(self, order: dict[str, Any]) -> dict[str, Any]:
         """Send one leg recorded by record_basket."""
         row = self._order(order["client_order_id"])
@@ -311,10 +338,11 @@ class Broker:
         try:
             if self.mode == "paper":
                 return self.adapter.create_order(order, self)
-            if getattr(self.adapter, "takes_broker", False):
-                # The adapter records the venue ID, fills and status itself.
-                return self.adapter.create_order(order, self)
-            response = self.adapter.create_order(order)
+            with _sending():
+                if getattr(self.adapter, "takes_broker", False):
+                    # The adapter records the venue ID, fills and status itself.
+                    return self.adapter.create_order(order, self)
+                response = self.adapter.create_order(order)
         except httpx.HTTPStatusError as exc:
             if self.mode == "paper":
                 self.finish(identifier, "failed")
@@ -363,7 +391,8 @@ class Broker:
         self._require_venue_id(row)
         if not callable(getattr(self.adapter, "cancel_order", None)):
             raise NotImplementedError(f"{self.venue} adapter does not support cancel")
-        response = self.adapter.cancel_order(row["venue_id"], scope(self.metadata) if self.venue == "kalshi" else {})
+        with _sending():
+            response = self.adapter.cancel_order(row["venue_id"], scope(self.metadata) if self.venue == "kalshi" else {})
         self.observe("cancel_acknowledged", {"client_order_id": identifier, "response": response})
         # Account monitor releases reservations after fills and terminal status reconcile.
         return response
@@ -414,7 +443,8 @@ class Broker:
                                   (encode(pending), str(held), identifier))
             self.observe("amend_intent", {"client_order_id": identifier, "changes": request,
                                           "reserved_before": str(old), "reserved_during": str(held)})
-        result = self.adapter.amend_order(row["venue_id"], request)
+        with _sending():
+            result = self.adapter.amend_order(row["venue_id"], request)
         with self.store.transaction():
             self.store.db.execute("UPDATE orders SET request=?,reserved=? WHERE id=?",
                                   (encode(amended), str(new), identifier))

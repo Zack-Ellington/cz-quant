@@ -1,6 +1,6 @@
 """Book finished paper baskets: run one Kalshi market monitor pass, only when one is due.
 
-The trader leaves settlement to `czquant monitor market`. That pass also snapshots every
+The trader leaves settlement to `czquant monitor marks`. That pass also snapshots every
 pool (about 1 MB here), so running it blindly every few minutes would bloat the ledger.
 This asks Kalshi for the status of every held market first, in batches, and runs the pass
 only if one is final. Nothing is written otherwise. Run from a timer.

@@ -11,8 +11,6 @@ extend-exclude = [
     "strategies/wcbb-favorites",
     "strategies/_template",
     "research",
-    "scripts",
-    "dashboards",
 ]
 
 [lint]

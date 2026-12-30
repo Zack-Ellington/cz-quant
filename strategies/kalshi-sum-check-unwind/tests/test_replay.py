@@ -26,14 +26,17 @@ NAMES = {"max_book_age": "stale_seconds"}  # EngineConfig name -> sum check name
 class SumCheckTarget:
     def __init__(self, store, pool, adapter, books, universe, **config):
         cfg = {NAMES.get(k, k): v for k, v in config.items()}
-        self.engine = UnwindEngine(UnwindConfig(confirm_seconds=0.0, **cfg))
+        portfolio = f"test-{pool}"
+        if not any(g["id"] == portfolio for g in store.reporting_portfolios()):
+            store.create_portfolio(portfolio, [pool])
+        self.engine = UnwindEngine(UnwindConfig(confirm_seconds=0.0, **cfg), portfolio=portfolio)
         e = self.engine
         e.broker = Broker(e.account, pool, adapter, e.run_id)  # the harness venue, not Kalshi
         e.venue.prefetch = lambda tickers: None
         e.feed = cast(Any, SimpleNamespace(mode="websocket", status=dict))
         self.books = books
         now = time.time()
-        e.universe = {ev: {"title": ev, "series": "KXFAKE", "category": "test", "class": EXHAUSTIVE,
+        e.universe = {ev: {"title": ev, "series": "KXFAKE", "category": "test", "class": EXHAUSTIVE, "eligible": True,
                            "class_reason": "numeric strikes", "numeric": True, "settle_source": "test",
                            "settle_ts": now + u["days"] * 86400, "fee_type": "quadratic",
                            "fee_mult": u["fee_mult"], "tickers": list(u["tickers"]),
@@ -66,11 +69,7 @@ class SumCheckTarget:
 
     def execute(self, q: SharedQuote) -> dict:
         self._load_books()
-        side = "long" if q.legs[0]["side"] == "bid" else "short"
-        legs = [{k: v for k, v in leg.items() if k != "side"} for leg in q.legs]
-        r = Quote(q.event, side, q.sets, q.cost, q.fees, q.capital, q.payout, q.net, q.net + q.fees,
-                  q.opp.days, q.hurdle, q.excess, q.apr, legs)
-        return asyncio.run(self.engine.send_basket(r, {}, time.time()))
+        return asyncio.run(self.engine.send_basket(Quote.from_basket(q), {}, time.time()))
 
     def reconcile(self):
         return asyncio.run(self.engine.reconcile())
@@ -86,10 +85,9 @@ class SumCheckTarget:
 def test_incident(case, tmp_path, monkeypatch):
     monkeypatch.setenv("STRATEGY_RUNS_DIR", str(tmp_path))
     monkeypatch.delenv("KALSHI_API_KEY_ID", raising=False)
-    monkeypatch.setattr(paper_ws, "WS_RUNS", str(tmp_path / "diagnostics"))
+    monkeypatch.setattr(paper_ws, "Kalshi", lambda **_: SimpleNamespace(key_id="fixture"))
 
     def make_engine(store, pool, adapter, books, universe, **config):
-        monkeypatch.setenv("CZQUANT_PORTFOLIO", pool)
         return SumCheckTarget(store, pool, adapter, books, universe, **config)
 
     case.run(Harness(tmp_path, make_engine))

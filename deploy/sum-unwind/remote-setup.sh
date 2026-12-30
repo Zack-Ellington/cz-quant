@@ -39,6 +39,8 @@ case $RUN in
   paper)
     APP=$HOME/sum-unwind-paper
     RUNS=$APP/runs
+    EXPECTED_POOL=kalshi-sum-check-unwind-v3
+    MODE_ARGS=()
     UNITS=(sum-unwind.service sum-unwind-export.service sum-unwind-export.timer
       sum-unwind-settle.service sum-unwind-settle.timer sum-unwind-survival.service sum-unwind-survival.timer)
     TIMERS=(sum-unwind-export.timer sum-unwind-settle.timer sum-unwind-survival.timer)
@@ -46,6 +48,8 @@ case $RUN in
   live)
     APP=$HOME/sum-unwind
     RUNS=$HOME/runs
+    EXPECTED_POOL=live-sum-check-kalshi
+    MODE_ARGS=(--live)
     UNITS=(sum-live.service sum-live-monitor.service)
     TIMERS=()
     SERVICES=(sum-live.service sum-live-monitor.service) ;;
@@ -74,9 +78,8 @@ for u in "${SERVICES[@]}"; do systemctl --user is-active --quiet "$u" && WAS_ACT
 if [[ $RUN == live ]]; then
   # Never change the code under a running live service: the operator stops it first.
   [[ ${#WAS_ACTIVE[@]} -eq 0 ]] || die "${WAS_ACTIVE[*]} running; stop them first (operator's call), then deploy"
-  [[ -f $APP/live.env ]] || die "$APP/live.env is missing (SUM_LIVE_BANKROLL, SUM_LIVE_ARGS); copy it with deploy.sh --secret"
+  [[ -f $APP/live.env ]] || die "$APP/live.env is missing (SUM_LIVE_ARGS); copy it with deploy.sh --secret"
   [[ $(stat -c %a "$APP/live.env") == 600 ]] || die "$APP/live.env must be mode 600"
-  grep -qE '^SUM_LIVE_BANKROLL=[0-9.]+$' "$APP/live.env" || die "$APP/live.env sets no SUM_LIVE_BANKROLL"
   [[ -f $RUNS/accounting.sqlite3 ]] || die "live ledger $RUNS/accounting.sqlite3 not found"
 fi
 
@@ -127,15 +130,9 @@ uv sync --locked -q
 uv run --locked pytest -q
 [[ -z $(git -C "$CHECKOUT" status --porcelain) ]] || { git -C "$CHECKOUT" status --short; die "install or tests changed tracked files"; }
 
-if [[ $RUN == paper ]]; then
-  echo "== paper pool"
-  export STRATEGY_RUNS_DIR=$RUNS
-  if .venv/bin/python -c "import sys; from czquant import Store; sys.exit(0 if any(p['id']=='kalshi-sum-check-unwind-v3' for p in Store().pools()) else 1)"; then
-    echo "  kalshi-sum-check-unwind-v3 exists"
-  else
-    .venv/bin/czquant pool kalshi-sum-check-unwind-v3 --venue kalshi --cash 1000 --label "paper sum check unwind, websocket, cloud"
-  fi
-fi
+echo "== existing portfolio sum-unwind-$RUN"
+SELECTED=$(STRATEGY_RUNS_DIR="$RUNS" .venv/bin/python unwind.py --check-portfolio --portfolio "sum-unwind-$RUN" "${MODE_ARGS[@]}")
+[[ $SELECTED == "$EXPECTED_POOL" ]] || die "sum-unwind-$RUN must select $EXPECTED_POOL in $RUNS"
 
 echo "== switch to $SHA"
 PREV=$(readlink "$LINK" 2>/dev/null || true)

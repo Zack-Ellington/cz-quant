@@ -1,9 +1,6 @@
 {
   "id": "game-b",
-  "portfolio": {
-    "kalshi": "game-b-kalshi",
-    "polymarket_us": "game-b-us"
-  },
+  "portfolio": "game-b",
   "mode": "paper",
   "pair": {
     "kalshi_event": "REPLACE_KALSHI_EVENT_B",

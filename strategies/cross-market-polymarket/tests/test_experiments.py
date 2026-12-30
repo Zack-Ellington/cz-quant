@@ -312,9 +312,21 @@ def test_incomplete_repair_is_retried_after_restart(setup, monkeypatch):
     assert not restarted.poly_broker.state().lots
 
 
-def test_loader_records_all_resolved_parameters_and_rejects_unknown_keys(tmp_path):
+@pytest.fixture
+def configured(tmp_path, monkeypatch):
+    monkeypatch.setenv('STRATEGY_RUNS_DIR', str(tmp_path))
+    store = Store()
+    spec = experiment()
+    for venue, pool in spec.portfolio.items():
+        store.create_pool(pool, venue, '50')
+    store.create_portfolio('trial', list(spec.portfolio.values()))
+    store.close()
+    return {**asdict(spec), 'portfolio': 'trial'}
+
+
+def test_loader_records_all_resolved_parameters_and_rejects_unknown_keys(tmp_path, configured):
     path = tmp_path / "experiment.json"
-    data = {**asdict(experiment()), "parameters": {"max_sets": 7, "interval_seconds": 0.05}}
+    data = {**configured, "parameters": {"max_sets": 7, "interval_seconds": 0.05}}
     path.write_text(json.dumps(data))
     cfg = load_experiment(str(path))
     assert cfg.max_sets == 7 and cfg.interval_seconds == 0.05 and cfg.max_basket_dollars == 25
@@ -328,9 +340,9 @@ def test_loader_records_all_resolved_parameters_and_rejects_unknown_keys(tmp_pat
     {"max_sets": 0}, {"interval_seconds": 0},
     {"unwind_slippage": 0.05}, {"live": True}, {"dry_run": True},
 ])
-def test_invalid_parameters_fail_before_any_engine_exists(tmp_path, parameters):
+def test_invalid_parameters_fail_before_any_engine_exists(tmp_path, configured, parameters):
     path = tmp_path / "bad.json"
-    path.write_text(json.dumps({**asdict(experiment()), "parameters": parameters}))
+    path.write_text(json.dumps({**configured, "parameters": parameters}))
     with pytest.raises((ValueError, TypeError)):
         load_experiment(str(path))
 

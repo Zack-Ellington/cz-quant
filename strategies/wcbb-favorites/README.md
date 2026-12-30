@@ -46,6 +46,6 @@ uv run strategy --once   # one scan
 uv run strategy          # continuous
 ```
 
-`scripts/experiments/install.py` writes a `czq-wcbb-favorites.service` that runs
+`deploy/experiments/install.py` writes a `czq-wcbb-favorites.service` that runs
 it continuously with `CZQUANT_PORTFOLIO=wcbb-favorites`. Run the market monitor
 too, or paper positions never settle.

@@ -11,6 +11,10 @@ Strategies record executions and optional diagnostics; they do not host
 reporting views or maintain parallel performance ledgers. Reports and dashboards
 continue to work after a strategy stops or its source is removed.
 
+For isolated replay runs, the [capacity report](../../reports/capacity/README.md)
+compares allocations or ranks strategies at equal capital from completed paper
+ledgers. It requires closed positions to measure net trading profit.
+
 Use the [shared setup](../../README.md#shared-services) and run commands from
 packages/czquant. Choose the same STRATEGY_RUNS_DIR that execution and monitors
 write. The report's opening time must follow creation of every pool being compared;
@@ -157,10 +161,16 @@ an operational view, not the frozen comparison
 artifact produced by the report command. A heartbeat indicates activity,
 not profitability or complete evidence.
 
-## Experiment companions
+## Independent reports
 
-The optional [cross-market companion](../../scripts/cross-market-monitor/) provides
-experiment-specific quote collection and charts in its own environment.
+Each project in [reports/](../../reports/) owns its dashboard or export command,
+dependencies and tests. The [cross-market dashboard](../../reports/cross-market/)
+reads recorded scans, fills and account evidence from the ledger in read-only mode.
+Run it from its project directory with the same STRATEGY_RUNS_DIR as the strategy.
+
+Decision plots use recorded inputs. Reference marks cannot reconstruct missing
+decisions. Balances and trade markers use accounting records. The cross-market
+strategy documents its [capture format](../../strategies/cross-market-polymarket/README.md#streaming-execution-quotes).
 
 ## Export
 
@@ -209,11 +219,3 @@ Share only reviewed report artifacts that contain no private account evidence.
 Implementation: [report.py](../../packages/czquant/src/czquant/report.py),
 [dashboard.py](../../packages/czquant/src/czquant/dashboard.py), and
 [store.py](../../packages/czquant/src/czquant/store.py).
-
-## Experiment companions
-
-Experiment-specific reports can read strategy observations from the ledger
-alongside broker and account-monitor evidence. Decision plots use the recorded
-inputs; reference marks cannot reconstruct missing decisions. Balances and trade
-markers use accounting records. The cross-market strategy documents its
-[capture format](../../strategies/cross-market-polymarket/README.md#streaming-execution-quotes).
