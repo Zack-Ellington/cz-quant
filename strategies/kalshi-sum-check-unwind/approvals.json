@@ -1,5 +1,20 @@
 {
-  "_comment": "UNKNOWN candidate-list events (elections, nominations) the paper trader may buy. Add an event or series ticker only after reading its rules: a write-in, withdrawal or cancelled race must not be able to make every listed outcome lose.",
+  "_comment": "UNKNOWN events the trader may buy YES on every leg of. Add an event or series ticker only after reading its rules: a write-in, withdrawal, cancelled event or a name missing from the list must not be able to make every listed outcome lose. KXAAAGASCD: daily change in a state's gas price, five ranges with no gap between them. KXCBD: central bank rate decisions as hold, or a cut or hike up to and above one size; a cancelled meeting counts as hold. Rules read 2026-12-29.",
   "events": [],
-  "series": []
+  "series": [
+    "KXAAAGASCDAK", "KXAAAGASCDAL", "KXAAAGASCDAR", "KXAAAGASCDAZ", "KXAAAGASCDCA", "KXAAAGASCDCO",
+    "KXAAAGASCDCT", "KXAAAGASCDDE", "KXAAAGASCDFL", "KXAAAGASCDGA", "KXAAAGASCDHI", "KXAAAGASCDIA",
+    "KXAAAGASCDID", "KXAAAGASCDIL", "KXAAAGASCDIN", "KXAAAGASCDKS", "KXAAAGASCDKY", "KXAAAGASCDLA",
+    "KXAAAGASCDMA", "KXAAAGASCDMD", "KXAAAGASCDME", "KXAAAGASCDMI", "KXAAAGASCDMN", "KXAAAGASCDMO",
+    "KXAAAGASCDMS", "KXAAAGASCDMT", "KXAAAGASCDNC", "KXAAAGASCDND", "KXAAAGASCDNE", "KXAAAGASCDNH",
+    "KXAAAGASCDNJ", "KXAAAGASCDNM", "KXAAAGASCDNV", "KXAAAGASCDNY", "KXAAAGASCDOH", "KXAAAGASCDOK",
+    "KXAAAGASCDOR", "KXAAAGASCDPA", "KXAAAGASCDRI", "KXAAAGASCDSC", "KXAAAGASCDSD", "KXAAAGASCDTN",
+    "KXAAAGASCDTX", "KXAAAGASCDUT", "KXAAAGASCDVA", "KXAAAGASCDVT", "KXAAAGASCDWA", "KXAAAGASCDWI",
+    "KXAAAGASCDWV", "KXAAAGASCDWY",
+    "KXCBDCHILE", "KXCBDCOLOMBIA", "KXCBDCZECH", "KXCBDECISIONAUSTRALIA", "KXCBDECISIONBRAZIL", "KXCBDECISIONCANADA",
+    "KXCBDECISIONENGLAND", "KXCBDECISIONEU", "KXCBDECISIONINDIA", "KXCBDECISIONJAPAN", "KXCBDECISIONKOREA", "KXCBDECISIONMEXICO",
+    "KXCBDECISIONNZ", "KXCBDECISIONRUSSIA", "KXCBDHUNGARY", "KXCBDINDONESIA", "KXCBDISRAEL", "KXCBDNIGERIA",
+    "KXCBDNORWAY", "KXCBDPHILIPPINES", "KXCBDPOLAND", "KXCBDSA", "KXCBDSWEDEN", "KXCBDSWISS",
+    "KXCBDTAIWAN", "KXCBDTHAILAND", "KXCBDTURKEY"
+  ]
 }

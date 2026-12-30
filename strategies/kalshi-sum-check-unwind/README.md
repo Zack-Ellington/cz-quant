@@ -28,6 +28,20 @@ existing positions and allow reduce-only repairs and settlement.
 An inactive leg blocks a new basket unless the venue has finalized or
 settled that leg as NO with a zero YES payout.
 
+## Events that may not list the winner
+
+Buying YES on every leg pays only if one listed outcome wins. The classifier
+accepts that as proven when numeric strikes cover every value, when there is an
+"Other" leg, or when there are two sides and a leg such as "Tie". Every other
+accepted event is `UNKNOWN`: a model, title or person missing from the list can
+win, and then the whole basket pays nothing.
+
+The service and replay buy YES baskets on `UNKNOWN` events only if the event or
+its series is in `approvals.json`; others are refused with `may_not_list_winner`.
+Read an event's rules before adding it. NO baskets need only that at most one
+outcome wins, so they need no approval, except on candidate lists. Baskets
+already held are not affected. `--allow-unapproved-candidates` turns the rule off.
+
 ## Replay a recording
 
 Use a sealed [Kalshi market recording](../../docs/services/market-monitor.md).
@@ -117,8 +131,8 @@ or milliseconds.
 The ledger records the execution model, source checksums, environment,
 clock evidence and effective settings. All basket legs share one configured
 latency. Trials use recorded series fees and assume no impact on other
-traders. Extra stream confirmation is off. Candidate approvals default to
-empty. To include reviewed candidates, supply lists of event and series
+traders. Extra stream confirmation is off. Approvals default to empty, not to
+`approvals.json`. To include reviewed events, supply lists of event and series
 tickers under `strategy.approvals.events` and `strategy.approvals.series`.
 To enable expected miss losses, set `strategy.survival_table` to a
 frozen table built before the trial with matching `min_gap_age`. Its content
