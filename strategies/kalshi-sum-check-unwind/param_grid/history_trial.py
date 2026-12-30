@@ -129,9 +129,9 @@ def drawn(sizes: list[int], seed: int) -> Callable[[Gap], int]:
 _minutes: dict[str, Any] = {}
 
 
-def _start(path: Path, start: float, stop: float, only_proven: bool) -> None:
+def _start(path: Path, start: float, stop: float, only_safe: bool) -> None:
     lower()
-    _minutes["all"] = timeline([g for g in unpickle(path)["gaps"] if g.proven or not only_proven], start, stop)
+    _minutes["all"] = timeline([g for g in unpickle(path)["gaps"] if g.safe or not only_safe], start, stop)
 
 
 def _run(job: tuple[Row, float, float, float, list[int], int]) -> Row:
@@ -156,9 +156,9 @@ def table(rows: list[Row]) -> list[Row]:
 
 
 def run_all(gaps: Path, settings: list[Row], start: float, stop: float, capital: float, sizes: list[int], draws: int, workers: int,
-            *, only_proven: bool = False) -> list[Row]:
+            *, only_safe: bool = False) -> list[Row]:
     jobs = [(s, start, stop, capital, sizes, draws) for s in settings]
-    with Pool(workers, _start, (gaps, start, stop, only_proven)) as pool:
+    with Pool(workers, _start, (gaps, start, stop, only_safe)) as pool:
         return table(pool.map(_run, jobs, chunksize=4))
 
 
@@ -171,7 +171,7 @@ def main() -> None:
     size.add_argument("--sizes", type=Path, help="JSON list of sizes to draw from")
     p.add_argument("--draws", type=int, default=50)
     p.add_argument("--capital", type=float, default=100)
-    p.add_argument("--only-proven", action="store_true", help="only events whose listed outcomes are proven to include the winner")
+    p.add_argument("--only-safe", action="store_true", help="buy YES on every leg only where a listed outcome must win")
     p.add_argument("--from", dest="start")
     p.add_argument("--to", dest="stop")
     p.add_argument("--workers", type=int, default=3)
@@ -179,7 +179,7 @@ def main() -> None:
     known = unpickle(a.gaps)
     start, stop = (datetime.fromisoformat(x).replace(tzinfo=UTC).timestamp() if x else known[k] for x, k in ((a.start, "start"), (a.stop, "stop")))
     sizes, draws = ([a.size], 1) if a.size else (json.loads(a.sizes.read_text()), a.draws)
-    rows = run_all(a.gaps, list(combinations()), start, stop, a.capital, sizes, draws, a.workers, only_proven=a.only_proven)
+    rows = run_all(a.gaps, list(combinations()), start, stop, a.capital, sizes, draws, a.workers, only_safe=a.only_safe)
     with a.out.open("w", encoding="utf-8") as f:
         f.writelines(json.dumps(r) + "\n" for r in rows)
     for r in rows[:10]:
