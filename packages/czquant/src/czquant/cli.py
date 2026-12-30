@@ -45,7 +45,7 @@ def main() -> None:
     monitor.add_argument('component', choices=['market','marks','account','polymarket','polymarket-us'])
     monitor.add_argument('--once', action='store_true')
     monitor.add_argument('--interval', type=float, default=60)
-    monitor.add_argument('--tick-ms', type=int, choices=(100, 1000), help='universe depth interval in ms (default 100)')
+    monitor.add_argument('--tick-ms', type=int, choices=(0, 100, 1000), help='universe depth interval in ms, 0 for every change (default 100)')
     monitor.add_argument('--refresh-seconds', type=float, help='universe catalog refresh period (default 600)')
     monitor.add_argument('--event', help='fixed Kalshi event to record without opening a ledger')
     monitor.add_argument('--record', type=Path, help='new universe directory, or single-event path with --event')
@@ -174,7 +174,7 @@ def main() -> None:
                     or args.clock_uncertainty_ms is not None or args.interval != 60):
                 parser.error('universe recording requires a directory, --refresh-seconds and --tick-ms for cadence')
             try:
-                collect(args.record, interval_ms=args.tick_ms or 100, refresh=refresh, start=args.start, stop=args.stop,
+                collect(args.record, interval_ms=100 if args.tick_ms is None else args.tick_ms, refresh=refresh, start=args.start, stop=args.stop,
                         once=args.once, retries=args.retries or 0,
                         chunk_seconds=DEFAULT_CHUNK_SECONDS if args.chunk_seconds is None else args.chunk_seconds,
                         min_free_bytes=DEFAULT_MIN_FREE_BYTES if args.min_free_bytes is None else args.min_free_bytes,

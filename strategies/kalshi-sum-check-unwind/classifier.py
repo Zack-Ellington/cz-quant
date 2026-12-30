@@ -5,14 +5,15 @@ AT MOST one YES. The sum check needs AT LEAST one YES too, and the API has no fi
 for that, so it's inferred from the markets:
 
   EXHAUSTIVE      provably covers every outcome (numeric strikes tile the line,
-                  or there is a catch-all leg such as "Other")
+                  there is a leg such as "Other", or two sides and "Tie")
   GAP             numeric strikes leave part of the line uncovered
   NOT_EXHAUSTIVE  the rules say a tie or "no one" resolves every leg NO
   RISKY           party-based / "sworn in" legs, or decades-long events that may
                   never happen: an outcome outside the list is possible but unlikely
   UNKNOWN         none of the above; fall back to the market-implied 1 - sum(mid)
 
-Only EXHAUSTIVE events are arbitrage. RISKY edges are a premium for a real risk.
+Buying YES on every leg is arbitrage only on EXHAUSTIVE events. Buying NO on every leg needs
+only AT MOST one YES, so it pays at least as promised on the others too.
 """
 
 from __future__ import annotations
@@ -33,11 +34,17 @@ _NO_WINNER = [
     re.compile(r"\bif (?:no|none of)\b[^.]*\bresolves? to no\b", re.I),
     re.compile(r"\bif no (?:one|candidate|party|team|winner)\b", re.I),
 ]
-# A leg that catches everything not listed.
-_NO_X = r"no (?:one|team|player|winner|candidate|model|company|country|fighter|driver|club|nominee|score|touchdowns?|goals?)"
-_CATCH_ALL = re.compile(r"^(?:any )?(?:other|others|another|field|the field|none|nobody|neither|tie|draw|" + _NO_X + r")\b", re.I)
-# Catch-alls that also cover "nothing happens"; "Other" alone only covers unlisted names.
-_COVERS_NONE = re.compile(r"^(?:none|nobody|neither|tie|draw|" + _NO_X + r")\b", re.I)
+# Legs for "something else". The whole label must say so: "Nobody Wants This" and "Draw You Out"
+# are titles, and "Draw 0-0" is one score of many. A bare "Nobody" is a film.
+_OTHER = re.compile(r"(?:any )?(?:other|another)(?: (?:one|person|candidate|team|player|company|country|party|office|process))?"
+                    r"|others|(?:the )?field", re.I)
+# Neither side wins. With at most two sides named, this covers the rest. In a longer list it does
+# not: of 381 settled award events with a "Tie" leg (Jul-Dec 2026), 11 were won by an unlisted name.
+_NO_SIDE = re.compile(r"(?:tie|draw)(?: (?:1st|2nd) half|/(?:tie|draw|no contest|co-winners?))?|neither(?: team)?"
+                      r"|no (?:team|winner|score|touchdowns?|goals?)", re.I)
+# Nothing happens at all. Says nothing about a name that is missing from the list.
+_NO_ONE = re.compile(r"(?:none(?: of (?:these|the above))?|no (?:one|player|candidate|model|company|country|fighter|driver|club|nominee))"
+                     r"(?: before .+)?", re.I)
 # A deadline means the event can end with no one qualifying ("first to hit X before Jan 1").
 _DEADLINE = re.compile(r"\b(?:before|by|prior to)\s+(?:the end of\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d{1,2}/|\d{4})", re.I)
 # Legs that pay on a party or on someone being sworn in: a third party or vacancy loses them all.
@@ -115,18 +122,24 @@ def classify(event: dict, now: datetime | None = None) -> tuple[str, str]:
     # Every market's label, resolved ones included: a "Tie" leg that already settled NO
     # still means the event had a leg for that outcome.
     labels = [(m.get("yes_sub_title") or "").strip() for m in event.get("markets") or []]
-    catch = [l for l in labels if _CATCH_ALL.match(l)]
-    covers_none = any(_COVERS_NONE.match(l) for l in catch)
+    other = [l for l in labels if _OTHER.fullmatch(l)]
+    no_side = [l for l in labels if _NO_SIDE.fullmatch(l)]
+    no_one = [l for l in labels if _NO_ONE.fullmatch(l)]
+    covers_none = bool(no_side or no_one)
     tickers = f"{event.get('series_ticker') or ''} {event.get('event_ticker') or ''}"
     if _COMBAT.search(tickers) and not covers_none:
         return NOT_EXHAUSTIVE, "combat sport with no Draw leg: a draw or no contest loses every leg"
     title = event.get("title") or ""
     if (_FIRST.search(title) or _FIRST.search(rules)) and not covers_none:
         return RISKY, "'first to' market with no 'None' leg: nobody may do it"
-    if catch:
+    if other:
         if not covers_none and _DEADLINE.search(rules):
-            return RISKY, f"'{catch[0]}' covers unlisted names, but the deadline means no one may qualify"
-        return EXHAUSTIVE, f"catch-all leg '{catch[0]}'"
+            return RISKY, f"'{other[0]}' covers unlisted names, but the deadline means no one may qualify"
+        return EXHAUSTIVE, f"catch-all leg '{other[0]}'"
+    if no_side and len(labels) - len(no_side) - len(no_one) <= 2:
+        return EXHAUSTIVE, f"two sides and '{no_side[0]}'"
+    if covers_none:
+        return UNKNOWN, f"'{(no_side + no_one)[0]}' does not cover a name missing from the list"
 
     for pat in _NO_WINNER:
         match = pat.search(rules)
