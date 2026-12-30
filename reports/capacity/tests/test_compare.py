@@ -565,3 +565,54 @@ def test_booked_settlement_requires_consistent_cutoff_evidence(tmp_path, change)
         first = compare([a, b], Decimal('0.05'), rank=True, unwind_settlement=dataset)['trials'][0]
         assert not first['projected_payments']
         assert first['discounted_pnl'] == first['projected_discounted_pnl']
+
+
+def historical_input(path):
+    from czquant.kalshi_historical import digest, replay
+
+    start, stop = 1735689600, 1735948800
+    policy = {"depth_per_side": 10, "quote_max_age_seconds": 60, "replenish": "each_candle"}
+    markets = [{"event_ticker": "E", "ticker": t, "notional_value_dollars": "1", "market_type": "binary",
+                "settlement_bounds_type": "default", "open_time": "2024-12-01T00:00:00Z",
+                "close_time": "2025-12-31T23:00:00Z", "expected_expiration_time": "2025-12-31T23:00:00Z",
+                "settlement_timer_seconds": 3600} for t in "AB"]
+    data = {"start": start, "stop": stop, "base": "fixture", "coverage": {},
+            "events": [{"event_ticker": "E", "series_ticker": "S", "mutually_exclusive": True, "markets": markets}],
+            "fees": {"S": {"current": {"fee_multiplier": 1}, "changes": []}},
+            "candles": {t: [{"end_period_ts": at, "yes_bid": {"close": "0.40"}, "yes_ask": {"close": "0.50"}}
+                            for at in (start, stop - 60)] for t in "AB"}}
+    path.write_text(json.dumps({"data": data, "sha256": digest(data)}))
+    info = replay(path, policy).info
+    execution = {k: info[k] for k in ("clock", "manifest_sha256", "environment", "interval_ms",
+                                    "execution_model", "assumptions", "coverage")}
+    return {"dataset_sha256": info["sha256"], "execution": execution, "historical_input": str(path),
+            "name": "kalshi_sum_check_unwind", "settings": {"start": start, "stop": stop}}
+
+
+def test_historical_report_reads_pinned_metadata_without_archive_config(tmp_path, monkeypatch):
+    from czquant.kalshi import Kalshi
+
+    cfg = historical_input(tmp_path / "historical.json")
+    monkeypatch.setattr(Kalshi, "get", lambda *args, **kwargs: pytest.fail("report must remain offline"))
+    full = candidate(tmp_path / "full", outcomes=(None, None), **cfg)
+    idle = candidate(tmp_path / "idle", outcomes=(), **cfg)
+    result = compare([full, idle], Decimal("0.05"), rank=True)
+    assert result["projected_comparable"]
+    row = next(r for r in result["trials"] if r["fills"])
+    assert row["projected_proceeds"] == 1
+    assert row["execution"]["assumptions"]["depth_per_side"] == 10
+    cfg["execution"]["assumptions"]["depth_per_side"] = 20
+    bad = candidate(tmp_path / "bad", outcomes=(), **cfg)
+    with pytest.raises(ValueError, match="execution"):
+        compare([full, bad], Decimal("0.05"), rank=True)
+    (tmp_path / "historical.json").write_text("{}")
+    with pytest.raises((ValueError, KeyError)):
+        compare([full, idle], Decimal("0.05"), rank=True)
+
+
+def test_historical_projection_rejects_a_different_start(tmp_path):
+    cfg = historical_input(tmp_path / "input.json")
+    cfg["settings"]["start"] += 60
+    roots = [candidate(tmp_path / t, outcomes=(), **cfg) for t in ("a", "b")]
+    with pytest.raises(ValueError, match=r"matching market\.start"):
+        compare(roots, Decimal(0), rank=True)
