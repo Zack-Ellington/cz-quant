@@ -13,7 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from arrival import ArrivalBooks
-from czquant import Broker, Store, gapgate
+from czquant import Broker, Store, gapgate, kalshi_historical
 from czquant.basket import classify, one_sided
 from czquant.config import load_config
 from czquant.kalshi_market import KalshiMarket, window
@@ -97,6 +97,10 @@ class Trial(UnwindEngine):
             self.ledger.write("universe", events=len(selected), markets=len(members), classes=counts)
 
     def _universe_poll(self, market: KalshiUniverse):
+        if market.info.get("execution_model") == kalshi_historical.MODEL:
+            refreshed = [t for t in market.changed if market.book(t) and market.received(t) == market.now()]
+            Paper.replenish(self.broker, refreshed)
+            self._sync_consumed()
         if self._tracked and (market.discovery or not self._tracked.isdisjoint(market.changed)):
             status = universe_pass(self.account, market)
             if status["errors"]:
@@ -349,8 +353,10 @@ def run(path: Path) -> Path:
     market, broker, settings = doc["market"], doc["broker"], doc["strategy"]
     if market.get("source") == "live":
         return _service(path, market, broker, settings)
-    if set(market) - {"source", "venue", "dataset", "start", "stop"} or market.get("source") != "replay":
-        raise ValueError("expected market.source replay")
+    historical = market.get("source") == "historical_api"
+    fields = {"source", "venue", "start", "stop"} | ({"assumptions", "events"} if historical else {"dataset"})
+    if set(market) - fields or market.get("source") not in ("replay", "historical_api"):
+        raise ValueError("expected market.source replay or historical_api")
     if market.get("venue", "kalshi" if "dataset" in market else None) != "kalshi":
         raise ValueError("expected market.venue kalshi")
     if set(broker) != {"mode", "capital", "output", "latency_ms"} or broker["mode"] != "paper":
@@ -379,20 +385,27 @@ def run(path: Path) -> Path:
     cfg = UnwindConfig(feed="replay", bankroll=capital, latency=latency / 1000, confirm_seconds=0, **settings)
     if not all(isinstance(p, str) and p.strip() for p in (market.get("dataset", "."), broker["output"])):
         raise ValueError("dataset and output must be paths")
-    dataset = (path.parent / market["dataset"]).resolve() if "dataset" in market else history_root()
     output = (path.parent / broker["output"]).resolve()
-    if "dataset" not in market or (dataset.is_dir() and not (dataset / "manifest.json").is_file()
-                                   and {"start", "stop"} <= market.keys()):
-        source = KalshiUniverse.replay_range(dataset, start=market.get("start"), stop=market.get("stop"))
+    if output.exists():
+        raise FileExistsError(output)
+    if historical:
+        dataset, source = kalshi_historical.prepare(market.get("start"), market.get("stop"),
+                                                     market.get("assumptions"), market.get("events"))
         info = source.info
-    elif (dataset / "universe.json").is_file():
-        source = KalshiUniverse.replay(dataset, start=market.get("start"), stop=market.get("stop"))
-        info = source.info
-        if not info["complete"] and source.stop is None:
-            raise ValueError("incomplete universe archive requires an explicit market.stop")
     else:
-        info = tape_info(dataset)
-        source = KalshiMarket.replay(dataset, start=market.get("start"), stop=market.get("stop"))
+        dataset = (path.parent / market["dataset"]).resolve() if "dataset" in market else history_root()
+        if "dataset" not in market or (dataset.is_dir() and not (dataset / "manifest.json").is_file()
+                                       and {"start", "stop"} <= market.keys()):
+            source = KalshiUniverse.replay_range(dataset, start=market.get("start"), stop=market.get("stop"))
+            info = source.info
+        elif (dataset / "universe.json").is_file():
+            source = KalshiUniverse.replay(dataset, start=market.get("start"), stop=market.get("stop"))
+            info = source.info
+            if not info["complete"] and source.stop is None:
+                raise ValueError("incomplete universe archive requires an explicit market.stop")
+        else:
+            info = tape_info(dataset)
+            source = KalshiMarket.replay(dataset, start=market.get("start"), stop=market.get("stop"))
     if source.stop is not None and source.stop > info["end"]:
         raise ValueError("stop exceeds recording coverage")
     if not source.advance() or source.next_at() is None:
@@ -416,7 +429,10 @@ def run(path: Path) -> Path:
         model: dict[str, object]
         if isinstance(source, KalshiUniverse):
             event = "__universe__"
-            model = {"execution_model": "sampled-websocket-v1", "interval_ms": info["interval_ms"]}
+            model = {"execution_model": info.get("execution_model", "sampled-websocket-v1"),
+                     "interval_ms": info["interval_ms"]}
+            if historical:
+                model.update(assumptions=info["assumptions"], coverage=info["coverage"])
             paper = Paper(source, latency=0, fee_schedule=lambda m: source.series[m["series_ticker"]])
         else:
             event = source.event["event_ticker"]
@@ -428,7 +444,9 @@ def run(path: Path) -> Path:
         policy["survival_table"] = table_digest
         model.update(clock=info.get("clock"), environment=info["environment"], manifest_sha256=info["manifest_sha256"])
         config = {"dataset_sha256": info["sha256"], "capital": capital, "latency_ms": latency, "strategy": policy}
-        if isinstance(source, KalshiUniverse) and "range_start" in info:
+        if historical:
+            config.update(universe="__universe__", historical_input=str(dataset), execution=model)
+        elif isinstance(source, KalshiUniverse) and "range_start" in info:
             model.update(history_session=info["session"], history_version=1)
             config.update(universe=event, history_root=str(dataset), execution=model)
         else:

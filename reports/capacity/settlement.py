@@ -5,7 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from czquant import report
+from czquant import kalshi_historical, report
 from czquant.accounting import State
 from czquant.kalshi_universe import KalshiUniverse, history_root
 from czquant.report import timestamp
@@ -34,10 +34,14 @@ class ClosingUniverse:
 
     def load(self, row: Row, start: datetime, end: datetime, saved: str | None) -> KalshiUniverse:
         execution = row['execution']
-        if row['venue'] != 'kalshi' or execution['execution_model'] != 'sampled-websocket-v1':
+        if row['venue'] != 'kalshi' or execution['execution_model'] not in ('sampled-websocket-v1', kalshi_historical.MODEL):
             raise ValueError('unwind settlement requires a Kalshi universe replay')
         if self.market is None:
-            if 'history_session' in execution:
+            if execution['execution_model'] == kalshi_historical.MODEL:
+                if saved is None:
+                    raise ValueError('missing pinned historical input')
+                market = kalshi_historical.replay(Path(saved), execution['assumptions'])
+            elif 'history_session' in execution:
                 market = KalshiUniverse.replay_range(self.path or history_root(saved), start=start, stop=end,
                                                      session=execution['history_session'])
             elif self.path is not None:
@@ -50,6 +54,9 @@ class ClosingUniverse:
             self.market = market
             self.catalog = {event['event_ticker']: event for event in market.events}
         info = self.market.info
+        if execution['execution_model'] == kalshi_historical.MODEL and (
+                self.market.start != start.timestamp() or row['settings'].get('start') != start.timestamp()):
+            raise ValueError('historical settlement requires the matching market.start')
         if 'history_session' in execution and (execution['history_session'] != info['session']
                 or self.market.start != start.timestamp() or row['settings'].get('start') != start.timestamp()):
             raise ValueError('settlement requires the matching session and market.start')

@@ -16,7 +16,7 @@ from typing import Any
 import market_evidence
 import settlement
 import unwind_baskets
-from czquant import accounting, kalshi_archive, kalshi_history, kalshi_universe, report
+from czquant import accounting, kalshi_archive, kalshi_historical, kalshi_history, kalshi_universe, report
 from czquant.accounting import State, active_events
 from czquant.report import timestamp
 from czquant.store import decimal, encode
@@ -79,6 +79,11 @@ def _execution(config: Row, rank: bool) -> Row:
                 or not Path(config['history_root']).is_absolute()):
             raise ValueError('invalid Kalshi history identity or location')
         unknown.discard('history_root')
+    if 'historical_input' in config:
+        if (execution.get('execution_model') != 'historical-candles-v1'
+                or not isinstance(config['historical_input'], str) or not Path(config['historical_input']).is_absolute()):
+            raise ValueError('invalid historical API input location')
+        unknown.discard('historical_input')
     if unknown:
         raise ValueError(f'unclassified trial settings: {sorted(unknown)}')
     if rank:
@@ -243,7 +248,7 @@ def trial(root: Path, rate: Decimal, *, rank: bool = False, universe: ClosingUni
             or ('universe' in config and 'event' in config) or decimal(config['latency_ms']) < 0
             or any(not isinstance(run.get(k), str) or not run[k].strip() for k in ('strategy', 'revision'))):
         raise ValueError(f'{root} requires a universe, nonnegative latency, strategy and revision')
-    auto = run['strategy'] == 'kalshi_sum_check_unwind' and 'history_root' in config
+    auto = run['strategy'] == 'kalshi_sum_check_unwind' and bool({'history_root', 'historical_input'} & config.keys())
     project = auto or (universe is not None and universe.path is not None)
     strict = rank or project
     execution = _execution(config, strict)
@@ -287,7 +292,7 @@ def trial(root: Path, rate: Decimal, *, rank: bool = False, universe: ClosingUni
     }
     if project:
         closing_market = universe or ClosingUniverse(None)
-        result.update(closing_market.value(result, state, trading, rate, config.get('history_root')))
+        result.update(closing_market.value(result, state, trading, rate, config.get('historical_input', config.get('history_root'))))
     return result
 
 
@@ -340,7 +345,7 @@ def compare(roots: list[Path], rate: Decimal, *, rank: bool = False, unwind_sett
     sources = [__file__, accounting.__file__, report.__file__, market_evidence.__file__]
     if all('projected_pnl' in row for row in rows):
         sources.extend([settlement.__file__, unwind_baskets.__file__, kalshi_universe.__file__,
-                        kalshi_archive.__file__, kalshi_history.__file__])
+                        kalshi_archive.__file__, kalshi_history.__file__, kalshi_historical.__file__])
         marked.update(_projected(rows, rank, inconsistent))
     return {'annual_rate': rate, 'trials': rows, 'comparable': comparable, 'diagnostic': diagnostic, **marked,
             'implementation_sha256': {Path(p).name: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in sources}}
