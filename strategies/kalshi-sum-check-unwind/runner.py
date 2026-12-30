@@ -367,7 +367,7 @@ def run(path: Path) -> Path:
         raise ValueError("capital must be positive")
     allowed = {"max_sets", "max_event_frac", "reserve_frac", "min_gap_age", "min_net", "risk_free",
                "max_total_frac", "max_open_events", "reserve_min_apr", "reserve_max_days", "min_apr", "max_days",
-               "min_survival", "miss_loss_frac", "survival_prior", "max_feed_lag", "reconcile_every", "reconcile_after",
+               "min_survival", "miss_loss_frac", "survival_prior", "max_feed_lag", "reconcile_every", "reconcile_after", "reconcile_retry_max",
                "max_apr", "unwind_slippage", "unwind_delay", "unwind_attempts", "cooldown", "miss_cooldown"}
     approvals = _approvals(settings.pop("approvals", {}))
     table = settings.pop("survival_table", None)

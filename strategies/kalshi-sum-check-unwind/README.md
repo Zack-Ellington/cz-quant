@@ -111,7 +111,7 @@ or milliseconds.
 | Entry and freshness | `min_gap_age`, `max_feed_lag`, `min_net`, `risk_free`, `min_apr`, `max_apr`, `max_days` |
 | Gap survival | `survival_table`, `min_survival`, `survival_prior`, `miss_loss_frac` |
 | Next entry | `cooldown`, `miss_cooldown` |
-| Repair | `unwind_slippage`, `unwind_delay`, `unwind_attempts`, `reconcile_every`, `reconcile_after` |
+| Repair | `unwind_slippage`, `unwind_delay`, `unwind_attempts`, `reconcile_every`, `reconcile_after`, `reconcile_retry_max` |
 
 - Universe archives use `sampled-websocket-v1`. The broker fills against
   the last visible depth at arrival, less prior paper consumption. The
@@ -382,6 +382,13 @@ closes the oldest lot first and can credit a settlement to another basket on the
 The one-sided check that runs every `reconcile_every` seconds judges baskets the same way
 (`one_sided`), over the legs that have not settled: Kalshi can settle one leg of an event
 weeks before the others, and what is left is still a complete set.
+
+**Legs nobody buys.** The check used to offer every one-sided leg again each minute: from 2026-12-28 to 30 the live
+trader sent 15,897 orders for 15 worthless legs of KXBTCY-27JAN0100, and 7 filled. Now a leg gets no order while its
+book is current and holds nobody to sell to at the limit price. A try that sells nothing is repeated after 2 minutes,
+then 4, 8 and so on up to `reconcile_retry_max` (one hour); a sale starts over, and so does a restart. Each
+`basket_reconcile` record gives the wait in `retry_after`. The sell-back right after a basket misses a leg
+(`unwind_attempts`) is unchanged.
 
 ### Price change to order
 

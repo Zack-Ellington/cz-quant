@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any
 
 from czquant import Broker, Store, basket, gapgate
-from czquant.basket import one_sided, reconcile_lots
 from czquant.kalshi_universe import KalshiUniverse
 from czquant.paper import Paper
 from feeds import OrderBookStore
@@ -375,17 +374,11 @@ class GridTrial(Trial):
         finally:
             self._tracked = tracked
 
-    async def reconcile(self) -> list[Row]:
-        """The stock step, leaving out legs nobody bids for. It would book a dead order for each of
-        them every minute, and each order check rereads them all: hours for a long replay."""
-        return await reconcile_lots(one_sided(self.broker, self._held_trades()), slippage=self.cfg.unwind_slippage,
-                                    held=lambda o: self._held(o) if self._buyer(o) else Decimal(0),
-                                    submit=self.submit_legs, observe=self.broker.observe, logger=log)
-
-    def _buyer(self, order: Row) -> bool:
+    def _buyer(self, order: Row) -> bool | None:
+        """From the recorded depth less what our own fills used, which the scan's books can be too old to show."""
         market, limit = self.market, Decimal(order["price"])
         if not isinstance(market, Market):
-            return True
+            return super()._buyer(order)
         side = "no" if order["side"] == "bid" else "yes"
         used: dict[Decimal, Decimal] = {}
         if self.account.db.execute("SELECT 1 FROM sqlite_master WHERE name='consumed'").fetchone():

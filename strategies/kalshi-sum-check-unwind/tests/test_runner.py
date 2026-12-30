@@ -99,7 +99,7 @@ def test_truncated_repair_cannot_complete(tmp_path):
 
 
 @pytest.mark.parametrize("kwargs", [{"mode": "live"}, {"capital": -100}, {"max_sets": 1.5},
-                                    {"max_event_frac": 1.1}, {"unknown": 1}, {"min_net": float("nan")},
+                                    {"max_event_frac": 1.1}, {"unknown": 1}, {"min_net": float("nan")}, {"reconcile_retry_max": -1},
                                     {"max_total_frac": 1.1}, {"max_open_events": 1.5},
                                     {"approvals": {"series": "A"}}, {"approvals": {"typo": []}}])
 def test_invalid_run_creates_no_pool(tmp_path, kwargs):

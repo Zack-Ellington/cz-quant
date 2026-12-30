@@ -344,6 +344,24 @@ def restart_with_one_sided_positions(h: Harness) -> None:
     assert after.reconcile() == []  # nothing left: never sells more than the pool holds
 
 
+@incident("2026-12-30", "15 worthless legs of KXBTCY-27JAN0100 were offered every minute: 15,897 orders, 7 filled.")
+def leg_nobody_buys(h: Harness) -> None:
+    engine, fake, store = h.setup("live", ask=0.45, bid=0.44, unwind_attempts=0)
+    a, b = h.tickers
+    fake.script[b] = [0]
+    engine.execute(basket(h, 10))
+    fake.set_book(a, ask=(0.45, 100))  # no bid at all: nothing is sent
+    after = h.restart()
+    sent = len(fake.orders)
+    assert after.reconcile() == [] and len(fake.orders) == sent
+    fake.set_book(a, bid=(0.44, 100), ask=(0.45, 100))
+    fake.script[a] = [0]  # the bid is gone when the order arrives: one try, then a wait
+    assert [(r["ticker"], r["sold"]) for r in after.reconcile()] == [(a, "0")]
+    assert [after.reconcile() for _ in range(3)] == [[], [], []] and len(fake.orders) == sent + 1
+    assert [(r["ticker"], r["sold"]) for r in h.restart().reconcile()] == [(a, "10")]
+    assert held(store, h.pool) == {}
+
+
 @incident("2026-12-27", "Seen in a replay: selling back a partial basket closed an older basket's lots; both looked one-sided and were sold off every minute.")
 def partial_basket_beside_an_older_one(h: Harness) -> None:
     engine, fake, store = h.setup("live", ask=0.45, bid=0.44, depth=10_000)
