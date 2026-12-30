@@ -2,7 +2,6 @@ import asyncio
 import json
 import threading
 from decimal import Decimal
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -569,6 +568,7 @@ def test_a_missed_leg_keeps_the_event_off_limits_far_longer(tmp_path, monkeypatc
 def test_legs_overlap_recording_and_wait_only_for_remaining_latency(tmp_path, monkeypatch, write_seconds, remaining):
     import time
     from concurrent.futures import Future
+    from types import SimpleNamespace
 
     from czquant import paper
 
@@ -830,6 +830,7 @@ def test_the_price_nearest_fifty_cents_is_sent_first():
 def test_live_legs_reach_kalshi_riskiest_first_at_the_shared_pace(tmp_path, monkeypatch):
     """Threads used to race for the request budget, so a 56 cent leg could leave behind 26 one-cent legs."""
     import time
+    from types import SimpleNamespace
 
     from czquant import ratelimit
 
