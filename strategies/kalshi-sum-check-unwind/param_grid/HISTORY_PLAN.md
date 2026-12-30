@@ -1,73 +1,78 @@
 # The parameter grid on six months of Kalshi's public history
 
-Planned and built 2026-12-28, searched 2026-12-29. Status: **results below, without sports**. The feasibility scripts,
+Planned and built 2026-12-28, searched 2026-12-29. Status: **results below**. The feasibility scripts,
 their data and output are in `~/czquant-runs/sum-unwind-history/feasibility`, the download in `history.sqlite3`
 beside them.
 
 ```
 uv run python -m param_grid history_fetch --db history.sqlite3
 uv run python -m param_grid history_gaps --db history.sqlite3 --out gaps.pkl
-uv run python -m param_grid history_trial --gaps gaps.pkl --out results.jsonl --sizes sizes.json --to 2026-11-01
+uv run python -m param_grid history_trial --gaps gaps.pkl --out results.jsonl --sizes sizes.json --draws 30 --only-safe --to 2026-11-01
 ```
 
-## Results, 2026-12-29, without sports (that run is under way)
+## Results, 2026-12-29, sports included
 
-8,048 gaps in 2,461 of 15,725 events, July 1 to December 27 17:55 UTC. Results in `results/`, and in
-`results-fixed/` for November and December on proven events (see "Corrected" below).
+9,255 gaps in 3,072 of 41,699 events, July 1 to December 27 17:55 UTC. Run at commit 1597060 by `search-safe.sh`;
+output in `results-safe/`, gaps in `gaps-safe.pkl`. YES on every leg is bought only where a listed outcome must
+win (`coverage.py`), the rule PR 94 adds to the strategy.
 
 **Which events are traded matters far more than any setting.** Settled events with a gap that could be bought
-(20 sets, loosest rules, one basket per event):
+(up to 20 sets, loosest rules, one basket per event and side):
 
-| Do the listed outcomes cover everything? | Events | Paid nothing |
-|---|---:|---:|
-| Proven: numeric strikes cover every value, or a real "Tie" or "No one" leg | 690 | 0 |
-| Not proven: the strategy accepts them if the mids sum to 0.90 | 143 | 8 |
-
-The eight: Top AI model 5 of 11, Netflix rankings 2 of 25, all others 1 of 102 (counting long baskets). The
-promised profit is about 1% of the cost, so one failure takes back the profit of about a hundred baskets.
+| | Events | Paid nothing | Promised | Got |
+|---|---:|---:|---:|---:|
+| Allowed: NO on every leg, or a listed outcome must win | 793 | 0 | $114 | $114 |
+| Blocked: YES on every leg, winner may not be listed | 130 | 9 | $26 | -$153 |
 
 Earned on a $100 pool, sizes drawn from the recordings, mean of 30 draws:
 
-| Settings | All events, Jul-Oct | All events, Nov-Dec | Proven, Jul-Oct | Proven, Nov-Dec |
+| Settings | No block, Jul-Oct | No block, Nov-Dec | Block, Jul-Oct | Block, Nov-Dec |
 |---|---:|---:|---:|---:|
-| Best on proven events in Jul-Oct | -$90 | +$9 | +$20 (58% APR) | +$6 (41% APR) |
-| Recordings' winner | -$80 | +$8 | +$17 (51% APR) | +$6 (37% APR) |
-| Live settings | -$57 | +$2 | +$10 (31% APR) | +$3 (19% APR) |
+| Recordings' winner | -$80 | +$9 | +$17 (50% APR) | +$8 (48% APR) |
+| Live settings | -$57 | +$3 | +$10 (30% APR) | +$4 (24% APR) |
+| **Best of the 570 with the block, Jul-Oct** | not run | not run | +$19 (57% APR) | +$9 (55% APR) |
 
-Best on proven events: minimum APR 35%, reserve 30% for APR of 300% or more within 30 days, 50% per event, minimum
-profit $0.05. Recordings' winner: 35%, 15%, 100%, 30 days, 35%, $0.05. Live: none, 30%, 100%, 7 days, 20%, $0.10.
+| | Minimum APR | Reserve | Reserve is for | Share per event | Minimum profit |
+|---|---:|---:|---|---:|---:|
+| Best | 35% | 50% | 100% APR within 30 days | 50% | $0.05 |
+| Recordings' winner | 35% | 15% | 100% APR within 30 days | 35% | $0.05 |
+| Live | none | 30% | 100% APR within 7 days | 20% | $0.10 |
 
-- **On all events the search has no answer.** All 570 settings lost in July to October, and the order reversed
-  afterwards (rank correlation -0.85): settings that bought least lost least. The best of them made less than
-  the average setting in November and December.
-- **On proven events the settings can be told apart, and the order held.** No setting lost in either period, and the
-  rank correlation between them is 0.88 (0.70 to 0.93 with flat sizes). The live settings rank 531 of 570, then 530.
-- **Minimum APR is the clearest setting.** 35% and 100% beat no minimum in both periods; between those two the
-  drawn sizes see no difference. Flat 20 and 40 prefer 100%, which they are known to flatter.
-- **Reserve matters little** (3 to 5 points between none and 50%), and its days not at all.
-- **The share per event depends on the assumed size.** Drawn sizes prefer 50% over 20%; flat 10 and 20 see no
-  steady difference. It also raises what one failure costs, which proven events alone cannot show.
+- **The order held.** Rank correlation between the periods is 0.85 (0.73, 0.92 and 0.95 with flat 10, 20 and 40). No
+  setting had a losing basket. The best ranks 41 of 570 in November and December, the live settings 539 and then 529.
+- **The first place is a tie.** The 15 best settings are within 0.5 points: minimum APR 35% or 100%, reserve 15 to 50%, 50% per
+  event, $0.05. The three reserve settings make almost no difference, so 50% is not better than 30%.
+- **Minimum APR works only together with a larger share.** On the live settings, 35% alone changes 30% / 24% APR to
+  29% / 29%. With $0.05 minimum profit it is 36% / 36%, and with 35% per event as well 50% / 49%.
+- **The share per event is the weakest conclusion.** It gives the largest gain with drawn sizes, but flat 10 and
+  20 see no gain from it. No basket failed here, so the test puts no price on having half the pool in one event.
+- **$0.05 minimum profit beats $0.10** with drawn sizes and flat 10 and 20; flat 40 sees no difference.
 
-Mean APR of all settings with each value, proven events, drawn sizes, Jul-Oct / Nov-Dec:
+Mean APR of all settings with each value, drawn sizes, Jul-Oct / Nov-Dec:
 
-| Minimum APR | | Reserve | | Share per event | |
-|---|---:|---|---:|---|---:|
-| none | 38% / 22% | 0% | 41% / 26% | 20% | 34% / 23% |
-| 10% | 42% / 25% | 15% | 42% / 28% | 35% | 46% / 31% |
-| 20% | 47% / 29% | 30% | 44% / 29% | 50% | 50% / 33% |
-| 35% | 46% / 34% | 50% | 44% / 31% | | |
-| 100% | 45% / 35% | | | | |
+| Minimum APR | | Reserve | | Share per event | | Minimum profit | |
+|---|---:|---|---:|---|---:|---|---:|
+| none | 37% / 28% | 0% | 41% / 34% | 20% | 33% / 30% | $0.05 | 45% / 40% |
+| 10% | 41% / 31% | 15% | 42% / 36% | 35% | 45% / 40% | $0.10 | 40% / 35% |
+| 20% | 46% / 37% | 30% | 43% / 37% | 50% | 50% / 42% | | |
+| 35% | 45% / 43% | 50% | 44% / 40% | | | | |
+| 100% | 44% / 47% | | | | | | |
+
+**What sports and the approved series add** (Nov-Dec APR, best / live settings): with both 55% / 24%, without sports 52% / 22%,
+without the approved series 47% / 21%, without either 44% / 19%. In July to October they change nothing: sports that were
+already archived are not in the download, and the approved series hardly had gaps. The best settings beat the
+live ones in all 30 draws of both periods, with and without them.
 
 **Decided before and after seeing results.** Before: July to October chooses, the first row by `robust` wins, drawn
-sizes are the main result. After seeing the losses: the split into proven and not proven events. The split follows
-the strategy's own classifier, not the outcomes, but it needs new data to confirm.
-
-**Corrected 2026-12-29.** The classifier takes the show "Nobody Wants This" for a "nobody wins" leg, so
-KXNETFLIXRANKSHOWRUNNERUP-26NOV23, which paid nothing, counted as proven. The study no longer does this; the
-strategy's `classifier.py` still does. Without the correction the proven runs show a loss there. It is not among the 690 or the 143.
+sizes are the main result. After seeing the losses: the block, and the two approved families of series
+(`KXAAAGASCD`, `KXCBD`), whose rules were read. "None failed" is therefore partly by construction, and needs new
+data to confirm. The strategy's rule and this one were written separately and agree on every YES basket checked.
 
 **Do not read the APRs as forecasts.** Sizes come from 74 gaps on a few days, every order fills whole, and gaps
 shorter than a minute are missing.
+
+**Earlier runs, replaced by this one:** `results/` and `results-fixed/` (no sports; "proven" events only, which left out the
+approved series). They chose nearly the same settings: 35%, 30%, 300% within 30 days, 50%, $0.05.
 
 ## Changed during the download, 2026-12-28
 
