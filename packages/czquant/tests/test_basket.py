@@ -40,6 +40,26 @@ def test_stranded_reads_each_legs_own_contract():
     assert basket.stranded(lots, hold={"t"}) == []
 
 
+def test_a_leg_that_does_not_sell_waits_twice_as_long_each_time_up_to_the_limit():
+    retry, leg, other = basket.SellBackRetry(60, 600), {"trade_id": "t", "ticker": "A"}, {"trade_id": "t", "ticker": "B"}
+    assert retry.due(leg, 0)
+    assert [retry.tried(leg, Decimal(0), 0) for _ in range(5)] == [120, 240, 480, 600, 600]
+    assert not retry.due(leg, 599) and retry.due(leg, 600) and retry.due(other, 0)
+    assert retry.tried(leg, Decimal("0.5"), 600) == 0 and retry.due(leg, 600)  # a sale starts over
+    assert retry.tried(leg, Decimal(0), 600) == 120
+    assert basket.SellBackRetry(60, 0).tried(leg, Decimal(0), 0) == 0  # 0 tries at every check, as before
+
+
+def test_has_buyer_reads_the_side_a_sell_back_trades_against():
+    book = basket.Book([(0.04, 5), (0.03, 9)], [(0.06, 0), (0.08, 5)])
+    sell, buy_back = {"side": "ask", "price": "0.04"}, {"side": "bid", "price": "0.08"}
+    assert basket.has_buyer(book, sell) and basket.has_buyer(book, buy_back)
+    assert basket.has_buyer(book, {**sell, "price": "0.041"}) is False
+    assert basket.has_buyer(book, {**buy_back, "price": "0.07"}) is False  # the 0.06 level is empty
+    assert basket.has_buyer(basket.Book([], []), sell) is False
+    assert basket.has_buyer(None, sell) is None
+
+
 def _tx(record, reason, market, delta, cash, trade=None, side="yes", **context):
     context = {**({"trade_id": trade} if trade else {}), **context}
     return {"type": "transaction", "record_id": record, "data": {"reason": reason, "cash_delta": cash, "context": context,

@@ -965,6 +965,30 @@ def test_reconcile_sells_back_stranded_legs_but_not_held_or_recent_trades(tmp_pa
     assert done and done[-1]["ticker"] == "A" and done[-1]["sold"] == "20"
 
 
+def test_a_leg_without_a_buyer_is_offered_once_when_its_book_is_unknown_and_never_when_it_is_empty(tmp_path, monkeypatch):
+    """2026-12-28 to 30: 15 worthless legs were offered every minute, 15,897 orders in all."""
+    api = _LiveApi(fill=False)
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    now = [1000.0]
+    monkeypatch.setattr(engine, "_now", lambda: now[0])
+    engine.store.now = lambda: now[0]
+    _book_fills(store, _lot("A", 10, 0.01))
+    for minute in range(60):  # no book for A: a try tells
+        now[0] = 1000.0 + 60 * minute
+        asyncio.run(engine.reconcile())
+    assert len(api.sent) == 5  # after 0, 2, 6, 14 and 30 minutes
+    waits = [e["data"]["retry_after"] for e in store.events("live") if e["data"].get("kind") == "basket_reconcile"]
+    assert waits == [120, 240, 480, 960, 1920]
+    now[0] += 3600
+    engine.store.snapshot("A", [], [(0.99, 100)])  # nobody bids
+    asyncio.run(engine.reconcile())
+    assert len(api.sent) == 5
+    engine.store.snapshot("A", [(0.001, 100)], [(0.99, 100)])
+    api.fill = True
+    asyncio.run(engine.reconcile())
+    assert [(o["ticker"], o["price"], o["count"]) for o in api.sent[5:]] == [("A", "0.001", "10")]
+
+
 def test_reconcile_never_sells_more_than_the_pool_holds(tmp_path, monkeypatch):
     api = _LiveApi()
     store, engine = _live_engine(tmp_path, monkeypatch, api)

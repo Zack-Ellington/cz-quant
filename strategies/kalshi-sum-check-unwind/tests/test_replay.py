@@ -72,6 +72,7 @@ class SumCheckTarget:
         return asyncio.run(self.engine.send_basket(Quote.from_basket(q), {}, time.time()))
 
     def reconcile(self):
+        self._load_books()
         return asyncio.run(self.engine.reconcile())
 
     def resume(self):
