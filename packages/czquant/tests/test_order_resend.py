@@ -87,8 +87,10 @@ def test_a_refused_transfer_is_not_sent_again(slept: list[float]) -> None:
 
 
 def test_a_28_leg_basket_survives_kalshis_order_limit(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """2026-12-31: legs sent at 15 a second against a limit of 10 lost 2 of 28 to 429."""
+    """2026-12-31: legs sent at 15 a second against a limit of 10 lost 2 of 28 to 429.
+    28 legs at 15 a second only just reach that limit, so this sends 30 a second to pass it every time."""
     monkeypatch.setenv("STRATEGY_RUNS_DIR", str(tmp_path))
+    monkeypatch.setenv("KALSHI_SHARED_RPS", "30")
     lock, tokens, last, refused, filled = threading.Lock(), 10.0, time.monotonic(), 0, []
 
     def answer(request: httpx.Request) -> httpx.Response:
