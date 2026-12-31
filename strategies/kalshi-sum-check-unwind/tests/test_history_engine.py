@@ -60,7 +60,7 @@ def trial(tmp_path, capital=1000, latency=20, settings=None):
                         "stop": "2024-01-01T00:05:00Z", "assumptions": he.ASSUMPTIONS | {"depth_per_side": 10}},
               "broker": {"mode": "paper", "capital": capital, "latency_ms": latency, "output": "trial"},
               "strategy": settings or {"risk_free": 0, "cooldown": 1, "max_event_frac": 1, "reserve_frac": 0,
-                                       "min_gap_age": 0.2}}
+                                       "min_gap_age": 0.2, "order_rps": 0}}
     path = tmp_path / "trial.yaml"
     path.write_text(json.dumps(config))
     return path

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from decimal import Decimal
 from typing import Any
 
@@ -7,7 +8,7 @@ import httpx
 import paper_ws
 import pytest
 import unwind
-from czquant import Store
+from czquant import Broker, Store
 from czquant.basket import leg_cost, trade_pnls, unwind_orders
 from paper_ws import Quote
 from pricing import Book
@@ -280,7 +281,7 @@ def _two_legs(tmp_path, monkeypatch, **cfg):
     engine.feed, engine.store.stream_since = feed, 0.0
     sent = []
 
-    def send(order, legs_at, recorded=None, context=None):
+    def send(order, legs_at, recorded=None, context=None, place=None):
         sent.append(order)
         return result(order["count"], [(order["price"], order["count"])])
 
@@ -451,7 +452,7 @@ def _trade(engine, during=None):
 def test_a_basket_fills_on_streamed_books_with_one_status_request(tmp_path, monkeypatch):
     store, engine = _stream_engine(tmp_path, monkeypatch)
     _trade(engine)
-    assert engine.venue.rest.calls == [("/markets", "A,B")]
+    assert engine.venue.rest.calls == [("/markets", "B,A")]  # in sending order
     assert engine.venue.reads == {"stream": 2, "rest": 0}
     done = [e["data"] for e in store.events() if e["data"].get("kind") == "basket_execution"][-1]
     assert [o["status"] for o in done["outcomes"]] == ["filled", "filled"]
@@ -538,7 +539,7 @@ def test_a_complete_basket_that_really_loses_still_halts(tmp_path, monkeypatch):
 def _trade_once(engine, fill_b):
     import time
 
-    def send(order, legs_at, recorded=None, context=None):
+    def send(order, legs_at, recorded=None, context=None, place=None):
         n = order["count"] if order["ticker"] == "A" or fill_b else 0
         return result(n, [(order["price"], n)] if n else [])
 
@@ -565,7 +566,6 @@ def test_a_missed_leg_keeps_the_event_off_limits_far_longer(tmp_path, monkeypatc
 
 @pytest.mark.parametrize(("write_seconds", "remaining"), [(0.125, 0.125), (0.375, 0.0)])
 def test_legs_overlap_recording_and_wait_only_for_remaining_latency(tmp_path, monkeypatch, write_seconds, remaining):
-    import threading
     import time
     from concurrent.futures import Future
     from types import SimpleNamespace
@@ -587,19 +587,20 @@ def test_legs_overlap_recording_and_wait_only_for_remaining_latency(tmp_path, mo
         now += write_seconds
         return record_legs(orders, context)
 
-    def send(order, legs_at, recorded, context):
+    def send(order, legs_at, recorded, context, place):
         class Recording(Future):
             def result(self, timeout=None):
                 started.wait()
                 return recorded.result(timeout)
 
-        return send_leg(order, legs_at, Recording(), context)
+        return send_leg(order, legs_at, Recording(), context, place)
 
     monkeypatch.setattr(engine, "_record_legs", record)
     monkeypatch.setattr(engine, "_send_leg", send)
     _trade(engine)
     done = next(e["data"] for e in store.events() if e["data"].get("kind") == "basket_execution")
-    assert waits == [remaining, remaining]
+    queued = 1 / engine.cfg.order_rps  # the second leg leaves one slot after the first
+    assert sorted(waits) == pytest.approx([remaining, max(0.0, 0.25 + queued - write_seconds)])
     assert [o["status"] for o in done["outcomes"]] == ["filled", "filled"]
     assert engine.broker.adapter.latency == 0.25
 
@@ -814,6 +815,52 @@ def test_a_live_basket_sends_every_leg_to_kalshi(tmp_path, monkeypatch):
     done = [e["data"] for e in store.events("live") if e["data"].get("kind") == "basket_execution"][-1]
     assert [o["status"] for o in done["outcomes"]] == ["filled", "filled"]
     assert sum(float(o["price"]) * int(o["count"]) for o in api.sent) <= 20  # the $20 per-event cap
+
+
+def test_the_price_nearest_fifty_cents_is_sent_first():
+    def tickers(*prices):
+        return [o["price"] for o in paper_ws.riskiest_first([{"price": p} for p in prices])]
+    # KXBTCY-27JAN0100 on 2026-12-29: the 56 cent leg went out 27th of 28, 1.9 s after the first.
+    assert tickers("0.001", "0.066", "0.564", "0.003", "0.291") == ["0.564", "0.291", "0.066", "0.003", "0.001"]
+    # NO on every leg sells YES: 0.97 is a NO at 3 cents and moves as little as a YES at 3 cents.
+    assert tickers("0.01", "0.97", "0.55") == ["0.55", "0.97", "0.01"]
+    assert tickers("0.02", "0.02") == ["0.02", "0.02"]
+
+
+def test_live_legs_reach_kalshi_riskiest_first_at_the_shared_pace(tmp_path, monkeypatch):
+    """Threads used to race for the request budget, so a 56 cent leg could leave behind 26 one-cent legs."""
+    import time
+    from types import SimpleNamespace
+
+    from czquant import ratelimit
+
+    class Api(_LiveApi):
+        def create_order(self, order):
+            ratelimit.acquire()  # what czquant.kalshi does before each request
+            with lock:
+                arrived.append((order["ticker"], time.time()))
+            time.sleep(0.3)  # the answer takes far longer than a slot
+            return super().create_order(order)
+
+    lock, arrived, api = threading.Lock(), [], Api()
+    monkeypatch.setenv("KALSHI_SHARED_RPS", "40")
+    store, engine = _live_engine(tmp_path, monkeypatch, api)
+    submit = Broker.submit
+
+    def slow_start(self, order, context=None):
+        if order["ticker"] == "L0":
+            time.sleep(0.05)  # the first in line is the slowest to get ready
+        return submit(self, order, context)
+    monkeypatch.setattr(Broker, "submit", slow_start)
+    legs = [{"client_order_id": f"c{i}", "ticker": f"L{i}", "side": "bid", "count": "1", "price": "0.05",
+             "time_in_force": "immediate_or_cancel", "self_trade_prevention_type": "taker_at_cross"} for i in range(12)]
+    context = {"trade_id": "t", "event": "E", "intended_legs": [{"ticker": o["ticker"]} for o in legs], "side": "long", "sets": 1}
+    quote = SimpleNamespace(event="E", side="long", sets=1, apr=1.0)
+    asyncio.run(engine._dispatch(quote, {}, time.time(), "t", context, legs))
+    assert [t for t, _ in arrived] == [f"L{i}" for i in range(12)]
+    assert arrived[-1][1] - arrived[0][1] < 1.5  # overlapping: one at a time would take 3.6 s
+    done = next(e["data"] for e in store.events("live") if e["data"].get("kind") == "basket_execution")
+    assert {o["status"] for o in done["outcomes"]} == {"filled"}
 
 
 def test_order_prices_use_kalshi_dollar_precision():

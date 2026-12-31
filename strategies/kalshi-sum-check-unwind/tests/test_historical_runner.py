@@ -39,7 +39,7 @@ def setup(tmp_path, monkeypatch, *, stop=300, age: float = 60, latency=20, missi
                         "assumptions": {**POLICY, "quote_max_age_seconds": age}},
               "broker": {"mode": "paper", "capital": 1000, "latency_ms": latency, "output": "trial"},
               "strategy": {"risk_free": 0, "cooldown": 1, "max_event_frac": 1, "reserve_frac": 0,
-                           "min_gap_age": 0.2}}
+                           "min_gap_age": 0.2, "order_rps": 0}}
     path = tmp_path / "trial.yaml"
     path.write_text(json.dumps(config))
     return path

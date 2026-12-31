@@ -1,4 +1,5 @@
 """The Kalshi budget is shared: callers in different processes take turns from one file."""
+import contextlib
 import subprocess
 import sys
 import threading
@@ -36,3 +37,43 @@ def test_without_a_runs_directory_nothing_waits(monkeypatch):
     for _ in range(100):
         ratelimit.acquire(rps=1)
     assert time.time() - start < 0.1
+
+
+def test_turns_take_slots_in_order_whichever_thread_is_ready_first(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRATEGY_RUNS_DIR", str(tmp_path))
+    turns, sent, started = ratelimit.Turns(5), [], threading.Barrier(5)
+
+    def request(i):
+        started.wait()
+        time.sleep(0.02 * (4 - i))  # the first in line is the last to get here
+        with turns.turn(i):
+            ratelimit.acquire(rps=50)
+            sent.append((i, time.time()))
+            time.sleep(0.5)  # the answer: nobody waits for it
+    threads = [threading.Thread(target=request, args=(i,)) for i in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert [i for i, _ in sent] == [0, 1, 2, 3, 4]
+    assert sent[-1][1] - sent[0][1] < 0.45
+
+
+def test_a_turn_that_sends_nothing_or_hangs_does_not_block_the_rest(monkeypatch):
+    monkeypatch.delenv("STRATEGY_RUNS_DIR", raising=False)
+    turns = ratelimit.Turns(3)
+    with contextlib.suppress(ValueError), turns.turn(0):
+        raise ValueError("refused before any request")
+    started = time.time()
+    with turns.turn(1):
+        assert time.time() - started < 0.5
+        # Turn 1 never asks for a slot; turn 2 gives up waiting for it.
+        monkeypatch.setattr(ratelimit.Turns, "PATIENCE", 0.05)
+        done = []
+        def last():
+            with turns.turn(2):
+                done.append(True)
+        t = threading.Thread(target=last)
+        t.start()
+        t.join(5)
+        assert done

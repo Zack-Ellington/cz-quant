@@ -371,6 +371,28 @@ Probe on the VM, beside the running trader, 7 baskets: gap seen to first leg sen
 best; leg sent to its book read median 43 ms (20 ms latency, ~15 ms waiting for the stream to
 reach the arrival time, the rest thread and ledger overhead); basket write median 15 ms.
 
+### Sending order and pace (2026-12-30)
+
+Kalshi's request limit spaces a basket's orders: czquant allows 15 a second for the whole machine, so 28 legs
+take about 2 s. The leg threads used to race for those slots. In the live KXBTCY-27JAN0100 basket of Dec 29 the
+56 cent leg left 27th of 28, 1.9 s after the first, and the 29 cent leg 22nd. A leg whose price moves in that
+time is missed, and the others are sold back at a loss.
+
+- **The price nearest 50 cents goes first** (`riskiest_first`), because prices near 0 or 1 hardly move. For YES on
+  every leg that is the most expensive leg first. NO legs are ranked the same way.
+- **Live legs keep that order** (`czquant.ratelimit.Turns`). A leg starts once the one before it has its slot, not
+  its answer, so the basket still leaves at the full rate.
+- **Paper and replayed legs arrive at that pace too**: `order_rps`, 15 by default; 0 lands them together, as before.
+  Baskets with many legs did better in earlier paper runs, trials and grids than they would live, so
+  do not compare those with new ones. `basket_execution` in a trial records `last_arrival`.
+
+On the recordings of Dec 22 to 30, buying every basket worth $0.02 or more (up to 20 sets): 3 of 24 baskets missed a leg,
+against 7 of 27, 10 of 31 and 11 of 30 in the event's order and two shuffles, and none with every leg landing at once.
+The three were the 2nd, 4th and 7th legs out, all in KXBTCY-27JAN0100 and all in baskets promising under $0.05. So the order
+helps, and the pace still costs something. Only four events were bought, and the rule was chosen after seeing one of the failures.
+
+Sell-backs are still sent all at once in paper and replay, and in no set order live.
+
 ### Settlement
 
 `sum-unwind-settle.timer` runs `settle_due.py` every 15 minutes. It asks Kalshi for the
