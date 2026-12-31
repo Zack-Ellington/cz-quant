@@ -502,14 +502,54 @@ async def unwind(orders: list, results: list, context: dict, *, slippage: float,
             "planned": planned, "sold": sold}
 
 
+def has_buyer(book: Book | None, order: dict) -> bool | None:
+    """Would this sell-back trade against anything in the book? None: no book to tell by."""
+    if book is None:
+        return None
+    limit = float(order["price"])
+    if order["side"] == "ask":
+        return any(q > 0 and p >= limit - 1e-9 for p, q in book.yes_bids)
+    return any(q > 0 and p <= limit + 1e-9 for p, q in book.yes_asks)
+
+
+class SellBackRetry:
+    """When a one-sided leg that did not sell may be offered again: after `first` seconds, then
+    twice as long each time, up to `longest`. A sale starts over. Kept in memory, so a restarted
+    trader tries every leg once at once.
+
+    On 2026-12-28 to 30 the live trader offered 15 worthless legs of KXBTCY-27JAN0100 every
+    minute: 15,897 orders, 7 of them filled.
+    """
+
+    def __init__(self, first: float = 60.0, longest: float = 3600.0):
+        self.first, self.longest = first, longest
+        self._tries: dict[tuple[str, str], tuple[int, float]] = {}  # leg -> failures in a row, next try
+
+    def due(self, item: dict, now: float) -> bool:
+        return now >= self._tries.get((item["trade_id"], item["ticker"]), (0, now))[1]
+
+    def tried(self, item: dict, sold: Decimal, now: float) -> float:
+        """Note one attempt; returns the seconds until the next is allowed."""
+        key = item["trade_id"], item["ticker"]
+        if sold > 0:
+            self._tries.pop(key, None)
+            return 0.0
+        failures = self._tries.get(key, (0, 0.0))[0] + 1
+        wait = min(self.longest, self.first * 2.0 ** min(failures, 30))
+        self._tries[key] = failures, now + wait
+        return wait
+
+
 async def reconcile_lots(items: list, *, slippage: float, held: Callable[[dict], Decimal], submit: Submit,
-                         observe: Callable[[str, dict], Any], logger: logging.Logger = log) -> list[dict]:
+                         observe: Callable[[str, dict], Any], retry: SellBackRetry, clock: Callable[[], float],
+                         buyer: Callable[[dict], bool | None], logger: logging.Logger = log) -> list[dict]:
     """Sell back the one-sided legs `one_sided` found, never more than is held.
+    A leg that `retry` holds back, or whose book `buyer` says has nobody to sell to, gets no order.
     Each attempt is recorded as `basket_reconcile`; a refusal is logged, never raised."""
     done = []
     for it, order in zip(items, stranded_orders(items, slippage), strict=True):
         n = min(Decimal(order["count"]), Decimal(held(order)))
-        if n <= 0:
+        if n <= 0 or not retry.due(it, clock()) or buyer(order) is False:
             continue
         context = {"trade_id": it["trade_id"], "event": it["event"], "repair": "reconcile"}
         logger.warning("RECONCILE %s %s: %s one-sided (entry %.4f); selling back at %s",
@@ -520,7 +560,9 @@ async def reconcile_lots(items: list, *, slippage: float, held: Callable[[dict],
         except Exception as exc:
             logger.warning("RECONCILE %s refused: %s", it["ticker"], exc, exc_info=True)
             sold = "0"
-        record = {**context, "ticker": it["ticker"], "excess": str(n), "sold": str(sold), "price": order["price"]}
+        wait = retry.tried(it, Decimal(str(sold)), clock())
+        record = {**context, "ticker": it["ticker"], "excess": str(n), "sold": str(sold), "price": order["price"],
+                  "retry_after": wait}
         observe("basket_reconcile", record)
         done.append(record)
     return done
@@ -601,6 +643,7 @@ class EngineConfig:
     unwind_delay: float = 1.0
     reconcile_every: float = 60.0
     reconcile_after: float = 120.0
+    reconcile_retry_max: float = 3600.0  # longest wait between tries to sell a leg nobody buys
     hold_trades: list = field(default_factory=list)
     # Loop
     poll_seconds: float = 1.0
@@ -657,6 +700,7 @@ class BasketEngine:
         self.episodes: dict[str, float] = {}  # event -> when its gap was first seen
         self.cooldown_until: dict[str, float] = {}
         self.sent_trades: dict[str, float] = {}
+        self.sell_retry = SellBackRetry(cfg.reconcile_every, cfg.reconcile_retry_max)
         self.halted: str | None = None
         self.positions: dict[str, dict] = {}
         self.counters = {"scans": 0, "opportunities": 0, "trades": 0, "rejects": 0}
@@ -845,12 +889,18 @@ class BasketEngine:
         import asyncio
         now = self.clock()
         recent = {t for t, at in self.sent_trades.items() if now - at < self.cfg.reconcile_after}
-        done = asyncio.run(reconcile_lots(one_sided(self.broker, set(self.cfg.hold_trades) | recent),
-                                          slippage=self.cfg.unwind_slippage, held=self.held,
-                                          submit=self._submit, observe=self.broker.observe))
+        items = one_sided(self.broker, set(self.cfg.hold_trades) | recent)
+        books = self.books.snapshot([it["ticker"] for it in items]) if items else {}
+        done = asyncio.run(reconcile_lots(items, slippage=self.cfg.unwind_slippage, held=self.held,
+                                          submit=self._submit, observe=self.broker.observe,
+                                          retry=self.sell_retry, clock=self.clock,
+                                          buyer=lambda o: has_buyer(self._current(books.get(o["ticker"])), o)))
         if done:
             self.resume()
         return done
+
+    def _current(self, book: Book | None) -> Book | None:
+        return book if book is not None and self.clock() - book.received <= self.cfg.max_book_age else None
 
     # -- loop ----------------------------------------------------------------
 
