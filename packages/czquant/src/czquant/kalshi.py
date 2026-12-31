@@ -16,11 +16,16 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
 from . import ratelimit
 from .http_errors import raise_for_status
-from .order_guard import guard
+from .order_guard import guard, is_order_write
 
 # Venues keep an idle connection open for at least 60 s; httpx's default drops it after 5 s,
 # so a rare request (an order) would otherwise pay a new TCP and TLS handshake.
 KEEPALIVE_SECONDS = 300.0
+
+# A 429 is the rate limiter turning a request away before it reaches the exchange, so the same
+# order, with the same client order ID, can be sent again. Kalshi's basic tier takes 10 orders
+# at once and 10 a second after that; a token is back in 0.1 s, with no other penalty.
+ORDER_RESEND_DELAYS = (0.1, 0.2, 0.4, 0.8, 1.0)
 
 
 class Kalshi:
@@ -54,11 +59,17 @@ class Kalshi:
                 params: Any = None) -> dict[str, Any]:
         url = self.base + path
         guard("Kalshi", method, path)
-        # Only reads are automatically retried. Uncertain writes are reconciled.
-        for attempt in range(5 if method == "GET" else 1):
+        # Reads are retried. A write is sent again only when it is an order refused with 429, which
+        # never reached the exchange. Uncertain writes (timeouts, 5xx) are reconciled, never resent.
+        order = is_order_write(method, path)
+        for attempt in range(5 if method == "GET" else 1 + len(ORDER_RESEND_DELAYS) if order else 1):
             headers = self.headers(method, urlparse(url).path)
             ratelimit.acquire()
             response = self.http.request(method, url, headers=headers, json=data, params=params)
+            if order and response.status_code == 429 and attempt < len(ORDER_RESEND_DELAYS):
+                # The other legs keep their pace: pushing every process back would delay them too.
+                time.sleep(ORDER_RESEND_DELAYS[attempt])
+                continue
             if response.status_code == 429:
                 ratelimit.acquire(penalty=1.0)  # every process backs off, not just this one
             if method == "GET" and response.status_code in (429, 500, 502, 503, 504) and attempt < 4:
@@ -66,7 +77,7 @@ class Kalshi:
                 continue
             raise_for_status(response, "Kalshi")
             return response.json() if response.content else {}
-        raise RuntimeError("read retry exhausted")
+        raise RuntimeError("retries exhausted")
 
     def get(self, path: str, params: Any = None) -> dict[str, Any]:
         return self.request("GET", path, params=params)
