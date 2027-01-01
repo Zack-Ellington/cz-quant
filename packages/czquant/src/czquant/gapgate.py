@@ -11,6 +11,8 @@ time. So three checks, usable by any strategy that records gap lifetimes:
              from our own recorded lifetimes, shrunk toward the all-series rate when a
              series has few samples; the trade must pay after expected miss losses:
                  p * net  -  (1 - p) * miss_loss_frac * capital  >=  0
+             Given the gap's age, the rate is that of gaps which lived that long: older
+             gaps last better (Dec 15 to Jan 1, 641 gaps: 84% at 50 ms, 97% at 0.5 s, 99% at 10 s)
 
 The table is built from `opportunity_closed` observations (fields: event, seconds,
 traded). Gaps we traded are left out: our own fills end them early.
@@ -22,6 +24,9 @@ import os
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+
+# Ages (seconds) above min_age at which the table also counts survival.
+AGES = (0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0)
 
 
 def series_of(event: str) -> str:
@@ -48,6 +53,15 @@ def build_table(records: Iterable[dict], min_age: float, horizon: float) -> dict
     for s, v in sorted(by_series.items()):
         n, k = survival(v, min_age, horizon)
         table["series"][s] = {"gaps": len(v), "reached": n, "survived": k}
+    table["ages"] = []
+    for age in (a for a in AGES if a > min_age):
+        n, k = survival(everything, age, horizon)
+        row: dict = {"age": age, "all": {"reached": n, "survived": k}, "series": {}}
+        for s, v in sorted(by_series.items()):
+            n, k = survival(v, age, horizon)
+            if n:
+                row["series"][s] = {"reached": n, "survived": k}
+        table["ages"].append(row)
     return table
 
 
@@ -76,15 +90,25 @@ class SurvivalTable:
         self.mtime = m
         return True
 
-    def p(self, series: str) -> tuple[float | None, int]:
-        """Shrunk survival rate for a series and its own sample count; None with no table."""
+    def p(self, series: str, age: float | None = None) -> tuple[float | None, int]:
+        """Shrunk survival rate for a series and its own sample count; None with no table.
+
+        With `age`, the rate of gaps that reached the highest counted age not above it. Each
+        age's all-series rate is shrunk toward the one below, so a few old gaps cannot swing it.
+        Without `age`, or with a table that has no ages, every gap gets the rate at min_age."""
         if not self.data:
             return None, 0
         a = self.data["all"]
         if not a["reached"]:
             return None, 0
         p0 = a["survived"] / a["reached"]
-        s = self.data["series"].get(series, {"reached": 0, "survived": 0})
+        rows = self.data["series"]
+        for row in self.data.get("ages", []) if age is not None else []:
+            if row["age"] > age or not row["all"]["reached"]:
+                break
+            p0 = (row["all"]["survived"] + self.prior_weight * p0) / (row["all"]["reached"] + self.prior_weight)
+            rows = row["series"]
+        s = rows.get(series, {"reached": 0, "survived": 0})
         return (s["survived"] + self.prior_weight * p0) / (s["reached"] + self.prior_weight), s["reached"]
 
 
