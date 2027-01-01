@@ -797,7 +797,7 @@ class Engine:
     def _entry_check(self, q: Quote, age: float, lag: float | None):
         c = self.cfg
         ep = self.episodes.get(q.event)
-        p, n = self.survival.p(gapgate.series_of(q.event))
+        p, n = self.survival.p(gapgate.series_of(q.event), age)
         why, wait = gapgate.check(gapgate.GateConfig(c.min_gap_age, c.max_feed_lag, c.min_survival, c.miss_loss_frac),
                                   age, lag, q.net, q.capital, p)
         if why is None and ep is not None:

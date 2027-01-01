@@ -2,7 +2,8 @@
 
 Reads every `opportunity_closed` record of the given pools (gaps we did not trade) and
 writes, per series, how many gaps reached --min-age and how many of those were still
-open --horizon later. Also prints the average loss of settled baskets that missed a leg,
+open --horizon later, then the same for gaps that reached each older age in `gapgate.AGES`:
+the longer a gap has lasted, the better its odds. Also prints the average loss of settled baskets that missed a leg,
 as a share of their capital: the trader's --miss-loss-frac.
 
   STRATEGY_RUNS_DIR=~/sum-unwind/runs python survival_table.py --pool kalshi-sum-check-unwind-v2 \\

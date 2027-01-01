@@ -725,6 +725,20 @@ def test_series_with_poor_survival_are_refused(tmp_path, monkeypatch):
     assert sent == [] and engine.counters["rejects"] == 1
 
 
+def test_a_gap_refused_when_new_trades_once_it_has_lasted(tmp_path, monkeypatch):
+    _, engine, sent = _two_legs(tmp_path, monkeypatch, confirm_seconds=0, miss_loss_frac=0.5)
+    engine.survival = paper_ws.gapgate.SurvivalTable(
+        {"all": {"reached": 100, "survived": 50}, "series": {},
+         "ages": [{"age": 10.0, "all": {"reached": 1000, "survived": 1000}, "series": {}}]})
+    engine.store.delta("A", "no", 0.65, 100)
+    engine.dirty.add("E")
+    asyncio.run(engine._allocate())
+    assert sent == [] and engine.counters["rejects"] == 1
+    engine.episodes["E"]["start"] -= 11  # the same gap, still open, with no new book message
+    asyncio.run(engine._allocate())
+    assert len(sent) == 2
+
+
 def test_stale_stream_blocks_orders(tmp_path, monkeypatch):
     _, engine, sent = _two_legs(tmp_path, monkeypatch, confirm_seconds=0, max_feed_lag=0.5)
     engine.store.exchange_ts = 0.0  # newest message from long ago
