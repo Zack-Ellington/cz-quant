@@ -76,7 +76,9 @@ def buy(look: Look, fee: float, size: int, cash: float, s: Row) -> tuple[float, 
     return best
 
 
-def simulate(minutes: Timeline, start: float, stop: float, capital: float, s: Row, size: Callable[[Gap], int]) -> Row:
+def simulate(minutes: Timeline, start: float, stop: float, capital: float, s: Row, size: Callable[[Gap], int],
+             leave: Callable[[Gap, Look, int], tuple[int, float] | None] | None = None) -> Row:
+    """`leave` may sell a basket before its event pays: the time and the dollars back, or None to hold (`early_sale`)."""
     cash = capital
     held: list[Row] = []
     left: dict[tuple[str, int], int] = {}
@@ -109,11 +111,16 @@ def simulate(minutes: Timeline, start: float, stop: float, capital: float, s: Ro
             value, pays = g.value(look.side), at + look.days * 86400
             if value is not None and g.settled is not None:
                 net, pays = value * k - cost, g.settled
+            sold = leave(g, look, k) if leave else None
+            if sold is not None and sold[0] < pays:
+                pays, net = sold[0], sold[1] - cost
+            else:
+                sold = None
             cash -= cost
             left[event, number] = n - k
             t = {"event": event, "side": look.side, "at": at, "pays": max(pays, at + 1), "settled": value is not None, "sets": k,
                  "cost": round(cost, 4), "profit": round(net, 4), "carry": round(net, 4), "apr": apr, "days": look.days, "repairs": 0,
-                 "back": cost + net, "priority": priority}
+                 "back": cost + net, "priority": priority, "sold": sold is not None}
             held.append(t)
             trades.append(t)
     return {"capital": capital, "settings": s, "start": start, "stop": stop, "trades": trades, "gaps": [], "halts": 0}
