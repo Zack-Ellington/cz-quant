@@ -309,6 +309,12 @@ def _survival(path: Path, start: float, cfg: UnwindConfig) -> tuple[gapgate.Surv
         if (any(type(row[k]) is not int for k in ("survived", "reached", "gaps"))
                 or not 0 <= row["survived"] <= row["reached"] <= row["gaps"]):
             raise ValueError("invalid survival counts")
+    ages = data.get("ages", [])
+    if [row["age"] for row in ages] != sorted({_number(row["age"], "survival age") for row in ages}):
+        raise ValueError("survival ages must increase")
+    for row in (r for a in ages for r in [a["all"], *a["series"].values()]):
+        if any(type(row[k]) is not int for k in ("survived", "reached")) or not 0 <= row["survived"] <= row["reached"]:
+            raise ValueError("invalid survival counts")
     return gapgate.SurvivalTable(data, cfg.survival_prior), hashlib.sha256(raw).hexdigest()
 
 

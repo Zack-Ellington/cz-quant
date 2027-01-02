@@ -465,6 +465,9 @@ Shared checks in `czquant.gapgate`, usable by any strategy that records gap life
 - **Freshness:** no order when the stream's newest message is over `--max-feed-lag` (0.5 s) old.
 - **Survival:** `survival_table.py` (nightly timer `sum-unwind-survival`, 00:40 UTC) counts, per
   series, untraded gaps that reached 50 ms and lasted 150 ms more. A series' rate is shrunk
-  toward the all-series rate until it has ~10 aged gaps. A basket must satisfy
+  toward the all-series rate until it has ~10 aged gaps. The table counts the same at older
+  ages (0.1 s to 60 s), and an open gap is re-checked with the rate for its current age, so one
+  refused when new can pass once it has lasted. A table without `ages` gives every gap the
+  50 ms rate. A basket must satisfy
   `p * net >= (1 - p) * miss_loss_frac * capital`; `--miss-loss-frac 0.024` is the average loss
   of missed baskets so far. Each basket records its gate values in `context.gate`.
