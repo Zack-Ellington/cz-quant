@@ -5,7 +5,7 @@ from typing import Any
 import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ed25519
-from czquant.kalshi import Kalshi
+from czquant.kalshi import Kalshi, signed_headers
 from czquant.order_guard import OrderGuardError, _sending, guard, is_order_write
 from czquant.polymarket_us import PolymarketUS
 
@@ -54,6 +54,13 @@ def test_kalshi_refuses_order_writes_outside_a_broker(call: Any) -> None:
     with pytest.raises(OrderGuardError):
         call(recording_kalshi(sent))
     assert sent == []
+
+
+def test_signing_directly_does_not_get_past_the_broker() -> None:
+    key = ed25519.Ed25519PrivateKey.generate()
+    with pytest.raises(OrderGuardError):
+        signed_headers("id", key, "POST", "/trade-api/v2/portfolio/events/orders")
+    assert signed_headers("id", key, "GET", "/trade-api/ws/v2")["KALSHI-ACCESS-KEY"] == "id"
 
 
 def test_kalshi_reads_are_unaffected() -> None:

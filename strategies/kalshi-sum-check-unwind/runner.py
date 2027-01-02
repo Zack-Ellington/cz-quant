@@ -16,13 +16,13 @@ from arrival import ArrivalBooks
 from czquant import Broker, Store, gapgate, kalshi_historical
 from czquant.basket import classify, one_sided
 from czquant.config import load_config
+from czquant.kalshi_feed import OrderBookStore
 from czquant.kalshi_market import KalshiMarket, window
 from czquant.kalshi_tape import tape_info
 from czquant.kalshi_universe import KalshiUniverse, history_root
 from czquant.monitor import market_pass, record_trial_marks, universe_pass
 from czquant.paper import Paper
 from czquant.store import encode
-from feeds import OrderBookStore
 from paper_ws import GIT, REPO_ROOT, Quote, run_service
 from unwind import UnwindConfig, UnwindEngine
 
