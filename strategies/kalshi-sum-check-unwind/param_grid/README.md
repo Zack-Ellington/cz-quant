@@ -1,5 +1,7 @@
 # Sum-unwind parameter grid on recorded books
 
+Selling a basket before its event pays was tested on the same history: [EARLY_SALE.md](EARLY_SALE.md).
+
 Which settings, and how much cash, give this strategy the highest APR?
 The live run's values (minimum APR, cash reserve, share per event) were educated guesses. This
 study replays the recorded Kalshi feed through the strategy's own trial code for 570
